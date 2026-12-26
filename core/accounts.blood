@@ -1,0 +1,89 @@
+/// Reading the data of token accounts and mints. The first 165 and 82 bytes are the same for
+/// SPL Token and Token-2022, so extensions after them are ignored.
+namespace solana
+
+pub const TOKEN_ACCOUNT_BYTES: u64 = 165
+pub const MINT_BYTES: u64 = 82
+
+@derive(Copy, Eq)
+pub enum TokenAccountState { Uninitialized, Initialized, Frozen }
+
+@derive(Eq)
+pub struct TokenAccount {
+    pub mint: Pubkey
+    /// The wallet or program that controls the account.
+    pub owner: Pubkey
+    /// In the token's smallest unit.
+    pub amount: u64
+    /// Who else may move tokens, and how many.
+    pub delegate: Option<Pubkey>
+    pub delegated_amount: u64
+    pub state: TokenAccountState
+    /// Who may close the account, if not the owner.
+    pub close_authority: Option<Pubkey>
+}
+
+@derive(Eq)
+pub struct Mint {
+    /// Who can create more tokens. `.None` means the supply can only fall.
+    pub mint_authority: Option<Pubkey>
+    pub supply: u64
+    pub decimals: u8
+    pub initialized: bool
+    /// Who can freeze token accounts.
+    pub freeze_authority: Option<Pubkey>
+}
+
+/// A 4-byte tag, 0 or 1, and then 32 bytes that count only when the tag is 1.
+priv fn optional_key(data: [u8], at: u64) -> Option<Option<Pubkey>> {
+    let key = Pubkey.from_slice(data[at + 4..at + 36])?
+    match std.bytes.load_u32_le(data, at) {
+        0 => .Some(.None)
+        1 => .Some(.Some(key))
+        _ => .None
+    }
+}
+
+/// `.None` if the data is not a token account. Check that a token program owns the account
+/// before trusting the answer: any program can store bytes that look like this.
+pub fn TokenAccount.parse(data: [u8]) -> Option<TokenAccount> {
+    if data.len() < TOKEN_ACCOUNT_BYTES || data.len() == MULTISIG_BYTES { return .None }
+    // with extensions, byte 165 says what the account is: 1 is a mint and 2 a token account
+    if data.len() > TOKEN_ACCOUNT_BYTES && data[165] != 2 { return .None }
+    let state: TokenAccountState = match data[108] {
+        0 => .Uninitialized
+        1 => .Initialized
+        2 => .Frozen
+        _ => return .None
+    }
+    .Some(TokenAccount {
+        mint: Pubkey.from_slice(data[0..32])?
+        owner: Pubkey.from_slice(data[32..64])?
+        amount: std.bytes.load_u64_le(data, 64)
+        delegate: optional_key(data, 72)?
+        delegated_amount: std.bytes.load_u64_le(data, 121)
+        state
+        close_authority: optional_key(data, 129)?
+    })
+}
+
+const MULTISIG_BYTES: u64 = 355
+
+/// `.None` if the data is not a mint. The same warning about the owner applies.
+pub fn Mint.parse(data: [u8]) -> Option<Mint> {
+    let n = data.len()
+    let extended = n > TOKEN_ACCOUNT_BYTES && n != MULTISIG_BYTES && data[165] == 1
+    if n != MINT_BYTES && !extended { return .None }
+    let initialized = match data[45] {
+        0 => false
+        1 => true
+        _ => return .None
+    }
+    .Some(Mint {
+        mint_authority: optional_key(data, 0)?
+        supply: std.bytes.load_u64_le(data, 36)
+        decimals: data[44]
+        initialized
+        freeze_authority: optional_key(data, 46)?
+    })
+}

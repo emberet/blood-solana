@@ -1,0 +1,69 @@
+namespace solana
+
+pub const MAX_SEEDS: u64 = 16
+pub const MAX_SEED_LEN: u64 = 32
+
+const PDA_MARKER: [u8; 21] = b"ProgramDerivedAddress"
+
+@derive(Copy, Eq)
+pub enum PdaError {
+    /// More than 16 seeds, counting the bump.
+    TooManySeeds
+    /// A seed is over 32 bytes.
+    SeedTooLong
+    /// The seeds hash to a point on the curve, so a private key could exist for the address.
+    OnCurve
+    /// All 255 bumps gave a point on the curve. Not known to happen.
+    NoBump
+}
+
+/// A derived address and the bump byte that moved it off the curve.
+@derive(Copy, Eq)
+pub struct Pda { pub address: Pubkey, pub bump: u8 }
+
+priv fn check_seeds(seeds: [Vec<u8>], extra: u64) fails { PdaError } {
+    if seeds.len() + extra > MAX_SEEDS { fail .TooManySeeds }
+    for s in seeds {
+        if s.len() > MAX_SEED_LEN { fail .SeedTooLong }
+    }
+}
+
+priv fn pda_hash(seeds: [Vec<u8>], bump: Option<u8>, program: Pubkey) -> Pubkey {
+    let h = std.crypto.Sha256.new()
+    for s in seeds { h.update(s) }
+    if bump is .Some(b) {
+        let one: [u8; 1] = [b]
+        h.update(one)
+    }
+    h.update(program.bytes)
+    h.update(PDA_MARKER)
+    Pubkey { bytes: h.finish() }
+}
+
+/// The address for exactly these seeds. Fails `.OnCurve` when they need a different bump.
+pub fn create_program_address(seeds: [Vec<u8>], program: Pubkey) -> Pubkey fails { PdaError } {
+    check_seeds(seeds, 0)?
+    let address = pda_hash(seeds, .None, program)
+    if address.is_on_curve() { fail .OnCurve }
+    address
+}
+
+/// The first valid address for these seeds, trying bumps from 255 down, as Solana does.
+pub fn find_program_address(seeds: [Vec<u8>], program: Pubkey) -> Pda fails { PdaError } {
+    check_seeds(seeds, 1)?
+    let bump: u64 = 256
+    while bump > 1 {
+        bump -= 1
+        let b = bump.to_u8()
+        let address = pda_hash(seeds, .Some(b), program)
+        if !address.is_on_curve() { return Pda { address, bump: b } }
+    }
+    fail .NoBump
+}
+
+/// Where `wallet` holds `mint`: its associated token account.
+/// `token_program` is `ids.TOKEN` or, for Token-2022 mints, `ids.TOKEN_2022`.
+pub fn associated_token_address(wallet: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pubkey fails { PdaError } {
+    let seeds: Vec<Vec<u8>> = [wallet.bytes.to_vec(), token_program.bytes.to_vec(), mint.bytes.to_vec()]
+    find_program_address(seeds, ids.ASSOCIATED_TOKEN)?.address
+}

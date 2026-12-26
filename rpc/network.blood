@@ -1,0 +1,21 @@
+/// The network a program gives to `solana.rpc`.
+namespace solana.rpc
+
+/// Offers a host's IPv4 addresses when it has any, and the others when it has none.
+///
+/// Some networks reach IPv4 servers through made-up IPv6 addresses that start with `64:ff9b::`.
+/// Blood 0.0.23 takes those for private addresses and refuses to connect. This only chooses among
+/// the addresses DNS gave: the HTTP client still refuses private ones.
+pub layer PreferIpv4: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let all = http.HostLookup.resolve(host)?
+        let v4: Vec<str> = []
+        for a in all {
+            if !a.contains(":") { v4.push(a.clone()) }
+        }
+        if v4.is_empty() { all } else { v4 }
+    }
+}
+
+/// Everything a program needs to call `solana.rpc`: provide it in `main`.
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, PreferIpv4, http.Client.Live }

@@ -1,0 +1,170 @@
+/// Bad input, limits and the small questions a message answers.
+namespace solana.limits
+
+priv fn key(n: u8) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n]) } }
+
+test "base58: refuses characters outside the alphabet and says where" {
+    let cases: Vec<(str, u64)> = [("0", 0), ("11O", 2), ("abI", 2), ("l", 0), ("abc ", 3), ("é", 0)]
+    for c in cases { assert (try solana.base58.decode(c.0)) is .Err(.BadCharacter(at)) && at == c.1 }
+}
+
+test "base58: an address must be exactly 32 bytes" {
+    let texts: Vec<str> = ["", "1", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyT", "1EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
+    for t in texts { assert (try solana.Pubkey.parse(t)) is .Err(.WrongLength) }
+}
+
+test "base58: an address has no checksum, so a lost character can go unnoticed" {
+    let whole = solana.Pubkey.parse("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")?
+    let cut = solana.Pubkey.parse("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1")?
+    assert whole != cut
+}
+
+test "base58: refuses text and bytes too long to be Solana's" {
+    let bytes: Vec<u8> = Vec.filled(1233, 255)
+    assert (try solana.base58.encode(bytes)) is .Err(.TooLong)
+    let _ = bytes.pop()?
+    let text = solana.base58.encode(bytes)?
+    assert text.len() == solana.base58.MAX_TEXT
+    assert solana.base58.decode(text)? == bytes
+    text.push("1")
+    assert (try solana.base58.decode(text)) is .Err(.TooLong)
+}
+
+test "base58: any bytes survive a round trip" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..random.pick(80) { bytes.push(if random.pick(4) == 0 { 0 } else { random.pick(256).to_u8() }) }
+    assert solana.base58.decode(solana.base58.encode(bytes)?)? == bytes
+}
+
+test "pda: refuses too many seeds and long seeds" {
+    let many: Vec<Vec<u8>> = Vec.filled(16, [1])
+    assert (try solana.find_program_address(many, key(1))) is .Err(.TooManySeeds)
+    // without a bump to add, 16 is allowed
+    assert !((try solana.create_program_address(many, key(1))) is .Err(.TooManySeeds))
+    let long: Vec<Vec<u8>> = [Vec.filled(33, 1)]
+    assert (try solana.find_program_address(long, key(1))) is .Err(.SeedTooLong)
+}
+
+test "pda: the bump found is the one that works, and higher ones are on the curve" {
+    for n in 0..20u64 {
+        let found = solana.find_program_address([[n.to_u8()]], key(9))?
+        assert solana.create_program_address([[n.to_u8()], [found.bump]], key(9))? == found.address
+        assert !found.address.is_on_curve()
+        for b in (found.bump.to_u64() + 1)..256 {
+            assert (try solana.create_program_address([[n.to_u8()], [b.to_u8()]], key(9))) is .Err(.OnCurve)
+        }
+    }
+}
+
+test "ata: Token-2022 accounts have their own address" {
+    let got = solana.associated_token_address(solana.Pubkey.parse("1thX6LZfHDZZKUs92febYZhYRcXddmzfzF2NvTkPNE")?, solana.Pubkey.parse("4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw")?, solana.ids.TOKEN_2022)?
+    assert got.to_base58() == "DQCa1kWtBjnTiaREPqUmvR1UbsCbu9Gg9Pirmt35vq8B"
+}
+
+test "build: refuses what cannot be sent" {
+    let none: Vec<solana.Instruction> = []
+    assert (try solana.Message.build(key(0), none, key(1))) is .Err(.NoInstructions)
+
+    let big = solana.Instruction { program: key(2), accounts: [], data: Vec.filled(1233, 0) }
+    assert (try solana.Message.build(key(0), [big.clone()], key(1))) is .Err(.TooLarge(_))
+    // it fits in v1
+    let config = solana.Config { compute_unit_limit: .Some(1_000), loaded_accounts_bytes: .Some(65_536) }
+    assert solana.Transaction.unsigned(solana.Message.build_v1(key(0), [big.clone()], key(1), config)?)?.to_bytes().len() > 1232
+
+    // 1,150 bytes of data alone is fine, but not with the addresses and a signature
+    let near = solana.Instruction { program: key(2), accounts: [], data: Vec.filled(1150, 0) }
+    let message = solana.Message.build(key(0), [near], key(1))?
+    assert (try solana.Transaction.unsigned(move message)) is .Err(.TooLarge(_))
+
+    let signers: Vec<solana.AccountMeta> = []
+    for n in 0..130u64 { signers.push(solana.AccountMeta.signer(key(n.to_u8()))) }
+    let crowd = solana.Instruction { program: key(200), accounts: signers, data: [] }
+    assert (try solana.Message.build(key(0), [crowd.clone()], key(1))) is .Err(.TooManyAccounts)
+    assert (try solana.Message.build_v1(key(0), [crowd], key(1), config)) is .Err(.TooManyAccounts)
+}
+
+test "build: v1 needs its limits and a sound heap size" {
+    let ix = solana.instructions.transfer(key(0), key(1), 1)
+    assert (try solana.Message.build_v1(key(0), [ix.clone()], key(2), solana.Config {})) is .Err(.MissingLimit)
+    let sizes: Vec<u32> = [0, 32_767, 33_000, 262_145, 263_168]
+    for heap in sizes {
+        let c = solana.Config { compute_unit_limit: .Some(1), loaded_accounts_bytes: .Some(1), heap_bytes: .Some(heap) }
+        assert (try solana.Message.build_v1(key(0), [ix.clone()], key(2), c)) is .Err(.BadHeapSize)
+    }
+}
+
+test "transaction: an unsigned one reads back the same, with blank signatures" {
+    let ixs: Vec<solana.Instruction> = [
+        solana.instructions.compute_unit_limit(30_000)
+        solana.instructions.transfer(key(0), key(1), 5)
+    ]
+    let t = solana.Transaction.unsigned(solana.Message.build(key(0), ixs, key(2))?)?
+    assert t.signatures.len() == 1 && t.signatures[0].bytes[0] == 0
+    assert solana.Transaction.parse(t.to_bytes())? == t
+    let m = t.message
+    assert m.fee_payer() == .Some(key(0))
+    assert m.is_signer(0) && m.is_writable(0)
+    for i in 1..m.keys.len() {
+        assert !m.is_signer(i)
+        // only the wallet that receives is written, not the two programs
+        assert m.is_writable(i) == (m.keys[i] == key(1))
+    }
+    assert !m.is_writable(m.keys.len())
+    assert m.program_of(m.instructions[1]) == .Some(solana.ids.SYSTEM)
+}
+
+test "transaction: every way of cutting one short is refused" {
+    let ix = solana.instructions.transfer(key(0), key(1), 5)
+    let config = solana.Config { priority_fee: .Some(9), compute_unit_limit: .Some(1_000), loaded_accounts_bytes: .Some(65_536) }
+    let messages: Vec<solana.Message> = [
+        solana.Message.build_legacy(key(0), [ix.clone()], key(2))?
+        solana.Message.build(key(0), [ix.clone()], key(2))?
+        solana.Message.build_v1(key(0), [ix.clone()], key(2), config)?
+    ]
+    for m in messages {
+        let bytes = solana.Transaction.unsigned(m.clone())?.to_bytes()
+        for n in 0..bytes.len() { assert (try solana.Transaction.parse(bytes.view_of()[0..n])) is .Err(_) }
+        bytes.push(0)
+        assert (try solana.Transaction.parse(bytes)) is .Err(.TrailingBytes)
+    }
+}
+
+test "transaction: random bytes never crash the reader" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = [if random.pick(2) == 0 { 0x81 } else { 1 }]
+    for _ in 0..random.pick(300) { bytes.push(random.pick(256).to_u8()) }
+    // whatever it accepts, it can write back unchanged
+    let read = try solana.Transaction.parse(bytes)
+    if read is .Ok(t) { assert t.to_bytes() == bytes } else { assert read.is_err() }
+}
+
+test "pump: other data is not a trade" {
+    assert solana.pump.TradeEvent.from_log("Program log: hello").is_none()
+    assert solana.pump.TradeEvent.from_log("Program data: !!!").is_none()
+    assert solana.pump.TradeEvent.from_log("Program data: ").is_none()
+    let data: Vec<u8> = solana.pump.TRADE_EVENT_TAG.to_vec()
+    for _ in 0..88u64 { data.push(1) }
+    assert solana.pump.TradeEvent.parse(data).is_none()
+    data.push(1)
+    assert solana.pump.TradeEvent.parse(data).is_some()
+    // the same event as pump.fun sends it to itself
+    let call: Vec<u8> = solana.pump.EVENT_CALL_TAG.to_vec()
+    call.push_bytes(data)
+    assert solana.pump.TradeEvent.parse(call) == solana.pump.TradeEvent.parse(data)
+    let expected = std.crypto.sha256(b"event:TradeEvent")
+    assert std.slice.eq(expected[0..8], solana.pump.TRADE_EVENT_TAG)
+}
+
+
+test "transaction: a length must be in its shortest form" {
+    let t = solana.Transaction.unsigned(solana.Message.build(key(0), [solana.instructions.transfer(key(0), key(1), 5)], key(2))?)?
+    let bytes = t.to_bytes()
+    assert bytes[0] == 1
+    // 1 written in two bytes, as 0x81 would mark a v1 message here, so pad the key count instead
+    let at: u64 = 1 + 64 + 4
+    assert bytes[at] == 3
+    let long: Vec<u8> = bytes.view_of()[0..at].to_vec()
+    long.push(0x83)
+    long.push(0)
+    long.push_bytes(bytes.view_of()[at + 1..bytes.len()])
+    assert (try solana.Transaction.parse(long)) is .Err(.BadLength)
+}

@@ -1,0 +1,77 @@
+/// Ready-made instructions. Each one is the same bytes Solana's own SDK makes.
+namespace solana.instructions
+
+/// Moves SOL between wallets. One SOL is 1,000,000,000 lamports.
+pub fn transfer(from: solana.Pubkey, to: solana.Pubkey, lamports: u64) -> solana.Instruction {
+    let data: Vec<u8> = []
+    data.push_u32_le(2)
+    data.push_u64_le(lamports)
+    solana.Instruction {
+        program: solana.ids.SYSTEM
+        accounts: [solana.AccountMeta.signer(from), solana.AccountMeta.writable(to)]
+        data
+    }
+}
+
+/// The most compute units the transaction may use.
+pub fn compute_unit_limit(units: u32) -> solana.Instruction {
+    let data: Vec<u8> = [2]
+    data.push_u32_le(units)
+    solana.Instruction { program: solana.ids.COMPUTE_BUDGET, accounts: [], data }
+}
+
+/// The priority fee, in millionths of a lamport for each compute unit.
+pub fn compute_unit_price(micro_lamports: u64) -> solana.Instruction {
+    let data: Vec<u8> = [3]
+    data.push_u64_le(micro_lamports)
+    solana.Instruction { program: solana.ids.COMPUTE_BUDGET, accounts: [], data }
+}
+
+/// Moves tokens between token accounts. `amount` is in the token's smallest unit, and the
+/// transfer fails on chain if `decimals` is wrong. `source` and `destination` are token
+/// accounts, not wallets: see `solana.associated_token_address`.
+pub fn token_transfer(
+    source: solana.Pubkey,
+    mint: solana.Pubkey,
+    destination: solana.Pubkey,
+    owner: solana.Pubkey,
+    amount: u64,
+    decimals: u8,
+    token_program: solana.Pubkey,
+) -> solana.Instruction {
+    let data: Vec<u8> = [12]
+    data.push_u64_le(amount)
+    data.push(decimals)
+    solana.Instruction {
+        program: token_program
+        accounts: [
+            solana.AccountMeta.writable(source)
+            solana.AccountMeta.readonly(mint)
+            solana.AccountMeta.writable(destination)
+            solana.AccountMeta.signer_readonly(owner)
+        ]
+        data
+    }
+}
+
+/// Creates `wallet`'s token account for `mint` if it does not exist yet. `payer` pays the rent.
+pub fn create_token_account(
+    payer: solana.Pubkey,
+    wallet: solana.Pubkey,
+    mint: solana.Pubkey,
+    token_program: solana.Pubkey,
+) -> solana.Instruction fails { solana.PdaError } {
+    let account = solana.associated_token_address(wallet, mint, token_program)?
+    solana.Instruction {
+        program: solana.ids.ASSOCIATED_TOKEN
+        accounts: [
+            solana.AccountMeta.signer(payer)
+            solana.AccountMeta.writable(account)
+            solana.AccountMeta.readonly(wallet)
+            solana.AccountMeta.readonly(mint)
+            solana.AccountMeta.readonly(solana.ids.SYSTEM)
+            solana.AccountMeta.readonly(token_program)
+        ]
+        data: [1]
+    }
+}

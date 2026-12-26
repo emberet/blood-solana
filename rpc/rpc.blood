@@ -1,0 +1,264 @@
+/// Reading Solana over JSON-RPC. Every call asks one question and waits for the answer.
+///
+/// Nothing here signs or sends a transaction. The caller chooses the HTTP layer: provide
+/// `solana.rpc.Host` in a program and `http.Client.Stub` in a test.
+///
+/// Blood's TLS is unaudited. A server that can tamper with replies could show you a false balance
+/// or blockhash, so do not let money depend on these answers alone.
+namespace solana.rpc
+
+/// Solana's own public server. It is heavily rate limited, so use a provider's URL for real work.
+pub const MAINNET: str = "https://api.mainnet-beta.solana.com"
+pub const DEVNET: str = "https://api.devnet.solana.com"
+
+/// How settled an answer must be. `.Processed` can still be undone.
+@derive(Copy, Eq)
+pub enum Commitment { Processed, Confirmed, Finalized }
+
+pub struct Endpoint { pub url: str, pub commitment: Commitment = .Confirmed }
+
+pub enum Error {
+    /// The request did not get a good HTTP answer. 429 means too many requests.
+    Http { error: http.ClientError }
+    /// The server understood the request and refused it.
+    Refused { code: i64, message: str }
+    /// The reply was not what the RPC documentation describes.
+    BadReply { detail: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Http(e) => s.push(e.describe())
+            .Refused { code, message } => s.push("the server refused: $message ($code)")
+            .BadReply(d) => s.push("unexpected reply: $d")
+        }
+    }
+}
+
+@derive(Eq)
+pub struct Account {
+    pub lamports: u64
+    /// The program that controls the account.
+    pub owner: solana.Pubkey
+    pub data: Vec<u8>
+    pub executable: bool
+}
+
+@derive(Copy, Eq)
+pub struct Blockhash {
+    pub hash: solana.Pubkey
+    /// A transaction with this hash is dead once the chain passes this height.
+    pub last_valid_block_height: u64
+}
+
+@derive(Eq)
+pub struct SignatureInfo {
+    pub signature: solana.Signature
+    pub slot: u64
+    /// Unix time in seconds, when the server knows it.
+    pub block_time: Option<i64>
+    pub failed: bool
+}
+
+@derive(Eq)
+pub struct LandedTransaction {
+    pub slot: u64
+    pub block_time: Option<i64>
+    pub transaction: solana.Transaction
+    /// It landed and paid its fee, but its instructions were undone.
+    pub failed: bool
+    /// In lamports.
+    pub fee: u64
+    pub logs: Vec<str>
+}
+
+pub fn Endpoint.new(url: str) -> Endpoint { Endpoint { url: url.clone() } }
+
+priv fn Commitment.name(c: Commitment) -> str {
+    match c {
+        .Processed => "processed"
+        .Confirmed => "confirmed"
+        .Finalized => "finalized"
+    }
+}
+
+/// Solana keeps no history for `.Processed`, so those calls ask for `.Confirmed` instead.
+priv fn Commitment.settled(c: Commitment) -> str {
+    if c is .Processed { "confirmed" } else { c.name() }
+}
+
+/// Sends one call and returns the whole reply. `params` is JSON made in this file from addresses,
+/// signatures and numbers, so it never needs escaping.
+priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":""#
+    body.push(method)
+    body.push(r#"","params":"#)
+    body.push(params)
+    body.push("}")
+    let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body)) catch {
+        error => fail Error.Http { error }
+    }
+    // Solana answers refusals with 200, but some providers use 4xx with the same JSON inside
+    if !reply.is_ok() && refusal(reply.body) is .Some(r) { fail r }
+    let good = reply.filter_status_ok() catch { error => fail Error.Http { error } }
+    good.body
+}
+
+priv fn refusal(body: [u8]) -> Option<Error> {
+    let found = try read_refusal(body)
+    match found {
+        .Ok(r) => r
+        .Err(_) => .None
+    }
+}
+
+priv fn read_refusal(body: [u8]) -> Option<Error> fails { std.json.Bad } {
+    let .Some(e) = std.json.Cursor.new(body).opt_field("error")? else { return .None }
+    .Some(Error.Refused { code: e.field("code")?.as_i64()?, message: e.field("message")?.as_str()? })
+}
+
+/// The `result` of a reply, or the server's refusal.
+priv fn result_of(body: [u8]) -> std.json.Cursor from { body } fails { Error, std.json.Bad } {
+    if read_refusal(body)? is .Some(r) { fail r }
+    std.json.Cursor.new(body).field("result")?
+}
+
+priv fn as_key(c: std.json.Cursor) -> solana.Pubkey fails { Error } {
+    solana.Pubkey.parse(c.as_str()?) catch { _ => fail Error.BadReply("an address is not text for 32 bytes of base58") }
+}
+
+/// `["<base64>", "base64"]`
+priv fn as_data(c: std.json.Cursor) -> Vec<u8> fails { Error, std.json.Bad } {
+    std.enc.base64_decode_vec(c.index(0)?.as_str_raw()?, .Standard) catch {
+        std.Malformed { .. } => fail Error.BadReply("data is not base64")
+        _ => ?
+    }
+}
+
+/// Null, or the account.
+priv fn as_account(c: std.json.Cursor) -> Option<Account> fails { Error, std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    let lamports = c.field("lamports")?.as_u64()?
+    let owner = as_key(c.field("owner")?)?
+    let data = as_data(c.field("data")?)?
+    let executable = c.field("executable")?.as_bool()?
+    .Some(Account { lamports, owner, data, executable })
+}
+
+// ---- calls ----
+
+/// An address's SOL, in lamports. An address nobody has used has 0.
+pub fn Endpoint.balance(e: Endpoint, address: solana.Pubkey) -> u64 needs { http.Client } fails { Error } {
+    let body = e.send("getBalance", "[\"$address\",{\"commitment\":\"${e.commitment.name()}\"}]")?
+    read_balance(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_balance(body: [u8]) -> u64 fails { Error, std.json.Bad } {
+    result_of(body)?.field("value")?.as_u64()?
+}
+
+/// An account and its data, or `.None` if it does not exist.
+pub fn Endpoint.account(e: Endpoint, address: solana.Pubkey) -> Option<Account> needs { http.Client } fails { Error } {
+    let body = e.send("getAccountInfo", "[\"$address\",{\"encoding\":\"base64\",\"commitment\":\"${e.commitment.name()}\"}]")?
+    read_account(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_account(body: [u8]) -> Option<Account> fails { Error, std.json.Bad } {
+    as_account(result_of(body)?.field("value")?)?
+}
+
+/// Up to 100 accounts in one request, in the order asked.
+pub fn Endpoint.accounts(e: Endpoint, addresses: [solana.Pubkey]) -> Vec<Option<Account>> needs { http.Client } fails { Error } {
+    let quoted: Vec<str> = []
+    for a in addresses { quoted.push("\"$a\"") }
+    let list = std.text.join(quoted, ",")
+    let body = e.send("getMultipleAccounts", "[[$list],{\"encoding\":\"base64\",\"commitment\":\"${e.commitment.name()}\"}]")?
+    read_accounts(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_accounts(body: [u8]) -> Vec<Option<Account>> fails { Error, std.json.Bad } {
+    let out: Vec<Option<Account>> = []
+    let list = result_of(body)?.field("value")?
+    while list.next_elem()? is .Some(c) { out.push(as_account(c)?) }
+    out
+}
+
+/// A recent blockhash for a new transaction. It lasts about a minute.
+pub fn Endpoint.latest_blockhash(e: Endpoint) -> Blockhash needs { http.Client } fails { Error } {
+    let body = e.send("getLatestBlockhash", "[{\"commitment\":\"${e.commitment.name()}\"}]")?
+    read_blockhash(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_blockhash(body: [u8]) -> Blockhash fails { Error, std.json.Bad } {
+    let v = result_of(body)?.field("value")?
+    let hash = as_key(v.field("blockhash")?)?
+    Blockhash { hash, last_valid_block_height: v.field("lastValidBlockHeight")?.as_u64()? }
+}
+
+/// The newest transactions that mention an address, newest first. `limit` is 1 to 1,000.
+pub fn Endpoint.signatures_for(e: Endpoint, address: solana.Pubkey, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
+    let body = e.send("getSignaturesForAddress", "[\"$address\",{\"limit\":$limit,\"commitment\":\"${e.commitment.settled()}\"}]")?
+    read_signatures(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_signatures(body: [u8]) -> Vec<SignatureInfo> fails { Error, std.json.Bad } {
+    let out: Vec<SignatureInfo> = []
+    let list = result_of(body)?
+    while list.next_elem()? is .Some(c) {
+        let signature = solana.Signature.parse(c.field("signature")?.as_str()?) catch {
+            _ => fail Error.BadReply("a signature is not 64 bytes of base58")
+        }
+        out.push(SignatureInfo {
+            signature
+            slot: c.field("slot")?.as_u64()?
+            block_time: c.opt_i64("blockTime")?
+            failed: !(c.field("err")?.kind()? is .Null)
+        })
+    }
+    out
+}
+
+/// A transaction that has landed, of any version, or `.None` if the server does not have it.
+pub fn Endpoint.transaction(e: Endpoint, signature: solana.Signature) -> Option<LandedTransaction> needs { http.Client } fails { Error } {
+    let body = e.send("getTransaction", "[\"$signature\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"${e.commitment.settled()}\"}]")?
+    read_transaction(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_transaction(body: [u8]) -> Option<LandedTransaction> fails { Error, std.json.Bad } {
+    let r = result_of(body)?
+    if r.kind()? is .Null { return .None }
+    let slot = r.field("slot")?.as_u64()?
+    let block_time = r.opt_i64("blockTime")?
+    let bytes = as_data(r.field("transaction")?)?
+    let transaction = solana.Transaction.parse(bytes) catch {
+        _ => fail Error.BadReply("a transaction this library cannot read")
+    }
+    let meta = r.field("meta")?
+    let failed = !(meta.field("err")?.kind()? is .Null)
+    let fee = meta.field("fee")?.as_u64()?
+    let logs: Vec<str> = []
+    if meta.opt_field("logMessages")? is .Some(found) && !(found.kind()? is .Null) {
+        let lines = found
+        while lines.next_elem()? is .Some(line) { logs.push(line.as_str()?) }
+    }
+    .Some(LandedTransaction { slot, block_time, transaction, failed, fee, logs })
+}

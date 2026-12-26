@@ -1,0 +1,10 @@
+Workspace {
+    members: ["core", "rpc", "examples"]
+    toolchain: "0.0.23"
+    // What Blood's own http package needs to open TLS connections.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

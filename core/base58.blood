@@ -1,0 +1,103 @@
+/// Base58 with the Bitcoin alphabet, as Solana uses for addresses and signatures.
+///
+/// Not constant-time. Use it on public values only.
+namespace solana.base58
+
+const ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// Longest input `encode` and `decode` accept. The work grows with the square of the length, so
+/// text from a stranger must not be unbounded. A whole Solana transaction is 1,232 bytes.
+pub const MAX_BYTES: u64 = 1232
+pub const MAX_TEXT: u64 = 1683
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The byte at `at` is not in the alphabet.
+    BadCharacter { at: u64 }
+    /// The text holds more or fewer bytes than the caller asked for.
+    WrongLength
+    TooLong
+}
+
+/// The value of one base58 character, or 255.
+priv fn digit(c: u8) -> u8 {
+    if c >= '1' && c <= '9' { return c - '1' }
+    if c >= 'A' && c <= 'H' { return c - 'A' + 9 }
+    if c >= 'J' && c <= 'N' { return c - 'J' + 17 }
+    if c >= 'P' && c <= 'Z' { return c - 'P' + 22 }
+    if c >= 'a' && c <= 'k' { return c - 'a' + 33 }
+    if c >= 'm' && c <= 'z' { return c - 'm' + 44 }
+    255
+}
+
+/// Bytes to base58 text. Each leading zero byte becomes one leading '1'.
+pub fn encode(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() > MAX_BYTES { fail .TooLong }
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+
+    // base-58 digits, least significant first
+    let digits: Vec<u8> = Vec.with_capacity(bytes.len() * 138 / 100 + 1)
+    for i in zeros..bytes.len() {
+        let carry: u32 = bytes[i].to_u32()
+        for d in mut digits {
+            carry += d.to_u32() << 8
+            d = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    for _ in 0..zeros { out.push_byte('1') }
+    let k: u64 = digits.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(ALPHABET[digits[k].to_u64()])
+    }
+    // the alphabet is ASCII, so this cannot fail
+    out.to_str() ?? ""
+}
+
+/// Base58 text to bytes.
+pub fn decode(text: str) -> Vec<u8> fails { Error } {
+    if text.len() > MAX_TEXT { fail .TooLong }
+    let zeros: u64 = 0
+    while zeros < text.len() && text.byte(zeros) == '1' { zeros += 1 }
+
+    // base-256 digits, least significant first
+    let low: Vec<u8> = Vec.with_capacity(text.len() * 733 / 1000 + 1)
+    for i in zeros..text.len() {
+        let d = digit(text.byte(i))
+        if d == 255 { fail .BadCharacter(i) }
+        let carry: u32 = d.to_u32()
+        for b in mut low {
+            carry += b.to_u32() * 58
+            b = (carry & 255).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            low.push((carry & 255).to_u8())
+            carry = carry >> 8
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(zeros + low.len())
+    for _ in 0..zeros { out.push(0) }
+    let k: u64 = low.len()
+    while k > 0 {
+        k -= 1
+        out.push(low[k])
+    }
+    out
+}
+
+/// Decodes exactly `out.len()` bytes into `out`, for addresses (32) and signatures (64).
+pub fn decode_exact(text: str, mut out: [u8]) fails { Error } {
+    let bytes = decode(text)?
+    if bytes.len() != out.len() { fail .WrongLength }
+    let _ = std.slice.copy_bytes(mut out, bytes)
+}

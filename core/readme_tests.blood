@@ -1,0 +1,15 @@
+/// The example in README.md, kept working.
+namespace solana.readme
+
+priv fn send_sol(from: solana.Pubkey, to: solana.Pubkey, blockhash: solana.Pubkey) -> str fails { solana.BuildError } {
+    let message = solana.Message.build(from, [solana.instructions.transfer(from, to, 1_000_000)], blockhash)?
+    solana.Transaction.unsigned(move message)?.to_base64()
+}
+
+test "readme: an unsigned transfer reads back" {
+    let from = solana.Pubkey.parse("BJE5MMbqXjVwjAF7oxwPYXnTXDyspzZyt4vwenNw5ruG")?
+    let to = solana.Pubkey.parse("7dGbd2QZcCKcTndnHcTL8q7SMVXAkp688NTQYwrRCrar")?
+    let text = send_sol(from, to, solana.ids.USDC)?
+    let t = solana.Transaction.parse(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)?
+    assert t.message.fee_payer() == .Some(from)
+}

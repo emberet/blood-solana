@@ -1,0 +1,97 @@
+/// Is a 32-byte value a point on Ed25519? Solana needs this to derive addresses that no private
+/// key can control.
+///
+/// The answer follows curve25519-dalek's `CompressedEdwardsY::decompress`, which Solana's own
+/// runtime uses: the top bit is the sign of x and is ignored, and y is taken mod p.
+///
+/// Running time depends on nothing secret because addresses are public. Do not reuse this
+/// arithmetic for private keys.
+namespace solana.curve
+
+// A field element mod p = 2^255 - 19 is sixteen signed 16-bit limbs, least significant first,
+// the layout TweetNaCl made well known. It is short enough to check by eye.
+
+const D: [i64; 16] = [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+]
+
+/// Moves what overflows 16 bits up a limb. 2^256 = 38 mod p, so the top wraps to the bottom.
+priv fn carry(mut o: [i64; 16]) {
+    let c: i64 = 0
+    for i in 0..16u64 {
+        let v = o[i] + c
+        c = v >> 16
+        o[i] = v - (c << 16)
+    }
+    o[0] += 38 * c
+}
+
+priv fn mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t: [i64; 31] = [0; 31]
+    for i in 0..16u64 {
+        for j in 0..16u64 { t[i + j] += a[i] * b[j] }
+    }
+    let o: [i64; 16] = [0; 16]
+    for i in 0..15u64 { o[i] = t[i] + 38 * t[i + 16] }
+    o[15] = t[15]
+    carry(mut o)
+    carry(mut o)
+    o
+}
+
+/// The one encoding below p of a field element, as sixteen limbs in 0..65535.
+priv fn canonical(a: [i64; 16]) -> [i64; 16] {
+    let t = a
+    carry(mut t)
+    carry(mut t)
+    carry(mut t)
+    // t is now in 0..2^256, so taking p away at most twice is enough
+    for _ in 0..2u64 {
+        let m: [i64; 16] = [0; 16]
+        m[0] = t[0] - 0xffed
+        for i in 1..15u64 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let below = ((m[15] >> 16) & 1) == 1
+        m[14] = m[14] & 0xffff
+        if !below { t = m }
+    }
+    t
+}
+
+/// a^((p - 1) / 2): 1 for a nonzero square, 0 for zero, p - 1 for a non-square.
+/// The exponent is 2^254 - 10, whose bits are all ones except bits 0 and 3.
+priv fn euler(a: [i64; 16]) -> [i64; 16] {
+    let r = a
+    let bit: u64 = 253
+    while bit > 0 {
+        bit -= 1
+        r = mul(r, r)
+        if bit != 0 && bit != 3 { r = mul(r, a) }
+    }
+    canonical(r)
+}
+
+pub fn is_on_curve(point: [u8; 32]) -> bool {
+    let y: [i64; 16] = [0; 16]
+    for i in 0..16u64 { y[i] = point[2 * i].to_i64() + (point[2 * i + 1].to_i64() << 8) }
+    y[15] = y[15] & 0x7fff
+
+    // x^2 = (y^2 - 1) / (d y^2 + 1). u / v is a square exactly when u * v is, and v is never 0.
+    let yy = mul(y, y)
+    let u = yy
+    u[0] -= 1
+    let v = mul(D, yy)
+    v[0] += 1
+    let symbol = euler(mul(u, v))
+
+    // a square is 1 or 0; a non-square is p - 1, whose upper limbs are not zero
+    if symbol[0] > 1 { return false }
+    for i in 1..16u64 {
+        if symbol[i] != 0 { return false }
+    }
+    true
+}

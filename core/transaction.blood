@@ -1,0 +1,377 @@
+namespace solana
+
+/// The most bytes a legacy or v0 transaction may have on the wire.
+pub const MAX_TRANSACTION_BYTES: u64 = 1232
+
+/// The most bytes a v1 transaction may have.
+pub const MAX_V1_TRANSACTION_BYTES: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum ParseError {
+    /// The bytes end before the transaction does.
+    Truncated
+    /// A length prefix is over 65,535 or is not in its shortest form.
+    BadLength
+    /// A message version other than legacy, 0 and 1.
+    UnsupportedVersion { version: u8 }
+    NoSignatures
+    /// The signature count and the message header disagree.
+    SignatureCount
+    /// An instruction names a program that is not among the message's own keys.
+    BadProgramIndex
+    /// A v1 setting this library does not know, or half of a two-part one.
+    BadConfig
+    /// Bytes are left over after the transaction.
+    TrailingBytes
+}
+
+@derive(Copy, Eq)
+pub enum Version { Legacy, V0, V1 }
+
+/// How the keys at the front of a message are split. Signers come first, and within signers and
+/// non-signers the writable keys come first.
+@derive(Copy, Eq)
+pub struct Header { pub required_signatures: u8, pub readonly_signed: u8, pub readonly_unsigned: u8 }
+
+/// One instruction inside a message. The indexes count the message's own keys first, then the
+/// writable and then the read-only addresses its lookup tables load.
+@derive(Eq)
+pub struct CompiledInstruction { pub program_index: u8, pub accounts: Vec<u8>, pub data: Vec<u8> }
+
+/// Addresses a v0 message loads from an on-chain table, by their position in it.
+@derive(Eq)
+pub struct AddressLookup { pub table: Pubkey, pub writable: Vec<u8>, pub readonly: Vec<u8> }
+
+/// The limits and fee a v1 message carries in its header. Legacy and v0 messages use compute
+/// budget instructions instead, and leave all of these `.None`.
+@derive(Copy, Eq)
+pub struct Config {
+    /// The whole priority fee, in lamports. Missing means 0.
+    pub priority_fee: Option<u64> = .None
+    /// Missing means 0, so a transaction that runs any program needs it.
+    pub compute_unit_limit: Option<u32> = .None
+    /// The most account data the transaction may load, in bytes. Missing means 0.
+    pub loaded_accounts_bytes: Option<u32> = .None
+    /// A multiple of 1,024 from 32,768 to 262,144. Missing means 32,768.
+    pub heap_bytes: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct Message {
+    pub version: Version
+    pub header: Header
+    pub keys: Vec<Pubkey>
+    pub recent_blockhash: Pubkey
+    pub instructions: Vec<CompiledInstruction>
+    /// Only v0 messages have these.
+    pub lookups: Vec<AddressLookup> = []
+    /// Only v1 messages have these.
+    pub config: Config = Config {}
+}
+
+@derive(Eq)
+pub struct Transaction { pub signatures: Vec<Signature>, pub message: Message }
+
+// ---- reading ----
+
+priv fn need_u8(mut r: std.bytes.Reader) -> u8 fails { ParseError } {
+    if r.u8() is .Some(b) { b } else { fail ParseError.Truncated }
+}
+
+priv fn need_key(mut r: std.bytes.Reader) -> Pubkey fails { ParseError } {
+    let .Some(b) = r.take(32) else { fail ParseError.Truncated }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut bytes, b)
+    Pubkey { bytes }
+}
+
+/// Solana's "compact-u16": seven bits a byte, low bits first, at most three bytes.
+priv fn need_length(mut r: std.bytes.Reader) -> u64 fails { ParseError } {
+    let value: u64 = 0
+    for i in 0..3u64 {
+        let b = need_u8(mut r)?
+        value = value | ((b & 0x7f).to_u64() << (7 * i))
+        if b & 0x80 == 0 {
+            // a zero last byte means a shorter form exists
+            if (i > 0 && b == 0) || value > 0xffff { fail ParseError.BadLength }
+            return value
+        }
+    }
+    fail ParseError.BadLength
+}
+
+priv fn need_list(mut r: std.bytes.Reader) -> Vec<u8> fails { ParseError } {
+    let n = need_length(mut r)?
+    let .Some(b) = r.take(n) else { fail ParseError.Truncated }
+    b.to_vec()
+}
+
+priv fn need_u32(mut r: std.bytes.Reader) -> u32 fails { ParseError } {
+    if r.u32_le() is .Some(x) { x } else { fail ParseError.Truncated }
+}
+
+priv fn need_u16(mut r: std.bytes.Reader) -> u16 fails { ParseError } {
+    if r.u16_le() is .Some(x) { x } else { fail ParseError.Truncated }
+}
+
+priv fn need_bytes(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { ParseError } {
+    let .Some(b) = r.take(n) else { fail ParseError.Truncated }
+    b.to_vec()
+}
+
+/// Bits 0 and 1 are one 8-byte fee. Bits 2, 3 and 4 are 4 bytes each.
+priv fn need_config(mut r: std.bytes.Reader, mask: u32) -> Config fails { ParseError } {
+    if mask > 0x1f || mask & 3 == 1 || mask & 3 == 2 { fail ParseError.BadConfig }
+    let c = Config {}
+    if mask & 3 == 3 {
+        let low = need_u32(mut r)?
+        let high = need_u32(mut r)?
+        c.priority_fee = .Some(low.to_u64() | (high.to_u64() << 32))
+    }
+    if mask & 4 != 0 { c.compute_unit_limit = .Some(need_u32(mut r)?) }
+    if mask & 8 != 0 { c.loaded_accounts_bytes = .Some(need_u32(mut r)?) }
+    if mask & 16 != 0 { c.heap_bytes = .Some(need_u32(mut r)?) }
+    c
+}
+
+/// A v1 message after its version byte: SIMD-0385. All the counts come first, and the
+/// instructions' sizes come before any of their contents.
+priv fn need_v1(mut r: std.bytes.Reader) -> Message fails { ParseError } {
+    let header = Header {
+        required_signatures: need_u8(mut r)?
+        readonly_signed: need_u8(mut r)?
+        readonly_unsigned: need_u8(mut r)?
+    }
+    let mask = need_u32(mut r)?
+    let recent_blockhash = need_key(mut r)?
+    let instruction_count = need_u8(mut r)?.to_u64()
+    let key_count = need_u8(mut r)?.to_u64()
+    if r.remaining() < key_count * 32 { fail ParseError.Truncated }
+    let keys: Vec<Pubkey> = Vec.with_capacity(key_count)
+    for _ in 0..key_count { keys.push(need_key(mut r)?) }
+    let config = need_config(mut r, mask)?
+
+    let sizes: Vec<(u8, u64, u64)> = Vec.with_capacity(instruction_count)
+    for _ in 0..instruction_count {
+        let program_index = need_u8(mut r)?
+        if program_index.to_u64() >= key_count { fail ParseError.BadProgramIndex }
+        let accounts = need_u8(mut r)?.to_u64()
+        let data = need_u16(mut r)?.to_u64()
+        sizes.push((program_index, accounts, data))
+    }
+    let instructions: Vec<CompiledInstruction> = Vec.with_capacity(instruction_count)
+    for size in sizes {
+        let accounts = need_bytes(mut r, size.1)?
+        let data = need_bytes(mut r, size.2)?
+        instructions.push(CompiledInstruction { program_index: size.0, accounts, data })
+    }
+    Message { version: .V1, header, keys, recent_blockhash, instructions, config }
+}
+
+priv fn need_signatures(mut r: std.bytes.Reader, count: u64) -> Vec<Signature> fails { ParseError } {
+    if r.remaining() < count * 64 { fail ParseError.Truncated }
+    let out: Vec<Signature> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(b) = r.take(64) else { fail ParseError.Truncated }
+        let .Some(s) = Signature.from_slice(b) else { fail ParseError.Truncated }
+        out.push(s)
+    }
+    out
+}
+
+priv fn need_message(mut r: std.bytes.Reader) -> Message fails { ParseError } {
+    let first = need_u8(mut r)?
+    if first == 0x81 { return need_v1(mut r)? }
+    let version: Version = .Legacy
+    let required = first
+    if first & 0x80 != 0 {
+        if first != 0x80 { fail ParseError.UnsupportedVersion(first & 0x7f) }
+        version = .V0
+        required = need_u8(mut r)?
+    }
+    let header = Header {
+        required_signatures: required
+        readonly_signed: need_u8(mut r)?
+        readonly_unsigned: need_u8(mut r)?
+    }
+
+    let key_count = need_length(mut r)?
+    // check the size before reserving memory for it
+    if r.remaining() < key_count * 32 { fail ParseError.Truncated }
+    let keys: Vec<Pubkey> = Vec.with_capacity(key_count)
+    for _ in 0..key_count { keys.push(need_key(mut r)?) }
+    let recent_blockhash = need_key(mut r)?
+
+    let instructions: Vec<CompiledInstruction> = []
+    for _ in 0..need_length(mut r)? {
+        let program_index = need_u8(mut r)?
+        if program_index.to_u64() >= key_count { fail ParseError.BadProgramIndex }
+        let accounts = need_list(mut r)?
+        let data = need_list(mut r)?
+        instructions.push(CompiledInstruction { program_index, accounts, data })
+    }
+
+    let lookups: Vec<AddressLookup> = []
+    if version == .V0 {
+        for _ in 0..need_length(mut r)? {
+            let table = need_key(mut r)?
+            let writable = need_list(mut r)?
+            let readonly = need_list(mut r)?
+            lookups.push(AddressLookup { table, writable, readonly })
+        }
+    }
+    Message { version, header, keys, recent_blockhash, instructions, lookups }
+}
+
+/// Reads one message and refuses anything after it.
+pub fn Message.parse(bytes: [u8]) -> Message fails { ParseError } {
+    let r = std.bytes.Reader.new(bytes)
+    let m = need_message(mut r)?
+    if !r.is_empty() { fail ParseError.TrailingBytes }
+    m
+}
+
+/// Reads one transaction of any version. It does not check the signatures.
+///
+/// Legacy and v0 put the signatures first and v1 puts them last. The first byte tells them
+/// apart: it is a signature count, never over 127, or the v1 mark, 129.
+pub fn Transaction.parse(bytes: [u8]) -> Transaction fails { ParseError } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.peek_u8() is .Some(first) && first == 0x81 {
+        let message = need_message(mut r)?
+        let count = message.header.required_signatures.to_u64()
+        if count == 0 { fail ParseError.NoSignatures }
+        let signatures = need_signatures(mut r, count)?
+        if !r.is_empty() { fail ParseError.TrailingBytes }
+        return Transaction { signatures, message }
+    }
+    let count = need_length(mut r)?
+    if count == 0 { fail ParseError.NoSignatures }
+    let signatures = need_signatures(mut r, count)?
+    let message = need_message(mut r)?
+    if message.version == .V1 { fail ParseError.UnsupportedVersion(1) }
+    if !r.is_empty() { fail ParseError.TrailingBytes }
+    if message.header.required_signatures.to_u64() != count { fail ParseError.SignatureCount }
+    Transaction { signatures, message }
+}
+
+// ---- asking ----
+
+/// The account that pays the fee: the first key.
+pub fn Message.fee_payer(m: Message) -> Option<Pubkey> { m.keys.get_cloned(0) }
+
+/// Must the key at `i` sign?
+pub fn Message.is_signer(m: Message, i: u64) -> bool { i < m.header.required_signatures.to_u64() }
+
+/// Does the message ask to write to its own key at `i`? Keys from lookup tables are not covered.
+pub fn Message.is_writable(m: Message, i: u64) -> bool {
+    let n = m.keys.len()
+    let signed = m.header.required_signatures.to_u64()
+    if i >= n { return false }
+    if i < signed { return i + m.header.readonly_signed.to_u64() < signed }
+    i + m.header.readonly_unsigned.to_u64() < n
+}
+
+/// The program an instruction calls.
+pub fn Message.program_of(m: Message, ix: CompiledInstruction) -> Option<Pubkey> {
+    m.keys.get_cloned(ix.program_index.to_u64())
+}
+
+/// The transaction's id: its first signature.
+pub fn Transaction.id(t: Transaction) -> Option<Signature> { t.signatures.get_cloned(0) }
+
+// ---- writing ----
+
+priv fn put_length(mut out: Vec<u8>, n: u64) requires n <= 0xffff {
+    let rest = n
+    while rest > 0x7f {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn put_list(mut out: Vec<u8>, xs: [u8]) {
+    put_length(mut out, xs.len())
+    out.push_bytes(xs)
+}
+
+priv fn put_v1(mut out: Vec<u8>, m: Message) {
+    let c = m.config
+    let mask: u32 = 0
+    if c.priority_fee.is_some() { mask = mask | 3 }
+    if c.compute_unit_limit.is_some() { mask = mask | 4 }
+    if c.loaded_accounts_bytes.is_some() { mask = mask | 8 }
+    if c.heap_bytes.is_some() { mask = mask | 16 }
+    out.push(0x81)
+    out.push(m.header.required_signatures)
+    out.push(m.header.readonly_signed)
+    out.push(m.header.readonly_unsigned)
+    out.push_u32_le(mask)
+    out.push_bytes(m.recent_blockhash.bytes)
+    out.push(m.instructions.len().to_u8())
+    out.push(m.keys.len().to_u8())
+    for k in m.keys { out.push_bytes(k.bytes) }
+    if c.priority_fee is .Some(x) { out.push_u64_le(x) }
+    if c.compute_unit_limit is .Some(x) { out.push_u32_le(x) }
+    if c.loaded_accounts_bytes is .Some(x) { out.push_u32_le(x) }
+    if c.heap_bytes is .Some(x) { out.push_u32_le(x) }
+    for ix in m.instructions {
+        out.push(ix.program_index)
+        out.push(ix.accounts.len().to_u8())
+        out.push_u16_le(ix.data.len().to_u16())
+    }
+    for ix in m.instructions {
+        out.push_bytes(ix.accounts)
+        out.push_bytes(ix.data)
+    }
+}
+
+/// The bytes a wallet signs.
+pub fn Message.to_bytes(m: Message) -> Vec<u8> {
+    if m.version == .V1 {
+        let v1: Vec<u8> = Vec.with_capacity(MAX_V1_TRANSACTION_BYTES)
+        put_v1(mut v1, m)
+        return v1
+    }
+    let out: Vec<u8> = Vec.with_capacity(MAX_TRANSACTION_BYTES)
+    if m.version == .V0 { out.push(0x80) }
+    out.push(m.header.required_signatures)
+    out.push(m.header.readonly_signed)
+    out.push(m.header.readonly_unsigned)
+    put_length(mut out, m.keys.len())
+    for k in m.keys { out.push_bytes(k.bytes) }
+    out.push_bytes(m.recent_blockhash.bytes)
+    put_length(mut out, m.instructions.len())
+    for ix in m.instructions {
+        out.push(ix.program_index)
+        put_list(mut out, ix.accounts)
+        put_list(mut out, ix.data)
+    }
+    if m.version == .V0 {
+        put_length(mut out, m.lookups.len())
+        for l in m.lookups {
+            out.push_bytes(l.table.bytes)
+            put_list(mut out, l.writable)
+            put_list(mut out, l.readonly)
+        }
+    }
+    out
+}
+
+pub fn Transaction.to_bytes(t: Transaction) -> Vec<u8> {
+    if t.message.version == .V1 {
+        let v1 = t.message.to_bytes()
+        for s in t.signatures { v1.push_bytes(s.bytes) }
+        return v1
+    }
+    let out: Vec<u8> = Vec.with_capacity(MAX_TRANSACTION_BYTES)
+    put_length(mut out, t.signatures.len())
+    for s in t.signatures { out.push_bytes(s.bytes) }
+    let body = t.message.to_bytes()
+    out.push_bytes(body)
+    out
+}
+
+/// Base64 text, the form wallets and RPC servers take.
+pub fn Transaction.to_base64(t: Transaction) -> str { std.enc.base64_str(t.to_bytes(), .Standard) }

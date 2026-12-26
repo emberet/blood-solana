@@ -1,0 +1,75 @@
+/// Reads transactions, one base64 text a line, and prints what is in each. No network.
+///
+///     blood run examples.inspect.main < transactions.txt
+namespace examples.inspect
+
+priv fn option_text<T: std.Show>(x: Option<T>) -> str {
+    match x {
+        .Some(v) => "$v"
+        .None => "-"
+    }
+}
+
+/// One line with every field, so two parsers can be compared with `diff`.
+pub fn describe(t: solana.Transaction) -> str {
+    let m = t.message
+    let version = match m.version {
+        .Legacy => "legacy"
+        .V0 => "0"
+        .V1 => "1"
+    }
+    let h = m.header
+    let out = "v=$version;h=${h.required_signatures},${h.readonly_signed},${h.readonly_unsigned};s="
+    for s in t.signatures { out.push("$s,") }
+    out.push(";k=")
+    for k in m.keys { out.push("$k,") }
+    out.push(";b=${m.recent_blockhash};i=")
+    for ix in m.instructions {
+        out.push("${ix.program_index}:${std.enc.hex_str(ix.accounts)}:${std.enc.hex_str(ix.data)},")
+    }
+    out.push(";l=")
+    for l in m.lookups { out.push("${l.table}:${std.enc.hex_str(l.writable)}:${std.enc.hex_str(l.readonly)},") }
+    let c = m.config
+    out.push(";c=${option_text(c.priority_fee)},${option_text(c.compute_unit_limit)},")
+    out.push("${option_text(c.loaded_accounts_bytes)},${option_text(c.heap_bytes)}")
+    out
+}
+
+priv fn reason(e: solana.ParseError) -> str {
+    match e {
+        .Truncated => "truncated"
+        .BadLength => "bad length"
+        .UnsupportedVersion(v) => "unsupported version $v"
+        .NoSignatures => "no signatures"
+        .SignatureCount => "signature count"
+        .BadProgramIndex => "bad program index"
+        .BadConfig => "bad config"
+        .TrailingBytes => "trailing bytes"
+    }
+}
+
+/// The description of one line, or why it could not be read.
+pub fn line_report(line: str) -> str {
+    let bytes = try std.enc.base64_decode_vec(std.bytes.of_str(line), .Standard)
+    match bytes {
+        .Err(_) => "error: not base64"
+        .Ok(b) => match try solana.Transaction.parse(b) {
+            .Ok(t) => {
+                // writing it back must give the same bytes
+                if t.to_bytes() == b { describe(t) } else { "error: round trip" }
+            }
+            .Err(e) => "error: ${reason(e)}"
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        out.push_str(line_report(line))
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}

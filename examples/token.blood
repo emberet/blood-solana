@@ -1,0 +1,53 @@
+/// Looks up a token and its newest transactions on mainnet.
+///
+///     blood run examples.token.main -- EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+namespace examples.token
+
+priv fn authority(a: Option<solana.Pubkey>) -> str {
+    match a {
+        .Some(k) => "$k"
+        .None => "nobody"
+    }
+}
+
+priv fn report(address: solana.Pubkey) -> str needs { http.Client } fails { solana.rpc.Error } {
+    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+    let .Some(account) = server.account(address)? else { return "no such account\n" }
+    let by_token_program = account.owner == solana.ids.TOKEN || account.owner == solana.ids.TOKEN_2022
+    let .Some(mint) = solana.Mint.parse(account.data) else { return "not a token mint\n" }
+    if !by_token_program { return "not a token mint\n" }
+    let out = "mint      $address\n"
+    out.push("supply    ${mint.supply} units, ${mint.decimals} decimals\n")
+    out.push("can mint  ${authority(mint.mint_authority)}\n")
+    out.push("can freeze ${authority(mint.freeze_authority)}\n")
+    for s in server.signatures_for(address, 3)? {
+        let state = if s.failed { "failed" } else { "ok" }
+        out.push("slot ${s.slot} $state ${s.signature}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: token MINT_ADDRESS")
+        return 2
+    }
+    let address = solana.Pubkey.parse(args[0]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("that is not a Solana address")
+            return 2
+        }
+    }
+    let text = try { provide { solana.rpc.Host } { report(address)? } }
+    match text {
+        .Ok(t) => {
+            std.sys.Stdio.write_out(t)?
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}

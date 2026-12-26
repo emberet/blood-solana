@@ -1,0 +1,153 @@
+/// Building transactions for a wallet to sign. Nothing here holds a key or signs.
+namespace solana
+
+/// An account an instruction uses, and what it does with it.
+@derive(Copy, Eq)
+pub struct AccountMeta { pub key: Pubkey, pub signer: bool, pub writable: bool }
+
+/// A call to a program, before a message numbers its accounts.
+@derive(Eq)
+pub struct Instruction { pub program: Pubkey, pub accounts: Vec<AccountMeta>, pub data: Vec<u8> }
+
+@derive(Copy, Eq)
+pub enum BuildError {
+    NoInstructions
+    /// More than 256 different accounts or 127 signers. For v1, more than 64 or 12.
+    TooManyAccounts
+    /// v1 allows 64.
+    TooManyInstructions
+    /// A v1 message needs a compute unit limit and a loaded accounts limit.
+    MissingLimit
+    BadHeapSize
+    /// Over 1,232 bytes once signed (4,096 for v1), or already over it before the addresses are counted. Split the work across transactions.
+    TooLarge { bytes: u64 }
+}
+
+pub fn AccountMeta.signer(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: true, writable: true } }
+pub fn AccountMeta.signer_readonly(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: true, writable: false } }
+pub fn AccountMeta.writable(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: false, writable: true } }
+pub fn AccountMeta.readonly(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: false, writable: false } }
+
+/// Merges one use of an account into the list. An account that signs or is written anywhere in
+/// the transaction does so for all of it.
+priv fn note_account(mut metas: Vec<AccountMeta>, a: AccountMeta) {
+    for m in mut metas {
+        if m.key == a.key {
+            m.signer = m.signer || a.signer
+            m.writable = m.writable || a.writable
+            return
+        }
+    }
+    metas.push(a)
+}
+
+/// Writable signers, read-only signers, writable others, read-only others.
+priv fn rank(a: AccountMeta) -> u8 {
+    match (a.signer, a.writable) {
+        (true, true) => 0
+        (true, false) => 1
+        (false, true) => 2
+        (false, false) => 3
+    }
+}
+
+/// Numbers the accounts of `instructions` and makes a v0 message without lookup tables. The
+/// payer is always first, and each group is sorted by address, which is the order Solana's own
+/// Rust SDK produces. Set the fee with `instructions.compute_unit_price`.
+pub fn Message.build(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
+    number_accounts(payer, instructions, recent_blockhash, .V0, MAX_TRANSACTION_BYTES)?
+}
+
+/// The same in the older legacy form, for wallets and programs that need it.
+pub fn Message.build_legacy(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
+    number_accounts(payer, instructions, recent_blockhash, .Legacy, MAX_TRANSACTION_BYTES)?
+}
+
+/// A v1 message, which may be up to 4,096 bytes. Compute budget instructions do nothing in v1.
+/// The fee and limits are in `config`, and both limits must be set, because a missing one means
+/// 0 and the transaction would fail.
+pub fn Message.build_v1(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey, config: Config) -> Message fails { BuildError } {
+    if config.compute_unit_limit.is_none() || config.loaded_accounts_bytes.is_none() { fail .MissingLimit }
+    if config.heap_bytes is .Some(h) {
+        if h % 1024 != 0 || h < 32_768 || h > 262_144 { fail .BadHeapSize }
+    }
+    if instructions.len() > 64 { fail .TooManyInstructions }
+    let m = number_accounts(payer, instructions, recent_blockhash, .V1, MAX_V1_TRANSACTION_BYTES)?
+    if m.keys.len() > 64 { fail .TooManyAccounts }
+    if m.header.required_signatures > 12 { fail .TooManyAccounts }
+    m.config = config
+    m
+}
+
+priv fn number_accounts(
+    payer: Pubkey,
+    instructions: [Instruction],
+    recent_blockhash: Pubkey,
+    version: Version,
+    max_bytes: u64,
+) -> Message fails { BuildError } {
+    if instructions.is_empty() { fail .NoInstructions }
+    let size: u64 = 0
+    for ix in instructions { size += ix.accounts.len() + ix.data.len() }
+    if size > max_bytes { fail .TooLarge(size) }
+    let metas: Vec<AccountMeta> = []
+    for ix in instructions {
+        note_account(mut metas, AccountMeta.readonly(ix.program))
+        for a in ix.accounts { note_account(mut metas, a) }
+    }
+    let rest: Vec<AccountMeta> = []
+    for m in metas {
+        if m.key != payer { rest.push(m) }
+    }
+    if rest.len() > 255 { fail .TooManyAccounts }
+    // the first byte of a message has room for 127 signers
+    if rest.count({ m => m.signer }) > 126 { fail .TooManyAccounts }
+    rest.sort_by { a, b =>
+        let (ra, rb) = (rank(a), rank(b))
+        if ra != rb { ra.cmp(rb) } else { std.bytes.cmp(a.key.bytes, b.key.bytes) }
+    }
+
+    let keys: Vec<Pubkey> = [payer]
+    let header = Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
+    for m in rest {
+        keys.push(m.key)
+        if m.signer {
+            header.required_signatures += 1
+            if !m.writable { header.readonly_signed += 1 }
+        } else if !m.writable {
+            header.readonly_unsigned += 1
+        }
+    }
+
+    let compiled: Vec<CompiledInstruction> = []
+    for ix in instructions {
+        let accounts: Vec<u8> = []
+        for a in ix.accounts { accounts.push(index_of(keys, a.key)) }
+        compiled.push(CompiledInstruction {
+            program_index: index_of(keys, ix.program)
+            accounts
+            data: ix.data.clone()
+        })
+    }
+    Message { version, header, keys, recent_blockhash, instructions: compiled }
+}
+
+priv fn index_of(keys: [Pubkey], key: Pubkey) -> u8 {
+    for i in 0..keys.len() {
+        if keys[i] == key { return i.to_u8() }
+    }
+    // `Message.build` puts every account in `keys` before it asks
+    assert false
+    0
+}
+
+/// A transaction with every signature blank, for a wallet to fill in.
+pub fn Transaction.unsigned(move message: Message) -> Transaction fails { BuildError } {
+    let blank = Signature { bytes: [0; 64] }
+    let signatures: Vec<Signature> = Vec.filled(message.header.required_signatures.to_u64(), blank)
+    let t = Transaction { signatures, message }
+    let bytes = t.to_bytes().len()
+    let most = if t.message.version == .V1 { MAX_V1_TRANSACTION_BYTES } else { MAX_TRANSACTION_BYTES }
+    if bytes > most { fail .TooLarge(bytes) }
+    t
+}

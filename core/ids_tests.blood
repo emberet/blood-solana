@@ -1,0 +1,12 @@
+namespace solana.ids
+
+test "ids: every constant matches its base58 text" {
+    assert SYSTEM.to_base58() == "11111111111111111111111111111111"
+    assert TOKEN.to_base58() == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    assert TOKEN_2022.to_base58() == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    assert ASSOCIATED_TOKEN.to_base58() == "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    assert COMPUTE_BUDGET.to_base58() == "ComputeBudget111111111111111111111111111111"
+    assert WRAPPED_SOL.to_base58() == "So11111111111111111111111111111111111111112"
+    assert USDC.to_base58() == "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    assert PUMP_FUN.to_base58() == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+}

@@ -1,0 +1,134 @@
+namespace solana.rpc
+
+// The replies are ones Solana's public server really sent, on 2026-12-26, with unused fields cut.
+
+const USDC_REPLY: str = r#"{"jsonrpc":"2.0","result":{"context":{"apiVersion":"4.5.1","slot":486278013},"value":{"data":["AQAAAJj+huiNm+Lqi8HMpIeLKYjCQPUrhCS/tA7Rot3LXhmbt5VShPxjHAAGAQEAAABicKqKWcWUBbRShshncubNEm6bil06OFNtN/e0FOi2Zw==","base64"],"executable":false,"lamports":564857690633,"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","rentEpoch":18446744073709551615,"space":82}},"id":1}"#
+
+/// Runs `body` against a server that answers every call with `reply`, and returns what was asked.
+priv fn asked(status: u16, reply: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Post, .Any, status, reply)
+}
+
+priv fn last_body() -> str needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    match all[all.len() - 1].body {
+        .Json(data) => data.clone()
+        _ => "not JSON"
+    }
+}
+
+test "rpc: balance asks the right question and reads the answer" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":486278017},"value":564857690633},"id":1}"#)
+        assert Endpoint.new(MAINNET).balance(solana.ids.USDC)? == 564_857_690_633
+        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",{"commitment":"confirmed"}]}"#
+    }
+}
+
+test "rpc: the USDC mint reads as an account and as a mint" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, USDC_REPLY)
+        let .Some(a) = Endpoint.new(MAINNET).account(solana.ids.USDC)? else { fail NotFound {} }
+        assert a.owner == solana.ids.TOKEN
+        assert !a.executable
+        let .Some(m) = solana.Mint.parse(a.data) else { fail NotFound {} }
+        assert m.decimals == 6
+        assert m.supply == 7_991_235_550_811_575
+        assert m.mint_authority.is_some() && m.freeze_authority.is_some()
+        assert solana.TokenAccount.parse(a.data).is_none()
+    }
+}
+
+test "rpc: an account that does not exist is None" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":1},"value":null},"id":1}"#)
+        assert Endpoint.new(DEVNET).account(solana.ids.USDC)?.is_none()
+    }
+}
+
+test "rpc: several accounts keep their order" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":1},"value":[null,{"data":["AQI=","base64"],"executable":true,"lamports":5,"owner":"11111111111111111111111111111111"}]},"id":1}"#)
+        let got = Endpoint.new(MAINNET).accounts([solana.ids.USDC, solana.ids.TOKEN])?
+        assert got.len() == 2 && got[0].is_none()
+        assert got[1] == .Some(Account { lamports: 5, owner: solana.ids.SYSTEM, data: [1, 2], executable: true })
+        assert last_body().contains(r#"[["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],{"#)
+    }
+}
+
+test "rpc: latest blockhash" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":486278016},"value":{"blockhash":"3NW9ymqUBDQTX68HvnPVTEeHehDQaNBtNsfLPPDYro78","lastValidBlockHeight":464278021}},"id":1}"#)
+        let b = Endpoint.new(MAINNET).latest_blockhash()?
+        assert b.hash.to_base58() == "3NW9ymqUBDQTX68HvnPVTEeHehDQaNBtNsfLPPDYro78"
+        assert b.last_valid_block_height == 464_278_021
+    }
+}
+
+test "rpc: recent signatures, one failed" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":[{"blockTime":1798305604,"err":null,"signature":"3sggeCtwPGnhdeBiNRY2G7eXqa13PTmYJsxexMTFcrHUK6v92TeNXWhMx6pnzEd7TJvaTyixpBxUBQ1TBBw4e2S5","slot":486278024},{"blockTime":null,"err":{"InstructionError":[2,{"Custom":6001}]},"signature":"3nfRERzQZoB5cFQHWzGVE2wtGgS31kcrRHy4vQKpx9QPXtq2vfuDCj3M5Qqxkza5MXCW3aTS1Se2HwoMxVrzkxXH","slot":486278024}],"id":1}"#)
+        let got = Endpoint { url: MAINNET.clone(), commitment: .Processed }.signatures_for(solana.ids.PUMP_FUN, 2)?
+        assert got.len() == 2
+        assert !got[0].failed && got[0].block_time == .Some(1_798_305_604)
+        assert got[1].failed && got[1].block_time.is_none()
+        assert last_body().contains(r#""limit":2,"commitment":"confirmed""#)
+    }
+}
+
+test "rpc: a version 1 transaction from mainnet" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"slot":486277161,"blockTime":1798305416,"meta":{"err":null,"fee":5029,"logMessages":["Program W1LDCARDa67SPBG7TFpQivHnEZXRtxCFP13ysEd1bWR invoke [1]","Program W1LDCARDa67SPBG7TFpQivHnEZXRtxCFP13ysEd1bWR consumed 19 of 57 compute units"]},"transaction":["gQEAAQ8AAACcOED2s6j03u9JUUxG1dm2sl/Tkd5xzeSIiKpSGf78IAMFBwRDPKfxProG9I2UpU2OM8WN5qwyrnqKZo4eoGxuAl9Jlf/qf+Wne6xbXM61BN3Yj08C8nlnZD43OLdVVfwoZqNwdoO+Qi4fOWhqTOtb2f1hu/QwvVpQuiZLLGcx/ToQ1kRsVTjZmsPFN4ZWuNGFfd63yz+My0thhw4x87WQ1QcHbjfMgF4nOCLhdsQZaUJQLeTmYY2iQfvI56dGmuXzUh0AAAAAAAAAOQAAAAB9AAAEAigABAIoAAQCKAABAAAAAAAAAAAAQ2sjAQAAAAAoAPwcAAAAAJNEeL3JJpA/6AMAAOgDAAACAAAAAAAAAAAA0CGYAQAAAAAoAPwcAAAAALDsfUh9OqxA6AMAAOgDAAADAAAAAAAAAAAAzkVsAAAAAAAoAPwcAAAAADf1jGpimNc/TB0AAEYdAAAqVcjX8pf7WnXgfSQgPpAcIF8J7nkV0OrXObvLUHXhRf4GscPYnuJ33KoZVnagDQxBFRnzr8UMCMEMorseEuIK","base64"],"version":1},"id":1}"#)
+        let .Some(t) = Endpoint.new(MAINNET).transaction(solana.Signature.parse("r6LZWACwdgZFFhX76tBnT5C46XWwJYJegD3fZsoQCdsY1LKDiKjwsPd7Ffi8RLPJsYqLwu8qp4TdBz1PZU2K2cy")?)? else { fail NotFound {} }
+        assert t.transaction.message.version is .V1
+        assert t.transaction.id() == .Some(solana.Signature.parse("r6LZWACwdgZFFhX76tBnT5C46XWwJYJegD3fZsoQCdsY1LKDiKjwsPd7Ffi8RLPJsYqLwu8qp4TdBz1PZU2K2cy")?)
+        assert !t.failed && t.fee == 5029 && t.logs.len() == 2
+        // the fee is 5,000 lamports a signature and the priority fee in the message
+        assert 5_000 + (t.transaction.message.config.priority_fee ?? 0) == t.fee
+        assert last_body().contains(r#""maxSupportedTransactionVersion":1"#)
+    }
+}
+
+test "rpc: a refusal keeps the server's code and words" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid param: WrongSize"},"id":1}"#)
+        let got = try Endpoint.new(MAINNET).balance(solana.ids.USDC)
+        assert got is .Err(.Refused { code, message }) && code == -32602 && message == "Invalid param: WrongSize"
+    }
+}
+
+test "rpc: too many requests is an HTTP error, and a 4xx refusal is a refusal" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(429, "slow down")
+        let got = try Endpoint.new(MAINNET).balance(solana.ids.USDC)
+        assert got is .Err(.Http(error)) && error.status() == .Some(429)
+    }
+    provide { http.Client.Stub(.empty()) } {
+        asked(403, r#"{"jsonrpc":"2.0","error":{"code":403,"message":"Access forbidden"},"id":1}"#)
+        let got = try Endpoint.new(MAINNET).balance(solana.ids.USDC)
+        assert got is .Err(.Refused { code, .. }) && code == 403
+    }
+}
+
+test "rpc: replies that make no sense fail instead of crashing" {
+    let replies: Vec<str> = [
+        "", "null", "[]", "not json", r#"{"result":null}"#, r#"{"result":{"value":-1}}"#
+        r#"{"result":{"value":"5"}}"#, r#"{"result":{"value":18446744073709551616}}"#, r#"{"result":{"value":1"#
+    ]
+    for reply in replies {
+        provide { http.Client.Stub(.empty()) } {
+            asked(200, reply)
+            let got = try Endpoint.new(MAINNET).balance(solana.ids.USDC)
+            assert got is .Err(.BadReply(_))
+        }
+    }
+}
+
+test "network: IPv4 is preferred, and IPv6 is used when there is nothing else" {
+    provide { std.sys.Dns.Memory, http.DnsLookup, PreferIpv4 } {
+        std.sys.DnsTable.set("both.test", ["64:ff9b::c60d:823a", "198.13.130.58"])
+        std.sys.DnsTable.set("six.test", ["2606:4700::1111"])
+        assert http.HostLookup.resolve("both.test")? == ["198.13.130.58"]
+        assert http.HostLookup.resolve("six.test")? == ["2606:4700::1111"]
+    }
+}

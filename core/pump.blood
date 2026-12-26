@@ -1,0 +1,51 @@
+/// pump.fun's own record of a trade on its bonding curve.
+///
+/// The program writes it to a log line, `Program data: <base64>`, or sends it to itself as an
+/// instruction. Only trust one that pump.fun's program wrote: any program can log these bytes.
+namespace solana.pump
+
+/// Anchor's tag on events that a program sends to itself.
+pub const EVENT_CALL_TAG: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d]
+
+/// The first 8 bytes of SHA-256("event:TradeEvent").
+pub const TRADE_EVENT_TAG: [u8; 8] = [0xbd, 0xdb, 0x7f, 0xd3, 0x4e, 0xe6, 0x61, 0xee]
+
+@derive(Eq)
+pub struct TradeEvent {
+    pub mint: solana.Pubkey
+    /// Lamports that went to or came from the curve, before pump.fun's fees.
+    pub lamports: u64
+    /// Tokens, in the smallest unit. pump.fun tokens have 6 decimals.
+    pub tokens: u64
+    pub is_buy: bool
+    pub user: solana.Pubkey
+    /// Unix time in seconds.
+    pub timestamp: i64
+}
+
+/// Reads an event from log data or from instruction data. `.None` if it is something else.
+/// Fields after `timestamp` are ignored, because pump.fun has added to them before.
+pub fn TradeEvent.parse(data: [u8]) -> Option<TradeEvent> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, TRADE_EVENT_TAG) { return .None }
+    let mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let lamports = r.u64_le()?
+    let tokens = r.u64_le()?
+    let is_buy = r.u8()? != 0
+    let user = solana.Pubkey.from_slice(r.take(32)?)?
+    let timestamp = r.i64_le()?
+    .Some(TradeEvent { mint, lamports, tokens, is_buy, user, timestamp })
+}
+
+/// Reads an event from one line of a transaction's log.
+pub fn TradeEvent.from_log(line: str) -> Option<TradeEvent> {
+    let prefix = "Program data: "
+    if !line.starts_with(prefix) { return .None }
+    let data = try std.enc.base64_decode_vec(std.bytes.of_str(line[prefix.len()..line.len()]), .Standard)
+    match data {
+        .Ok(bytes) => TradeEvent.parse(bytes)
+        .Err(_) => .None
+    }
+}
