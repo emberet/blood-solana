@@ -1,0 +1,65 @@
+/// A view must agree with the owned transaction about everything, including what to refuse.
+namespace solana.view_tests
+
+priv fn key(n: u8) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n]) } }
+
+priv fn agree(bytes: [u8]) {
+    let owned = try solana.Transaction.parse(bytes)
+    let seen = try solana.TransactionView.parse(bytes)
+    match owned {
+        .Err(e) => assert seen is .Err(f) && e == f
+        .Ok(t) => {
+            let .Ok(v) = seen else {
+                assert false
+                return
+            }
+            let m = t.message
+            assert v.version == m.version && v.header == m.header
+            assert v.signature_count() == t.signatures.len() && v.key_count() == m.keys.len()
+            assert v.instruction_count() == m.instructions.len() && v.lookup_count() == m.lookups.len()
+            for i in 0..t.signatures.len() { assert v.signature(i) == .Some(t.signatures[i]) }
+            for i in 0..m.keys.len() { assert v.key(i) == .Some(m.keys[i]) }
+            assert v.signature(t.signatures.len()).is_none() && v.key(m.keys.len()).is_none()
+            assert v.recent_blockhash() == m.recent_blockhash
+            let walk = v.instructions()
+            for ix in m.instructions {
+                let .Some(x) = walk.next() else {
+                    assert false
+                    return
+                }
+                assert x.program_index == ix.program_index
+                assert std.slice.eq(x.accounts, ix.accounts) && std.slice.eq(x.data, ix.data)
+            }
+            assert walk.next().is_none()
+        }
+    }
+}
+
+test "view: agrees with the owned reader on whole, cut and damaged transactions" {
+    let big = solana.Instruction { program: key(3), accounts: [solana.AccountMeta.signer_readonly(key(4))], data: Vec.filled(200, 9) }
+    let ixs: Vec<solana.Instruction> = [solana.instructions.transfer(key(0), key(1), 5), move big]
+    let config = solana.Config { priority_fee: .Some(9), compute_unit_limit: .Some(1_000), loaded_accounts_bytes: .Some(65_536) }
+    let v0 = solana.Message.build(key(0), ixs, key(2))?
+    let looked = v0.clone()
+    looked.lookups.push(solana.AddressLookup { table: key(7), writable: [1, 2], readonly: [3] })
+    let messages: Vec<solana.Message> = [
+        solana.Message.build_legacy(key(0), ixs, key(2))?, move v0, move looked
+        solana.Message.build_v1(key(0), ixs, key(2), config)?
+    ]
+    let values: Vec<u8> = [0, 1, 2, 127, 128, 129, 130, 255]
+    for m in messages {
+        let bytes = solana.Transaction.unsigned(m.clone())?.to_bytes()
+        agree(bytes)
+        for n in 0..bytes.len() { agree(bytes.view_of()[0..n]) }
+        for i in 0..bytes.len() {
+            let was = bytes[i]
+            for v in values {
+                bytes[i] = v
+                agree(bytes)
+            }
+            bytes[i] = was
+        }
+        bytes.push(0)
+        agree(bytes)
+    }
+}

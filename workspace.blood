@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "rpc", "examples"]
+    members: ["core", "rpc", "examples", "bench/blood"]
     toolchain: "0.0.23"
     // What Blood's own http package needs to open TLS connections.
     grants: [

@@ -7,3 +7,6 @@
 *.o
 *.obj
 __pycache__/
+node_modules/
+bench/rust/target/
+bench/js/package-lock.json

@@ -1,0 +1,173 @@
+/// Reading a transaction in place, without copying it. Use this to look at many transactions
+/// quickly, and `Transaction.parse` to keep one or change it.
+namespace solana
+
+/// One instruction, still inside the transaction's bytes.
+@derive(Copy)
+pub struct InstructionView { pub program_index: u8, pub accounts: [u8], pub data: [u8] }
+
+/// A transaction of any version that borrows its bytes. `parse` checks its whole structure, so
+/// the questions below cannot run off the end.
+@derive(Copy)
+pub struct TransactionView {
+    priv bytes: [u8]
+    pub version: Version
+    pub header: Header
+    priv signatures_at: u64
+    priv signature_total: u64
+    priv keys_at: u64
+    priv key_total: u64
+    priv blockhash_at: u64
+    /// Legacy and v0: the first instruction. v1: the first instruction header.
+    priv instructions_at: u64
+    /// v1 only: the first instruction's accounts.
+    priv payload_at: u64
+    priv instruction_total: u64
+    priv lookups_at: u64
+    priv lookup_total: u64
+}
+
+/// Walks a transaction's instructions in order.
+pub struct InstructionWalk {
+    priv bytes: [u8]
+    priv v1: bool
+    priv at: u64
+    priv payload: u64
+    priv left: u64
+}
+
+priv fn skip_length(bytes: [u8], mut at: u64) -> u64 fails { ParseError } {
+    let value: u64 = 0
+    for i in 0..3u64 {
+        if at >= bytes.len() { fail ParseError.Truncated }
+        let b = bytes[at]
+        at += 1
+        value = value | ((b & 0x7f).to_u64() << (7 * i))
+        if b & 0x80 == 0 {
+            if (i > 0 && b == 0) || value > 0xffff { fail ParseError.BadLength }
+            return value
+        }
+    }
+    fail ParseError.BadLength
+}
+
+priv fn skip(bytes: [u8], mut at: u64, n: u64) fails { ParseError } {
+    if bytes.len() - at < n { fail ParseError.Truncated }
+    at += n
+}
+
+/// Checks a transaction and remembers where its parts are. It refuses exactly what
+/// `Transaction.parse` refuses, for the same reasons.
+pub fn TransactionView.parse(bytes: [u8]) -> TransactionView fails { ParseError } {
+    let whole = Transaction.parse(bytes)?
+    let m = whole.message
+    let v1 = m.version == .V1
+    let at: u64 = 0
+    let signatures_at: u64 = 0
+    if !v1 {
+        let n = skip_length(bytes, mut at)?
+        signatures_at = at
+        skip(bytes, mut at, n * 64)?
+    }
+    if m.version != .Legacy { at += 1 }
+    at += 3
+    let blockhash_at: u64 = 0
+    let keys_at: u64 = 0
+    if v1 {
+        at += 4
+        blockhash_at = at
+        at += 34
+        keys_at = at
+        at += m.keys.len() * 32
+        let c = m.config
+        if c.priority_fee.is_some() { at += 8 }
+        if c.compute_unit_limit.is_some() { at += 4 }
+        if c.loaded_accounts_bytes.is_some() { at += 4 }
+        if c.heap_bytes.is_some() { at += 4 }
+    } else {
+        let _ = skip_length(bytes, mut at)?
+        keys_at = at
+        at += m.keys.len() * 32
+        blockhash_at = at
+        at += 32
+        let _ = skip_length(bytes, mut at)?
+    }
+    let instructions_at = at
+    let payload_at = at + 4 * m.instructions.len()
+    if v1 {
+        at = payload_at
+        for ix in m.instructions { at += ix.accounts.len() + ix.data.len() }
+        signatures_at = at
+    } else {
+        for _ in m.instructions {
+            at += 1
+            let a = skip_length(bytes, mut at)?
+            at += a
+            let d = skip_length(bytes, mut at)?
+            at += d
+        }
+        if m.version == .V0 { let _ = skip_length(bytes, mut at)? }
+    }
+    TransactionView {
+        bytes, version: m.version, header: m.header, signatures_at
+        signature_total: whole.signatures.len(), keys_at, key_total: m.keys.len(), blockhash_at
+        instructions_at, payload_at, instruction_total: m.instructions.len()
+        lookups_at: at, lookup_total: m.lookups.len()
+    }
+}
+
+pub fn TransactionView.signature_count(t: TransactionView) -> u64 { t.signature_total }
+pub fn TransactionView.key_count(t: TransactionView) -> u64 { t.key_total }
+pub fn TransactionView.instruction_count(t: TransactionView) -> u64 { t.instruction_total }
+pub fn TransactionView.lookup_count(t: TransactionView) -> u64 { t.lookup_total }
+
+/// The signature at `i`, or `.None` past the end. The one at 0 is the transaction's id.
+pub fn TransactionView.signature(t: TransactionView, i: u64) -> Option<Signature> {
+    if i >= t.signature_total { return .None }
+    let at = t.signatures_at + 64 * i
+    Signature.from_slice(t.bytes[at..at + 64])
+}
+
+/// The message's own key at `i`, or `.None` past the end. The one at 0 pays the fee.
+pub fn TransactionView.key(t: TransactionView, i: u64) -> Option<Pubkey> {
+    if i >= t.key_total { return .None }
+    let at = t.keys_at + 32 * i
+    Pubkey.from_slice(t.bytes[at..at + 32])
+}
+
+pub fn TransactionView.recent_blockhash(t: TransactionView) -> Pubkey {
+    Pubkey.from_slice(t.bytes[t.blockhash_at..t.blockhash_at + 32]) ?? Pubkey { bytes: [0; 32] }
+}
+
+pub fn TransactionView.instructions(t: TransactionView) -> InstructionWalk {
+    InstructionWalk {
+        bytes: t.bytes, v1: t.version == .V1, at: t.instructions_at, payload: t.payload_at
+        left: t.instruction_total
+    }
+}
+
+/// The next instruction, or `.None` after the last.
+pub fn InstructionWalk.next(mut w: InstructionWalk) -> Option<InstructionView> {
+    if w.left == 0 { return .None }
+    w.left -= 1
+    let b = w.bytes
+    let at = w.at
+    let program_index = b[at]
+    if w.v1 {
+        let accounts = b[at + 1].to_u64()
+        let data = b[at + 2].to_u64() | (b[at + 3].to_u64() << 8)
+        let from = w.payload
+        w.at = at + 4
+        w.payload = from + accounts + data
+        return .Some(InstructionView {
+            program_index, accounts: b[from..from + accounts], data: b[from + accounts..from + accounts + data]
+        })
+    }
+    at += 1
+    let n = skip_length(b, mut at) ?? 0
+    let accounts = b[at..at + n]
+    at += n
+    let d = skip_length(b, mut at) ?? 0
+    w.at = at + d
+    .Some(InstructionView { program_index, accounts, data: b[at..at + d] })
+}

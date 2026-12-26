@@ -1,0 +1,220 @@
+/// The Blood side of the benchmark. See ../README.md for what each operation is.
+namespace bench
+
+/// Reads every byte of an output, so no side can skip work the caller would need.
+@inline(always)
+priv fn fold(b: [u8]) -> u64 {
+    let x = b.len()
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        x = x ^ std.bytes.load_u64_le(b, at)
+        at += 8
+    }
+    while at < b.len() {
+        x = x ^ b[at].to_u64()
+        at += 1
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn mix(x: u64, index: u8, accounts: u64, data: u64) -> u64 {
+    x * 31 + (index.to_u64() + (accounts << 8) + (data << 20))
+}
+
+/// One measurement: `timed` for speed, `bytes` for proving the outputs are right.
+@inline(always)
+@overflow(wrap)
+priv fn run(mut out: std.bytes.Bytes, rounds: u64, op: str, n: u64, timed: u64 -> u64, bytes: u64 -> Vec<u8>) {
+    if rounds == 0 {
+        let h: u64 = 0xcbf29ce484222325
+        for i in 0..n {
+            for b in bytes(i) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+        }
+        out.push_str("$op blood ")
+        out.push_hex(h, 16, .Lower)
+        out.push_byte('\n')
+        return
+    }
+    let reps: u64 = 1
+    let sink: u64 = 0
+    for round in 0..rounds + 1 {
+        let start = std.perf.now_ns()
+        for _ in 0..reps {
+            for i in 0..n { sink += timed(i) }
+        }
+        let took = std.perf.now_ns() - start
+        if round == 0 {
+            reps = 4_000_000 / (if took == 0 { 1 } else { took }) + 1
+        } else {
+            let pico = took * 1000 / (reps * n)
+            out.push_str("$op blood ${pico / 1000}.")
+            let part = pico % 1000
+            if part < 100 { out.push_byte('0') }
+            if part < 10 { out.push_byte('0') }
+            out.push_u64(part)
+            out.push_byte('\n')
+        }
+    }
+    let _ = sink.black_box()
+}
+
+priv fn view_shape(bytes: [u8]) -> u64 {
+    let .Ok(v) = try solana.TransactionView.parse(bytes) else { return 0 }
+    let x = v.key_count() + v.signature_count()
+    let walk = v.instructions()
+    while walk.next() is .Some(ix) { x = mix(x, ix.program_index, ix.accounts.len(), ix.data.len()) }
+    x
+}
+
+priv fn shape(t: solana.Transaction) -> u64 {
+    let x = t.signatures.len() + t.message.keys.len()
+    for ix in t.message.instructions { x = mix(x, ix.program_index, ix.accounts.len(), ix.data.len()) }
+    x
+}
+
+struct Job { payer: solana.Pubkey, instructions: Vec<solana.Instruction>, blockhash: solana.Pubkey }
+
+/// Turns a real message back into instructions, so building it again can be timed.
+priv fn job_of(m: solana.Message) -> Job {
+    let instructions: Vec<solana.Instruction> = []
+    for ix in m.instructions {
+        let accounts: Vec<solana.AccountMeta> = []
+        for a in ix.accounts {
+            let i = a.to_u64()
+            accounts.push(solana.AccountMeta { key: m.keys[i], signer: m.is_signer(i), writable: m.is_writable(i) })
+        }
+        instructions.push(solana.Instruction { program: m.keys[ix.program_index.to_u64()], accounts, data: ix.data.clone() })
+    }
+    Job { payer: m.keys[0], instructions, blockhash: m.recent_blockhash }
+}
+
+priv fn build(j: Job) -> solana.Message {
+    solana.Message.build_unbounded(j.payer, j.instructions, j.blockhash) catch {
+        _ => {
+            assert false
+            solana.Message { version: .V0, header: solana.Header { required_signatures: 0, readonly_signed: 0, readonly_unsigned: 0 }, keys: [], recent_blockhash: j.blockhash, instructions: [] }
+        }
+    }
+}
+
+priv fn find(keys: [solana.Pubkey], i: u64) -> solana.Pda {
+    let next = if i + 1 == keys.len() { 0 } else { i + 1 }
+    solana.find_associated_token(keys[i], keys[next], solana.ids.TOKEN)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, solana.ParseError, solana.base58.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let folder = args[0].clone()
+        let rounds = if args[1] == "hash" { 0 } else { std.num.parse_u64(args[1])? }
+        let only = if args.len() > 2 { args[2].clone() } else { "" }
+        let out = std.bytes.Bytes.new()
+
+        let keys: Vec<solana.Pubkey> = []
+        let raw = std.sys.Fs.read("$folder/keys.bin")?
+        for i in 0..raw.len() / 32 {
+            if solana.Pubkey.from_slice(raw.view_of()[32 * i..32 * i + 32]) is .Some(k) { keys.push(k) }
+        }
+        let sigs: Vec<solana.Signature> = []
+        raw = std.sys.Fs.read("$folder/sigs.bin")?
+        for i in 0..raw.len() / 64 {
+            if solana.Signature.from_slice(raw.view_of()[64 * i..64 * i + 64]) is .Some(s) { sigs.push(s) }
+        }
+        let txs: Vec<Vec<u8>> = []
+        raw = std.sys.Fs.read("$folder/txs.bin")?
+        let at: u64 = 0
+        while at < raw.len() {
+            let n = std.bytes.load_u32_le(raw, at).to_u64()
+            txs.push(raw.view_of()[at + 4..at + 4 + n].to_vec())
+            at += 4 + n
+        }
+        let key_text: Vec<str> = []
+        for k in keys { key_text.push(k.to_base58()) }
+        let sig_text: Vec<str> = []
+        for s in sigs { sig_text.push(s.to_base58()) }
+        let owned: Vec<solana.Transaction> = []
+        let jobs: Vec<Job> = []
+        for t in txs {
+            let x = solana.Transaction.parse(t)?
+            if x.message.lookups.is_empty() && !x.message.instructions.is_empty() { jobs.push(job_of(x.message)) }
+            owned.push(x)
+        }
+
+        if only.is_empty() || only == "encode32" {
+            run(mut out, rounds, "encode32", keys.len(), { i =>
+                let b: [u8; 44] = [0; 44]
+                let n = keys[i].write_base58(mut b)
+                fold(b) ^ n
+            }, { i =>
+                let b: [u8; 44] = [0; 44]
+                let n = keys[i].write_base58(mut b)
+                b[0..n].to_vec()
+            })
+        }
+        if only.is_empty() || only == "string32" {
+            run(mut out, rounds, "string32", keys.len(), { i => fold(keys[i].to_base58()) }, { i => std.bytes.of_str(keys[i].to_base58()) })
+        }
+        if only.is_empty() || only == "decode32" {
+            run(mut out, rounds, "decode32", keys.len(), { i => fold((solana.Pubkey.parse(key_text[i]) ?? solana.ids.SYSTEM).bytes) }, { i => (solana.Pubkey.parse(key_text[i]) ?? solana.ids.SYSTEM).bytes.to_vec() })
+        }
+        if only.is_empty() || only == "encode64" {
+            run(mut out, rounds, "encode64", sigs.len(), { i =>
+                let b: [u8; 88] = [0; 88]
+                let n = sigs[i].write_base58(mut b)
+                fold(b) ^ n
+            }, { i =>
+                let b: [u8; 88] = [0; 88]
+                let n = sigs[i].write_base58(mut b)
+                b[0..n].to_vec()
+            })
+        }
+        if only.is_empty() || only == "decode64" {
+            let none = solana.Signature { bytes: [0; 64] }
+            run(mut out, rounds, "decode64", sigs.len(), { i => fold((solana.Signature.parse(sig_text[i]) ?? none).bytes) }, { i => (solana.Signature.parse(sig_text[i]) ?? none).bytes.to_vec() })
+        }
+        if only.is_empty() || only == "on_curve" {
+            run(mut out, rounds, "on_curve", keys.len(), { i => if keys[i].is_on_curve() { 1 } else { 0 } }, { i => [if keys[i].is_on_curve() { 1 } else { 0 }] })
+        }
+        if only.is_empty() || only == "find_ata" {
+            run(mut out, rounds, "find_ata", keys.len(), { i =>
+                let p = find(keys, i)
+                fold(p.address.bytes) ^ p.bump.to_u64()
+            }, { i =>
+                let p = find(keys, i)
+                let v = p.address.bytes.to_vec()
+                v.push(p.bump)
+                v
+            })
+        }
+        if only.is_empty() || only == "tx_view" {
+            run(mut out, rounds, "tx_view", txs.len(), { i => view_shape(txs[i]) }, { i =>
+                let v: Vec<u8> = []
+                v.push_u64_le(view_shape(txs[i]))
+                v
+            })
+        }
+        if only.is_empty() || only == "tx_parse" {
+            run(mut out, rounds, "tx_parse", txs.len(), { i => match try solana.Transaction.parse(txs[i]) {
+                .Ok(t) => shape(t)
+                .Err(_) => 0
+            } }, { i => match try solana.Transaction.parse(txs[i]) {
+                .Ok(t) => t.to_bytes()
+                .Err(_) => []
+            } })
+        }
+        if only.is_empty() || only == "tx_write" {
+            run(mut out, rounds, "tx_write", owned.len(), { i => fold(owned[i].to_bytes()) }, { i => owned[i].to_bytes() })
+        }
+        if only.is_empty() || only == "msg_build" {
+            run(mut out, rounds, "msg_build", jobs.len(), { i =>
+                let m = build(jobs[i])
+                let x = m.keys.len() + m.instructions.len() + m.header.readonly_unsigned.to_u64()
+                let last: u64 = 0
+                for a in m.instructions[m.instructions.len() - 1].accounts { last += a.to_u64() }
+                x ^ last
+            }, { i => build(jobs[i]).to_bytes() })
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}

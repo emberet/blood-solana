@@ -58,6 +58,12 @@ pub fn Message.build(payer: Pubkey, instructions: [Instruction], recent_blockhas
     number_accounts(payer, instructions, recent_blockhash, .V0, MAX_TRANSACTION_BYTES)?
 }
 
+/// `Message.build` without the 1,232-byte limit on accounts and data. `Transaction.unsigned` still
+/// refuses a transaction that is too large to send.
+pub fn Message.build_unbounded(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
+    number_accounts(payer, instructions, recent_blockhash, .V0, std.u64.MAX)?
+}
+
 /// The same in the older legacy form, for wallets and programs that need it.
 pub fn Message.build_legacy(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
     number_accounts(payer, instructions, recent_blockhash, .Legacy, MAX_TRANSACTION_BYTES)?

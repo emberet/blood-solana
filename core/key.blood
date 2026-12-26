@@ -29,6 +29,12 @@ pub fn Pubkey.from_slice(b: [u8]) -> Option<Pubkey> {
 /// The base58 text of an address.
 pub fn Pubkey.to_base58(k: Pubkey) -> str { base58.encode(k.bytes) ?? "" }
 
+/// Writes the base58 text into `out` and returns its length, at most 44. Nothing is allocated.
+pub fn Pubkey.write_base58(k: Pubkey, mut out: [u8; 44]) -> u64 {
+    let text = k.to_base58()
+    std.slice.copy_bytes(mut out, text)
+}
+
 /// Could a private key exist for this address? False for derived addresses.
 pub fn Pubkey.is_on_curve(k: Pubkey) -> bool { curve.is_on_curve(k.bytes) }
 
@@ -46,6 +52,12 @@ pub fn Signature.from_slice(b: [u8]) -> Option<Signature> {
 }
 
 pub fn Signature.to_base58(s: Signature) -> str { base58.encode(s.bytes) ?? "" }
+
+/// Writes the base58 text into `out` and returns its length, at most 88. Nothing is allocated.
+pub fn Signature.write_base58(s: Signature, mut out: [u8; 88]) -> u64 {
+    let text = s.to_base58()
+    std.slice.copy_bytes(mut out, text)
+}
 
 impl std.Show for Pubkey {
     fn show(x: Pubkey, mut s: str) { s.push(x.to_base58()) }

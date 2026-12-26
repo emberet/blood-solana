@@ -67,3 +67,15 @@ pub fn associated_token_address(wallet: Pubkey, mint: Pubkey, token_program: Pub
     let seeds: Vec<Vec<u8>> = [wallet.bytes.to_vec(), token_program.bytes.to_vec(), mint.bytes.to_vec()]
     find_program_address(seeds, ids.ASSOCIATED_TOKEN)?.address
 }
+
+/// `associated_token_address` with the bump. Its three seeds are always 32 bytes, so it only fails
+/// if no bump works, which is not known to happen.
+pub fn find_associated_token(wallet: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pda {
+    let seeds: Vec<Vec<u8>> = [wallet.bytes.to_vec(), token_program.bytes.to_vec(), mint.bytes.to_vec()]
+    find_program_address(seeds, ids.ASSOCIATED_TOKEN) catch {
+        _ => {
+            assert false
+            Pda { address: wallet, bump: 0 }
+        }
+    }
+}
