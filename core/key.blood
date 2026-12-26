@@ -44,19 +44,24 @@ pub fn Signature.from_slice(b: [u8]) -> Option<Signature> {
     .Some(Signature { bytes })
 }
 
-pub fn Signature.to_base58(s: Signature) -> str {
-    let text: [u8; 88] = [0; 88]
-    let n = base58.encode_64(s.bytes, mut text)
-    std.bytes.to_str_ascii(text[0..n]) ?? ""
-}
+pub fn Signature.to_base58(s: Signature) -> str { base58.text_64(s.bytes) }
 
 /// Writes the base58 text into `out` and returns its length, at most 88. Nothing is allocated.
 pub fn Signature.write_base58(s: Signature, mut out: [u8; 88]) -> u64 { base58.encode_64(s.bytes, mut out) }
 
 impl std.Show for Pubkey {
-    fn show(x: Pubkey, mut s: str) { s.push(x.to_base58()) }
+    fn show(x: Pubkey, mut s: str) {
+        let text: [u8; 44] = [0; 44]
+        let n = x.write_base58(mut text)
+        // the alphabet is ASCII, so this cannot fail
+        s.push_utf8(text[0..n]) ?? ()
+    }
 }
 
 impl std.Show for Signature {
-    fn show(x: Signature, mut s: str) { s.push(x.to_base58()) }
+    fn show(x: Signature, mut s: str) {
+        let text: [u8; 88] = [0; 88]
+        let n = x.write_base58(mut text)
+        s.push_utf8(text[0..n]) ?? ()
+    }
 }

@@ -33,6 +33,16 @@ priv fn digit(c: u8) -> u8 {
 /// Bytes to base58 text. Each leading zero byte becomes one leading '1'.
 pub fn encode(bytes: [u8]) -> str fails { Error } {
     if bytes.len() > MAX_BYTES { fail .TooLong }
+    if bytes.len() == 32 {
+        let b: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut b, bytes)
+        return text_32(b)
+    }
+    if bytes.len() == 64 {
+        let b: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut b, bytes)
+        return text_64(b)
+    }
     let zeros: u64 = 0
     while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
 
@@ -117,6 +127,9 @@ pub fn decode_exact(text: str, mut out: [u8]) fails { Error } {
 // round of multiplications that a vector unit does side by side. Firedancer's fd_base58 (Apache-2.0)
 // and its Rust port five8 (MIT) use the same idea with limbs of five digits; four digits fit a
 // 32-bit lane exactly, so digits and letters need no shuffling afterwards. No code is copied.
+//
+// A vector is stored and loaded again where its lanes change size, because there is no cast for it.
+// The compiler keeps it in the register.
 
 /// 58^4, one limb.
 const LIMB: u64 = 11_316_496
@@ -165,9 +178,9 @@ priv fn to_words() -> [u32; 400] {
 
 /// Four, but the compiler can only tell that it is 4 or `4 + spare`. A loop over the four lanes of
 /// a vector then stays a loop until it is turned into vector multiplications. With a plain 4 it is
-/// first unrolled into single ones, which are twice as slow. Tables and sums have `spare` entries
-/// more than they need, so no index can be out of bounds and no check is needed in the loop. The
-/// short loops take 8, because 4 still leaves them small enough to unroll, and the long ones take 4.
+/// first unrolled into single ones, which are much slower. Tables and sums have `spare` entries more
+/// than they need, so no index can be out of bounds and no check is needed in the loop. The short
+/// loops take 8, because 4 still leaves them small enough to unroll, and the long ones take 4.
 @inline(always)
 @overflow(wrap)
 priv fn four_lanes(spare: u64) -> u64 {
@@ -314,6 +327,7 @@ priv fn move_down() -> [u8; 64] {
 
 /// Four big-endian words from `bytes`, from word `from` on, to `w[at..at + 4]`.
 @inline(always)
+@overflow(wrap)
 priv fn load_words(bytes: [u8], from: u64, mut w: [u64; 16], at: u64) {
     let swap = std.simd.u8x16.from_array([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
     let mem: [u8; 16] = [0; 16]
@@ -322,7 +336,8 @@ priv fn load_words(bytes: [u8], from: u64, mut w: [u64; 16], at: u64) {
     for i in 0..4 { w[at + i] = v.lane(i).to_u64() }
 }
 
-/// The 48 letters of 32 bytes, in three vectors. Only 44 can be more than leading '1's.
+/// The 48 letters of 32 bytes, in three vectors, and the second limb. The first limb is always zero,
+/// so there are four leading '1's too many.
 @inline(always)
 @overflow(wrap)
 priv fn letters_32(bytes: [u8; 32]) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>, u32) {
@@ -378,6 +393,7 @@ priv fn missing_letter(limb: u32) -> u64 { if limb < 58 * 58 * 58 { 1 } else { 0
 /// Takes the four leading '1's, and one more if a letter is missing, off the front of 48 letters.
 /// Zero bytes come in at the end.
 @inline(always)
+@overflow(wrap)
 priv fn move_down_32(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, missing: u64) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
     let here = std.simd.u8x16.load(MOVE_DOWN, 20 + missing)
     let next = std.simd.u8x16.load(MOVE_DOWN, 4 + missing)
@@ -442,6 +458,14 @@ pub fn encode_64(bytes: [u8; 64], mut out: [u8; 88]) -> u64 {
     let kept: u64 = if missing == 0 { 0 } else { out[87].to_u64() << 56 }
     std.bytes.store_u64_le_slice(mut out, 80, std.bytes.load_u64_le(end, 0) | kept)
     88 - missing
+}
+
+/// The base58 text of 64 bytes.
+pub fn text_64(bytes: [u8; 64]) -> str {
+    let text: [u8; 88] = [0; 88]
+    let n = encode_64(bytes, mut text)
+    // the alphabet is ASCII, so this cannot fail
+    std.bytes.to_str_ascii(text[0..n]) ?? ""
 }
 
 /// Copies the text of a number that starts with zero bytes: `text` holds all its digits, with too

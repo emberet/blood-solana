@@ -90,7 +90,7 @@ priv fn slow_encode(bytes: [u8]) -> str {
     }
     let text = ""
     for _ in 0..zeros { text.push("1") }
-    for k in 0..digits.len() { text.push_byte(ALPHABET[digits[digits.len() - 1 - k].to_u64()]) }
+    for k in 0..digits.len() { text.push_byte(ALPHABET[digits[digits.len() - 1 - k].to_u64()] & 127) }
     text
 }
 
@@ -275,7 +275,7 @@ test "base58 fixed: texts of the wrong length, and numbers that do not fit" {
             // too many or too few leading '1's for the bytes that follow
             if n < 34 || lead < 4 || n - lead < 3 {
                 let text = ""
-                for i in 0..n { text.push_byte(if i < lead { '1' } else { ALPHABET[1 + step(mut x) % 57] }) }
+                for i in 0..n { text.push_byte(if i < lead { '1' } else { ALPHABET[1 + step(mut x) % 57] & 127 }) }
                 assert_same_answer(text)
             }
         }
@@ -305,7 +305,7 @@ test "base58 fixed: valid texts with one change" {
     for i in 0..1500 {
         let text = slow_encode(sample(mut x, if i % 5 == 0 { step(mut x) % 40 } else { 0 }, if i % 2 == 0 { 32 } else { 64 }))
         let at = step(mut x) % text.len()
-        let c = ALPHABET[step(mut x) % 58]
+        let c = ALPHABET[step(mut x) % 58] & 127
         let other = "${text[0..at]}"
         let kind = step(mut x) % 5
         if kind != 1 { other.push_byte(c) }
