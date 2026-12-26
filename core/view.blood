@@ -13,17 +13,12 @@ pub struct TransactionView {
     priv bytes: [u8]
     pub version: Version
     pub header: Header
-    priv signatures_at: u64
-    priv signature_total: u64
     priv keys_at: u64
     priv key_total: u64
-    priv blockhash_at: u64
-    /// Legacy and v0: the first instruction. v1: the first instruction header.
+    /// Legacy and v0: the first instruction. v1: the first instruction header. The headers are
+    /// 4 bytes each, and the instructions' contents follow the last one.
     priv instructions_at: u64
-    /// v1 only: the first instruction's accounts.
-    priv payload_at: u64
     priv instruction_total: u64
-    priv lookups_at: u64
     priv lookup_total: u64
 }
 
@@ -31,100 +26,257 @@ pub struct TransactionView {
 pub struct InstructionWalk {
     priv bytes: [u8]
     priv v1: bool
-    priv at: u64
-    priv payload: u64
     priv left: u64
+    /// How many bytes there are from the next instruction to the end. v1: from its header.
+    priv after: u64
+    /// v1 only: how many bytes there are from the next instruction's contents to the end.
+    priv contents: u64
 }
 
-priv fn skip_length(bytes: [u8], mut at: u64) -> u64 fails { ParseError } {
-    let value: u64 = 0
-    for i in 0..3u64 {
-        if at >= bytes.len() { fail ParseError.Truncated }
-        let b = bytes[at]
-        at += 1
-        value = value | ((b & 0x7f).to_u64() << (7 * i))
-        if b & 0x80 == 0 {
-            if (i > 0 && b == 0) || value > 0xffff { fail ParseError.BadLength }
-            return value
+// ---- the short way: whole, sound transactions ----
+
+/// Checks a transaction and remembers where its parts are. It refuses exactly what
+/// `Transaction.parse` refuses, for the same reasons. Nothing is allocated.
+@inline(always)
+pub fn TransactionView.parse(bytes: [u8]) -> TransactionView fails { ParseError } {
+    if bytes.len() > 0 && bytes[0] == 0x81 {
+        if quick_v1(bytes) is .Some(v) { return v }
+    } else if bytes.len() > 0 && bytes[0] == 1 {
+        if quick_after_signatures(bytes, 1, 65) is .Some(v) { return v }
+    }
+    let v = rare(bytes)?
+    TransactionView {
+        bytes, version: v.version, header: v.header, keys_at: v.keys_at, key_total: v.key_total
+        instructions_at: v.instructions_at, instruction_total: v.instruction_total, lookup_total: v.lookup_total
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rare(bytes: [u8]) -> TransactionView fails { ParseError } {
+    if bytes.len() > 0 && bytes[0] < 0x80 {
+        let n = bytes[0].to_u64()
+        if quick_after_signatures(bytes, n, 1 + n * 64) is .Some(v) { return v }
+    }
+    careful(bytes)?
+}
+
+/// Reads a v1 transaction, or gives up with `.None` if there is anything wrong with it.
+@inline(always)
+@overflow(wrap)
+priv fn quick_v1(bytes: [u8]) -> Option<TransactionView> {
+    // the version, the header, the config mask, the blockhash and two counts are 42 bytes
+    if bytes.len() < 42 { return .None }
+    let mask = std.bytes.load_u32_le(bytes, 4).to_u64()
+    let instruction_total = bytes[40].to_u64()
+    let key_total = bytes[41].to_u64()
+    if mask > 0x1f || (mask ^ (mask >> 1)) & 1 != 0 { return .None }
+    // every bit of a good mask stands for 4 bytes, the fee's two bits included
+    let settings = ((mask & 2) << 2) + (mask & 4) + ((mask & 8) >> 1) + ((mask & 16) >> 2)
+    let instructions_at = 42 + key_total * 32 + settings
+    let payload_at = instructions_at + instruction_total * 4
+    if bytes.len() < payload_at { return .None }
+    let headers = bytes[instructions_at..payload_at]
+    let end = payload_at
+    let at: u64 = 0
+    while at + 4 <= headers.len() {
+        let h = std.bytes.load_u32_le(headers, at).to_u64()
+        if (h & 0xff) >= key_total { return .None }
+        end += ((h >> 8) & 0xff) + (h >> 16)
+        at += 4
+    }
+    let header = Header { required_signatures: bytes[1], readonly_signed: bytes[2], readonly_unsigned: bytes[3] }
+    if header.required_signatures == 0 || end + header.required_signatures.to_u64() * 64 != bytes.len() { return .None }
+    .Some(TransactionView { bytes, version: .V1, header, keys_at: 42, key_total, instructions_at, instruction_total, lookup_total: 0 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quick_after_signatures(bytes: [u8], signature_total: u64, from: u64) -> Option<TransactionView> {
+    if bytes.len() < from + 5 { return .None }
+    let rest = bytes[from..]
+    let version: Version = .Legacy
+    if rest[0] >= 0x80 {
+        if rest[0] != 0x80 { return .None }
+        version = .V0
+        rest = rest[1..]
+    }
+    let header = Header { required_signatures: rest[0], readonly_signed: rest[1], readonly_unsigned: rest[2] }
+    let key_total = rest[3].to_u64()
+    if signature_total == 0 || header.required_signatures.to_u64() != signature_total || key_total >= 0x80 { return .None }
+    let keys_at = bytes.len() - rest.len() + 4
+    // the blockhash follows the keys
+    let count_at = 4 + key_total * 32 + 32
+    if rest.len() <= count_at || rest[count_at] >= 0x80 { return .None }
+    let instruction_total = rest[count_at].to_u64()
+    rest = rest[count_at + 1..]
+    let instructions_at = bytes.len() - rest.len()
+    for _ in 0..instruction_total {
+        if rest.len() < 3 || rest[0].to_u64() >= key_total { return .None }
+        let .Some(accounts) = quick_list(rest[1..]) else { return .None }
+        let .Some(data) = quick_list(accounts) else { return .None }
+        rest = data
+    }
+    let lookup_total: u64 = 0
+    if version == .V0 {
+        if rest.len() == 0 || rest[0] >= 0x80 { return .None }
+        lookup_total = rest[0].to_u64()
+        rest = rest[1..]
+        for _ in 0..lookup_total {
+            if rest.len() < 34 { return .None }
+            let .Some(writable) = quick_list(rest[32..]) else { return .None }
+            let .Some(readonly) = quick_list(writable) else { return .None }
+            rest = readonly
         }
     }
-    fail ParseError.BadLength
+    if rest.len() != 0 { return .None }
+    .Some(TransactionView { bytes, version, header, keys_at, key_total, instructions_at, instruction_total, lookup_total })
 }
 
-priv fn skip(bytes: [u8], mut at: u64, n: u64) fails { ParseError } {
+/// The bytes after a list with its length in front, when that length is one or two bytes.
+@inline(always)
+@overflow(wrap)
+priv fn quick_list(bytes: [u8]) -> Option<[u8]> {
+    if bytes.len() == 0 { return .None }
+    let n = bytes[0].to_u64()
+    let rest = bytes[1..]
+    if n >= 0x80 {
+        if rest.len() == 0 || rest[0] == 0 || rest[0] >= 0x80 { return .None }
+        n = (n & 0x7f) | (rest[0].to_u64() << 7)
+        rest = rest[1..]
+    }
+    if rest.len() < n { return .None }
+    .Some(rest[n..])
+}
+
+// ---- the careful way: the same rules in reading order, to say what is wrong ----
+
+/// Moves `at` past `n` bytes.
+priv fn pass(bytes: [u8], mut at: u64, n: u64) fails { ParseError } {
     if bytes.len() - at < n { fail ParseError.Truncated }
     at += n
 }
 
-/// Checks a transaction and remembers where its parts are. It refuses exactly what
-/// `Transaction.parse` refuses, for the same reasons.
-pub fn TransactionView.parse(bytes: [u8]) -> TransactionView fails { ParseError } {
-    let whole = Transaction.parse(bytes)?
-    let m = whole.message
-    let v1 = m.version == .V1
-    let at: u64 = 0
-    let signatures_at: u64 = 0
-    if !v1 {
-        let n = skip_length(bytes, mut at)?
-        signatures_at = at
-        skip(bytes, mut at, n * 64)?
-    }
-    if m.version != .Legacy { at += 1 }
-    at += 3
-    let blockhash_at: u64 = 0
-    let keys_at: u64 = 0
-    if v1 {
-        at += 4
-        blockhash_at = at
-        at += 34
-        keys_at = at
-        at += m.keys.len() * 32
-        let c = m.config
-        if c.priority_fee.is_some() { at += 8 }
-        if c.compute_unit_limit.is_some() { at += 4 }
-        if c.loaded_accounts_bytes.is_some() { at += 4 }
-        if c.heap_bytes.is_some() { at += 4 }
-    } else {
-        let _ = skip_length(bytes, mut at)?
-        keys_at = at
-        at += m.keys.len() * 32
-        blockhash_at = at
-        at += 32
-        let _ = skip_length(bytes, mut at)?
-    }
-    let instructions_at = at
-    let payload_at = at + 4 * m.instructions.len()
-    if v1 {
-        at = payload_at
-        for ix in m.instructions { at += ix.accounts.len() + ix.data.len() }
-        signatures_at = at
-    } else {
-        for _ in m.instructions {
-            at += 1
-            let a = skip_length(bytes, mut at)?
-            at += a
-            let d = skip_length(bytes, mut at)?
-            at += d
-        }
-        if m.version == .V0 { let _ = skip_length(bytes, mut at)? }
-    }
-    TransactionView {
-        bytes, version: m.version, header: m.header, signatures_at
-        signature_total: whole.signatures.len(), keys_at, key_total: m.keys.len(), blockhash_at
-        instructions_at, payload_at, instruction_total: m.instructions.len()
-        lookups_at: at, lookup_total: m.lookups.len()
-    }
+priv fn pass_list(bytes: [u8], mut at: u64) fails { ParseError } {
+    let n = need_length(bytes, mut at)?
+    pass(bytes, mut at, n)?
 }
 
-pub fn TransactionView.signature_count(t: TransactionView) -> u64 { t.signature_total }
+/// Reads a transaction of any version, one field after another.
+@cold
+priv fn careful(bytes: [u8]) -> TransactionView fails { ParseError } {
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 0x81 {
+        let v = careful_message(bytes, mut at)?
+        if v.header.required_signatures == 0 { fail ParseError.NoSignatures }
+        pass(bytes, mut at, v.header.required_signatures.to_u64() * 64)?
+        if at != bytes.len() { fail ParseError.TrailingBytes }
+        return v
+    }
+    let count = need_length(bytes, mut at)?
+    if count == 0 { fail ParseError.NoSignatures }
+    pass(bytes, mut at, count * 64)?
+    let v = careful_message(bytes, mut at)?
+    if v.version == .V1 { fail ParseError.UnsupportedVersion(1) }
+    if at != bytes.len() { fail ParseError.TrailingBytes }
+    if v.header.required_signatures.to_u64() != count { fail ParseError.SignatureCount }
+    v
+}
+
+/// Reads the message that starts at `at`, and moves `at` past it.
+priv fn careful_message(bytes: [u8], mut at: u64) -> TransactionView fails { ParseError } {
+    let first = need_u8(bytes, mut at)?
+    if first == 0x81 { return careful_v1(bytes, mut at)? }
+    let version: Version = .Legacy
+    let required = first
+    if first & 0x80 != 0 {
+        if first != 0x80 { fail ParseError.UnsupportedVersion(first & 0x7f) }
+        version = .V0
+        required = need_u8(bytes, mut at)?
+    }
+    let header = Header {
+        required_signatures: required
+        readonly_signed: need_u8(bytes, mut at)?
+        readonly_unsigned: need_u8(bytes, mut at)?
+    }
+    let key_total = need_length(bytes, mut at)?
+    let keys_at = at
+    pass(bytes, mut at, key_total * 32)?
+    // the blockhash
+    pass(bytes, mut at, 32)?
+    let instruction_total = need_length(bytes, mut at)?
+    let instructions_at = at
+    for _ in 0..instruction_total {
+        if need_u8(bytes, mut at)?.to_u64() >= key_total { fail ParseError.BadProgramIndex }
+        pass_list(bytes, mut at)?
+        pass_list(bytes, mut at)?
+    }
+    let lookup_total: u64 = 0
+    if version == .V0 {
+        lookup_total = need_length(bytes, mut at)?
+        for _ in 0..lookup_total {
+            pass(bytes, mut at, 32)?
+            pass_list(bytes, mut at)?
+            pass_list(bytes, mut at)?
+        }
+    }
+    TransactionView { bytes, version, header, keys_at, key_total, instructions_at, instruction_total, lookup_total }
+}
+
+/// A v1 message after its version byte: SIMD-0385. All the counts come first, and the
+/// instructions' sizes come before any of their contents.
+priv fn careful_v1(bytes: [u8], mut at: u64) -> TransactionView fails { ParseError } {
+    let header = Header {
+        required_signatures: need_u8(bytes, mut at)?
+        readonly_signed: need_u8(bytes, mut at)?
+        readonly_unsigned: need_u8(bytes, mut at)?
+    }
+    let mask_at = at
+    pass(bytes, mut at, 4)?
+    // the blockhash
+    pass(bytes, mut at, 32)?
+    let instruction_total = need_u8(bytes, mut at)?.to_u64()
+    let key_total = need_u8(bytes, mut at)?.to_u64()
+    let keys_at = at
+    pass(bytes, mut at, key_total * 32)?
+
+    // bits 0 and 1 are one 8-byte fee, and bits 2, 3 and 4 are 4 bytes each
+    let mask = std.bytes.load_u32_le(bytes, mask_at)
+    if mask > 0x1f || mask & 3 == 1 || mask & 3 == 2 { fail ParseError.BadConfig }
+    pass(bytes, mut at, 4 * mask.popcount().to_u64())?
+
+    let instructions_at = at
+    let payload: u64 = 0
+    for _ in 0..instruction_total {
+        if need_u8(bytes, mut at)?.to_u64() >= key_total { fail ParseError.BadProgramIndex }
+        payload += need_u8(bytes, mut at)?.to_u64()
+        let sizes_at = at
+        pass(bytes, mut at, 2)?
+        payload += std.bytes.load_u16_le(bytes, sizes_at).to_u64()
+    }
+    pass(bytes, mut at, payload)?
+    TransactionView { bytes, version: .V1, header, keys_at, key_total, instructions_at, instruction_total, lookup_total: 0 }
+}
+
+// ---- asking ----
+
+/// `parse` has checked that there are as many signatures as the header asks for.
+pub fn TransactionView.signature_count(t: TransactionView) -> u64 { t.header.required_signatures.to_u64() }
 pub fn TransactionView.key_count(t: TransactionView) -> u64 { t.key_total }
 pub fn TransactionView.instruction_count(t: TransactionView) -> u64 { t.instruction_total }
 pub fn TransactionView.lookup_count(t: TransactionView) -> u64 { t.lookup_total }
 
+/// Signatures come last in a v1 transaction, and right after their count in the others.
+@inline(always)
+priv fn signatures_at(t: TransactionView) -> u64 {
+    let n = t.signature_count()
+    if t.version == .V1 { t.bytes.len() - 64 * n } else if n < 0x80 { 1 } else { 2 }
+}
+
 /// The signature at `i`, or `.None` past the end. The one at 0 is the transaction's id.
 pub fn TransactionView.signature(t: TransactionView, i: u64) -> Option<Signature> {
-    if i >= t.signature_total { return .None }
-    let at = t.signatures_at + 64 * i
+    if i >= t.signature_count() { return .None }
+    let at = signatures_at(t) + 64 * i
     Signature.from_slice(t.bytes[at..at + 64])
 }
 
@@ -135,39 +287,54 @@ pub fn TransactionView.key(t: TransactionView, i: u64) -> Option<Pubkey> {
     Pubkey.from_slice(t.bytes[at..at + 32])
 }
 
-pub fn TransactionView.recent_blockhash(t: TransactionView) -> Pubkey {
-    Pubkey.from_slice(t.bytes[t.blockhash_at..t.blockhash_at + 32]) ?? Pubkey { bytes: [0; 32] }
+/// The blockhash is right after the keys, and in a v1 message two counts before them.
+@inline(always)
+priv fn blockhash_at(t: TransactionView) -> u64 {
+    if t.version == .V1 { t.keys_at - 34 } else { t.keys_at + 32 * t.key_total }
 }
 
+pub fn TransactionView.recent_blockhash(t: TransactionView) -> Pubkey {
+    let at = blockhash_at(t)
+    Pubkey.from_slice(t.bytes[at..at + 32]) ?? Pubkey { bytes: [0; 32] }
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn TransactionView.instructions(t: TransactionView) -> InstructionWalk {
-    InstructionWalk {
-        bytes: t.bytes, v1: t.version == .V1, at: t.instructions_at, payload: t.payload_at
-        left: t.instruction_total
-    }
+    let after = t.bytes.len() - t.instructions_at
+    InstructionWalk { bytes: t.bytes, v1: t.version == .V1, left: t.instruction_total, after, contents: after - 4 * t.instruction_total }
 }
 
 /// The next instruction, or `.None` after the last.
+@inline(always)
+@overflow(wrap)
 pub fn InstructionWalk.next(mut w: InstructionWalk) -> Option<InstructionView> {
     if w.left == 0 { return .None }
     w.left -= 1
-    let b = w.bytes
-    let at = w.at
-    let program_index = b[at]
+    let b = w.bytes[w.bytes.len() - w.after..]
     if w.v1 {
-        let accounts = b[at + 1].to_u64()
-        let data = b[at + 2].to_u64() | (b[at + 3].to_u64() << 8)
-        let from = w.payload
-        w.at = at + 4
-        w.payload = from + accounts + data
-        return .Some(InstructionView {
-            program_index, accounts: b[from..from + accounts], data: b[from + accounts..from + accounts + data]
-        })
+        let h = std.bytes.load_u32_le(b, 0).to_u64()
+        let n = (h >> 8) & 0xff
+        let size = n + (h >> 16)
+        let both = w.bytes[w.bytes.len() - w.contents..][..size]
+        w.after -= 4
+        w.contents -= size
+        return .Some(InstructionView { program_index: (h & 0xff).to_u8(), accounts: both[..n], data: both[n..] })
     }
-    at += 1
-    let n = skip_length(b, mut at) ?? 0
-    let accounts = b[at..at + n]
-    at += n
-    let d = skip_length(b, mut at) ?? 0
-    w.at = at + d
-    .Some(InstructionView { program_index, accounts, data: b[at..at + d] })
+    let program_index = b[0]
+    let (from_accounts, a) = known_length(b[1..])
+    let (from_data, d) = known_length(from_accounts[a..])
+    w.after = from_data.len() - d
+    .Some(InstructionView { program_index, accounts: from_accounts[..a], data: from_data[..d] })
+}
+
+/// The bytes after a length that `parse` has already checked, and the length.
+@inline(always)
+@overflow(wrap)
+priv fn known_length(b: [u8]) -> ([u8], u64) {
+    let low = b[0].to_u64()
+    if low < 0x80 { return (b[1..], low) }
+    let middle = b[1].to_u64()
+    let value = (low & 0x7f) | ((middle & 0x7f) << 7)
+    if middle < 0x80 { (b[2..], value) } else { (b[3..], value | (b[2].to_u64() << 14)) }
 }

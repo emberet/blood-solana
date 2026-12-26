@@ -74,22 +74,21 @@ pub struct Transaction { pub signatures: Vec<Signature>, pub message: Message }
 
 // ---- reading ----
 
-priv fn need_u8(mut r: std.bytes.Reader) -> u8 fails { ParseError } {
-    if r.u8() is .Some(b) { b } else { fail ParseError.Truncated }
-}
+// `TransactionView` checks the bytes and says where each part is. Everything here copies parts that
+// it has already found, so no count is trusted before the bytes behind it are known to be there.
 
-priv fn need_key(mut r: std.bytes.Reader) -> Pubkey fails { ParseError } {
-    let .Some(b) = r.take(32) else { fail ParseError.Truncated }
-    let bytes: [u8; 32] = [0; 32]
-    let _ = std.slice.copy_bytes(mut bytes, b)
-    Pubkey { bytes }
+/// The byte at `at`, and moves `at` past it.
+priv fn need_u8(bytes: [u8], mut at: u64) -> u8 fails { ParseError } {
+    if at >= bytes.len() { fail ParseError.Truncated }
+    at += 1
+    bytes[at - 1]
 }
 
 /// Solana's "compact-u16": seven bits a byte, low bits first, at most three bytes.
-priv fn need_length(mut r: std.bytes.Reader) -> u64 fails { ParseError } {
+priv fn need_length(bytes: [u8], mut at: u64) -> u64 fails { ParseError } {
     let value: u64 = 0
     for i in 0..3u64 {
-        let b = need_u8(mut r)?
+        let b = need_u8(bytes, mut at)?
         value = value | ((b & 0x7f).to_u64() << (7 * i))
         if b & 0x80 == 0 {
             // a zero last byte means a shorter form exists
@@ -100,135 +99,142 @@ priv fn need_length(mut r: std.bytes.Reader) -> u64 fails { ParseError } {
     fail ParseError.BadLength
 }
 
-priv fn need_list(mut r: std.bytes.Reader) -> Vec<u8> fails { ParseError } {
-    let n = need_length(mut r)?
-    let .Some(b) = r.take(n) else { fail ParseError.Truncated }
-    b.to_vec()
+@inline(always)
+priv fn key_at(b: [u8], at: u64) -> Pubkey { Pubkey { bytes: std.simd.u8x32.to_array(std.simd.u8x32.load_slice(b, at)) } }
+
+/// Copies the `n` bytes at the start of `b`.
+///
+/// Most lists are short, and copying a fixed 24 or 56 bytes and then cutting the copy to its length
+/// is faster than choosing a copy for each length. Blood's two smallest blocks hold exactly that
+/// much, so this takes no extra memory.
+@inline(always)
+priv fn copy_list(b: [u8], n: u64) -> Vec<u8> {
+    if n == 0 { return [] }
+    if n <= 24 && b.len() >= 24 { return copy_and_cut(b[..24], n) }
+    if n <= 56 && b.len() >= 56 { return copy_and_cut(b[..56], n) }
+    copy_and_cut(b[..n], n)
 }
 
-priv fn need_u32(mut r: std.bytes.Reader) -> u32 fails { ParseError } {
-    if r.u32_le() is .Some(x) { x } else { fail ParseError.Truncated }
-}
-
-priv fn need_u16(mut r: std.bytes.Reader) -> u16 fails { ParseError } {
-    if r.u16_le() is .Some(x) { x } else { fail ParseError.Truncated }
-}
-
-priv fn need_bytes(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { ParseError } {
-    let .Some(b) = r.take(n) else { fail ParseError.Truncated }
-    b.to_vec()
-}
-
-/// Bits 0 and 1 are one 8-byte fee. Bits 2, 3 and 4 are 4 bytes each.
-priv fn need_config(mut r: std.bytes.Reader, mask: u32) -> Config fails { ParseError } {
-    if mask > 0x1f || mask & 3 == 1 || mask & 3 == 2 { fail ParseError.BadConfig }
-    let c = Config {}
-    if mask & 3 == 3 {
-        let low = need_u32(mut r)?
-        let high = need_u32(mut r)?
-        c.priority_fee = .Some(low.to_u64() | (high.to_u64() << 32))
-    }
-    if mask & 4 != 0 { c.compute_unit_limit = .Some(need_u32(mut r)?) }
-    if mask & 8 != 0 { c.loaded_accounts_bytes = .Some(need_u32(mut r)?) }
-    if mask & 16 != 0 { c.heap_bytes = .Some(need_u32(mut r)?) }
-    c
-}
-
-/// A v1 message after its version byte: SIMD-0385. All the counts come first, and the
-/// instructions' sizes come before any of their contents.
-priv fn need_v1(mut r: std.bytes.Reader) -> Message fails { ParseError } {
-    let header = Header {
-        required_signatures: need_u8(mut r)?
-        readonly_signed: need_u8(mut r)?
-        readonly_unsigned: need_u8(mut r)?
-    }
-    let mask = need_u32(mut r)?
-    let recent_blockhash = need_key(mut r)?
-    let instruction_count = need_u8(mut r)?.to_u64()
-    let key_count = need_u8(mut r)?.to_u64()
-    if r.remaining() < key_count * 32 { fail ParseError.Truncated }
-    let keys: Vec<Pubkey> = Vec.with_capacity(key_count)
-    for _ in 0..key_count { keys.push(need_key(mut r)?) }
-    let config = need_config(mut r, mask)?
-
-    let sizes: Vec<(u8, u64, u64)> = Vec.with_capacity(instruction_count)
-    for _ in 0..instruction_count {
-        let program_index = need_u8(mut r)?
-        if program_index.to_u64() >= key_count { fail ParseError.BadProgramIndex }
-        let accounts = need_u8(mut r)?.to_u64()
-        let data = need_u16(mut r)?.to_u64()
-        sizes.push((program_index, accounts, data))
-    }
-    let instructions: Vec<CompiledInstruction> = Vec.with_capacity(instruction_count)
-    for size in sizes {
-        let accounts = need_bytes(mut r, size.1)?
-        let data = need_bytes(mut r, size.2)?
-        instructions.push(CompiledInstruction { program_index: size.0, accounts, data })
-    }
-    Message { version: .V1, header, keys, recent_blockhash, instructions, config }
-}
-
-priv fn need_signatures(mut r: std.bytes.Reader, count: u64) -> Vec<Signature> fails { ParseError } {
-    if r.remaining() < count * 64 { fail ParseError.Truncated }
-    let out: Vec<Signature> = Vec.with_capacity(count)
-    for _ in 0..count {
-        let .Some(b) = r.take(64) else { fail ParseError.Truncated }
-        let .Some(s) = Signature.from_slice(b) else { fail ParseError.Truncated }
-        out.push(s)
-    }
+@inline(always)
+priv fn copy_and_cut(b: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(b.len())
+    out.push_bytes(b)
+    out.truncate(n)
     out
 }
 
-priv fn need_message(mut r: std.bytes.Reader) -> Message fails { ParseError } {
-    let first = need_u8(mut r)?
-    if first == 0x81 { return need_v1(mut r)? }
-    let version: Version = .Legacy
-    let required = first
-    if first & 0x80 != 0 {
-        if first != 0x80 { fail ParseError.UnsupportedVersion(first & 0x7f) }
-        version = .V0
-        required = need_u8(mut r)?
+/// The settings of a v1 message, which follow its keys in the order of their bits in the mask.
+@inline(always)
+@overflow(wrap)
+priv fn copy_config(v: TransactionView) -> Config {
+    let mask = std.bytes.load_u32_le(v.bytes, v.keys_at - 38)
+    let at = v.keys_at + 32 * v.key_total
+    let c = Config {}
+    if mask & 1 != 0 {
+        c.priority_fee = .Some(std.bytes.load_u64_le(v.bytes, at))
+        at += 8
     }
-    let header = Header {
-        required_signatures: required
-        readonly_signed: need_u8(mut r)?
-        readonly_unsigned: need_u8(mut r)?
+    if mask & 4 != 0 {
+        c.compute_unit_limit = .Some(std.bytes.load_u32_le(v.bytes, at))
+        at += 4
     }
-
-    let key_count = need_length(mut r)?
-    // check the size before reserving memory for it
-    if r.remaining() < key_count * 32 { fail ParseError.Truncated }
-    let keys: Vec<Pubkey> = Vec.with_capacity(key_count)
-    for _ in 0..key_count { keys.push(need_key(mut r)?) }
-    let recent_blockhash = need_key(mut r)?
-
-    let instructions: Vec<CompiledInstruction> = []
-    for _ in 0..need_length(mut r)? {
-        let program_index = need_u8(mut r)?
-        if program_index.to_u64() >= key_count { fail ParseError.BadProgramIndex }
-        let accounts = need_list(mut r)?
-        let data = need_list(mut r)?
-        instructions.push(CompiledInstruction { program_index, accounts, data })
+    if mask & 8 != 0 {
+        c.loaded_accounts_bytes = .Some(std.bytes.load_u32_le(v.bytes, at))
+        at += 4
     }
+    if mask & 16 != 0 { c.heap_bytes = .Some(std.bytes.load_u32_le(v.bytes, at)) }
+    c
+}
 
+/// Copies the `n` signatures at the start of `b`.
+@inline(always)
+@overflow(wrap)
+priv fn copy_signatures(b: [u8], n: u64) -> Vec<Signature> {
+    let from = b[..n * 64]
+    let signatures: Vec<Signature> = Vec.with_capacity(n)
+    let at: u64 = 0
+    while at + 64 <= from.len() {
+        signatures.push(Signature { bytes: std.simd.u8x64.to_array(std.simd.u8x64.load_slice(from, at)) })
+        at += 64
+    }
+    signatures
+}
+
+/// Copies the `n` keys at the start of `b`, four at a time, because each addition to a list has to
+/// check its size again.
+@inline(always)
+@overflow(wrap)
+priv fn copy_keys(b: [u8], n: u64) -> Vec<Pubkey> {
+    let from = b[..n * 32]
+    let keys: Vec<Pubkey> = Vec.with_capacity(n)
+    let at: u64 = 0
+    while at + 128 <= from.len() {
+        let four: [Pubkey; 4] = [key_at(from, at), key_at(from, at + 32), key_at(from, at + 64), key_at(from, at + 96)]
+        keys.items.copy_from_slice(keys.len(), four, 0, 4)
+        at += 128
+    }
+    while at + 32 <= from.len() {
+        keys.push(key_at(from, at))
+        at += 32
+    }
+    keys
+}
+
+/// Copies a message out of a view that has checked it.
+@inline(always)
+@overflow(wrap)
+priv fn copy_message(v: TransactionView) -> Message {
+    let bytes = v.bytes
+    let keys = copy_keys(bytes[v.keys_at..], v.key_total)
+    let instructions: Vec<CompiledInstruction> = Vec.with_capacity(v.instruction_total)
     let lookups: Vec<AddressLookup> = []
-    if version == .V0 {
-        for _ in 0..need_length(mut r)? {
-            let table = need_key(mut r)?
-            let writable = need_list(mut r)?
-            let readonly = need_list(mut r)?
-            lookups.push(AddressLookup { table, writable, readonly })
+    let config = Config {}
+    let rest = bytes[v.instructions_at..]
+    if v.version == .V1 {
+        config = copy_config(v)
+        let contents = rest[4 * v.instruction_total..]
+        for i in 0..v.instruction_total {
+            let h = std.bytes.load_u32_le(rest, 4 * i).to_u64()
+            let accounts = copy_list(contents, (h >> 8) & 0xff)
+            contents = contents[(h >> 8) & 0xff..]
+            let data = copy_list(contents, h >> 16)
+            contents = contents[h >> 16..]
+            instructions.push(CompiledInstruction { program_index: (h & 0xff).to_u8(), accounts, data })
+        }
+    } else {
+        for _ in 0..v.instruction_total {
+            let program_index = rest[0]
+            let (from_accounts, a) = known_length(rest[1..])
+            let accounts = copy_list(from_accounts, a)
+            let (from_data, d) = known_length(from_accounts[a..])
+            let data = copy_list(from_data, d)
+            rest = from_data[d..]
+            instructions.push(CompiledInstruction { program_index, accounts, data })
+        }
+        if v.lookup_total > 0 {
+            // after their count
+            rest = known_length(rest).0
+            lookups.reserve(v.lookup_total)
+            for _ in 0..v.lookup_total {
+                let table = key_at(rest, 0)
+                let (from_writable, w) = known_length(rest[32..])
+                let writable = copy_list(from_writable, w)
+                let (from_readonly, r) = known_length(from_writable[w..])
+                let readonly = copy_list(from_readonly, r)
+                rest = from_readonly[r..]
+                lookups.push(AddressLookup { table, writable, readonly })
+            }
         }
     }
-    Message { version, header, keys, recent_blockhash, instructions, lookups }
+    Message { version: v.version, header: v.header, keys, recent_blockhash: key_at(bytes, blockhash_at(v)), instructions, lookups, config }
 }
 
 /// Reads one message and refuses anything after it.
 pub fn Message.parse(bytes: [u8]) -> Message fails { ParseError } {
-    let r = std.bytes.Reader.new(bytes)
-    let m = need_message(mut r)?
-    if !r.is_empty() { fail ParseError.TrailingBytes }
-    m
+    let at: u64 = 0
+    let v = careful_message(bytes, mut at)?
+    if at != bytes.len() { fail ParseError.TrailingBytes }
+    copy_message(v)
 }
 
 /// Reads one transaction of any version. It does not check the signatures.
@@ -236,23 +242,9 @@ pub fn Message.parse(bytes: [u8]) -> Message fails { ParseError } {
 /// Legacy and v0 put the signatures first and v1 puts them last. The first byte tells them
 /// apart: it is a signature count, never over 127, or the v1 mark, 129.
 pub fn Transaction.parse(bytes: [u8]) -> Transaction fails { ParseError } {
-    let r = std.bytes.Reader.new(bytes)
-    if r.peek_u8() is .Some(first) && first == 0x81 {
-        let message = need_message(mut r)?
-        let count = message.header.required_signatures.to_u64()
-        if count == 0 { fail ParseError.NoSignatures }
-        let signatures = need_signatures(mut r, count)?
-        if !r.is_empty() { fail ParseError.TrailingBytes }
-        return Transaction { signatures, message }
-    }
-    let count = need_length(mut r)?
-    if count == 0 { fail ParseError.NoSignatures }
-    let signatures = need_signatures(mut r, count)?
-    let message = need_message(mut r)?
-    if message.version == .V1 { fail ParseError.UnsupportedVersion(1) }
-    if !r.is_empty() { fail ParseError.TrailingBytes }
-    if message.header.required_signatures.to_u64() != count { fail ParseError.SignatureCount }
-    Transaction { signatures, message }
+    let v = TransactionView.parse(bytes)?
+    let signatures = copy_signatures(bytes[signatures_at(v)..], v.signature_count())
+    Transaction { signatures, message: copy_message(v) }
 }
 
 // ---- asking ----
@@ -282,6 +274,12 @@ pub fn Transaction.id(t: Transaction) -> Option<Signature> { t.signatures.get_cl
 
 // ---- writing ----
 
+// `out` starts with room for everything, so it is one block that never has to grow.
+
+/// The most bytes a length takes.
+const LENGTH_BYTES: u64 = 3
+
+@inline(always)
 priv fn put_length(mut out: Vec<u8>, n: u64) requires n <= 0xffff {
     let rest = n
     while rest > 0x7f {
@@ -291,11 +289,43 @@ priv fn put_length(mut out: Vec<u8>, n: u64) requires n <= 0xffff {
     out.push(rest.to_u8())
 }
 
+@inline(always)
 priv fn put_list(mut out: Vec<u8>, xs: [u8]) {
     put_length(mut out, xs.len())
     out.push_bytes(xs)
 }
 
+/// At least as many bytes as `put_message` adds.
+@inline(always)
+priv fn message_room(m: Message) -> u64 {
+    // a v1 message's fixed fields and settings take 62 bytes, and the others' fixed fields take less
+    let room = 62 + 32 * m.keys.len()
+    for ix in m.instructions { room += 1 + 2 * LENGTH_BYTES + ix.accounts.len() + ix.data.len() }
+    for l in m.lookups { room += 32 + 2 * LENGTH_BYTES + l.writable.len() + l.readonly.len() }
+    room
+}
+
+/// Four keys at a time, because each addition to `out` has to check its size again.
+@inline(always)
+@overflow(wrap)
+priv fn put_keys(mut out: Vec<u8>, keys: [Pubkey]) {
+    let i: u64 = 0
+    while i + 4 <= keys.len() {
+        let block: [u8; 128] = [0; 128]
+        std.simd.u8x32.store_slice(std.simd.u8x32.from_array(keys[i].bytes), mut block, 0)
+        std.simd.u8x32.store_slice(std.simd.u8x32.from_array(keys[i + 1].bytes), mut block, 32)
+        std.simd.u8x32.store_slice(std.simd.u8x32.from_array(keys[i + 2].bytes), mut block, 64)
+        std.simd.u8x32.store_slice(std.simd.u8x32.from_array(keys[i + 3].bytes), mut block, 96)
+        out.push_bytes(block)
+        i += 4
+    }
+    while i < keys.len() {
+        out.push_bytes(keys[i].bytes)
+        i += 1
+    }
+}
+
+@inline(always)
 priv fn put_v1(mut out: Vec<u8>, m: Message) {
     let c = m.config
     let mask: u32 = 0
@@ -311,8 +341,10 @@ priv fn put_v1(mut out: Vec<u8>, m: Message) {
     out.push_bytes(m.recent_blockhash.bytes)
     out.push(m.instructions.len().to_u8())
     out.push(m.keys.len().to_u8())
-    for k in m.keys { out.push_bytes(k.bytes) }
-    if c.priority_fee is .Some(x) { out.push_u64_le(x) }
+    put_keys(mut out, m.keys)
+    if c.priority_fee is .Some(x) {
+        out.push_u64_le(x)
+    }
     if c.compute_unit_limit is .Some(x) { out.push_u32_le(x) }
     if c.loaded_accounts_bytes is .Some(x) { out.push_u32_le(x) }
     if c.heap_bytes is .Some(x) { out.push_u32_le(x) }
@@ -327,20 +359,18 @@ priv fn put_v1(mut out: Vec<u8>, m: Message) {
     }
 }
 
-/// The bytes a wallet signs.
-pub fn Message.to_bytes(m: Message) -> Vec<u8> {
+@inline(always)
+priv fn put_message(mut out: Vec<u8>, m: Message) {
     if m.version == .V1 {
-        let v1: Vec<u8> = Vec.with_capacity(MAX_V1_TRANSACTION_BYTES)
-        put_v1(mut v1, m)
-        return v1
+        put_v1(mut out, m)
+        return
     }
-    let out: Vec<u8> = Vec.with_capacity(MAX_TRANSACTION_BYTES)
     if m.version == .V0 { out.push(0x80) }
     out.push(m.header.required_signatures)
     out.push(m.header.readonly_signed)
     out.push(m.header.readonly_unsigned)
     put_length(mut out, m.keys.len())
-    for k in m.keys { out.push_bytes(k.bytes) }
+    put_keys(mut out, m.keys)
     out.push_bytes(m.recent_blockhash.bytes)
     put_length(mut out, m.instructions.len())
     for ix in m.instructions {
@@ -356,20 +386,25 @@ pub fn Message.to_bytes(m: Message) -> Vec<u8> {
             put_list(mut out, l.readonly)
         }
     }
+}
+
+/// The bytes a wallet signs.
+pub fn Message.to_bytes(m: Message) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(message_room(m))
+    put_message(mut out, m)
     out
 }
 
 pub fn Transaction.to_bytes(t: Transaction) -> Vec<u8> {
-    if t.message.version == .V1 {
-        let v1 = t.message.to_bytes()
-        for s in t.signatures { v1.push_bytes(s.bytes) }
-        return v1
+    let v1 = t.message.version == .V1
+    let count = t.signatures.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(LENGTH_BYTES + 64 * count + message_room(t.message))
+    if !v1 {
+        put_length(mut out, count)
+        for s in t.signatures { out.push_bytes(s.bytes) }
     }
-    let out: Vec<u8> = Vec.with_capacity(MAX_TRANSACTION_BYTES)
-    put_length(mut out, t.signatures.len())
-    for s in t.signatures { out.push_bytes(s.bytes) }
-    let body = t.message.to_bytes()
-    out.push_bytes(body)
+    put_message(mut out, t.message)
+    if v1 { for s in t.signatures { out.push_bytes(s.bytes) } }
     out
 }
 
