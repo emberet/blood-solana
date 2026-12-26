@@ -12,6 +12,16 @@ priv fn slot_event(slot: u64) -> str {
     "{\"jsonrpc\":\"2.0\",\"method\":\"slotNotification\",\"params\":{\"result\":{\"slot\":$slot,\"parent\":1,\"root\":0},\"subscription\":21247956}}"
 }
 
+priv fn account_change(slot: u64, data: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"accountNotification\",\"params\":{\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"lamports\":1,\"data\":[\"$data\",\"base64\"],\"owner\":\"11111111111111111111111111111111\",\"executable\":false}},\"subscription\":5}}"
+}
+
+/// A logs event with `count` copies of one line.
+priv fn lines_event(line: str, count: u64) -> str {
+    let lines = std.text.repeat("\"$line\",", count - 1)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"logsNotification\",\"params\":{\"result\":{\"context\":{\"slot\":5},\"value\":{\"signature\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"err\":null,\"logs\":[$lines\"$line\"]}},\"subscription\":2}}"
+}
+
 /// A stream that follows slots, with `more` sent right behind the answer.
 priv fn slot_stream(options: StreamOptions, more: [str]) -> Stream needs { Fake, Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.DnsTable } fails { StreamError } {
     let all: Vec<str> = [SLOT_ANSWER]
@@ -182,6 +192,35 @@ test "stream: an answer to another request ends the stream" {
     }
 }
 
+test "stream: an answer that is no use ends the stream, as its docs say" {
+    // each is an answer to the right request
+    let answers: Vec<str> = [
+        r#"{"jsonrpc":"2.0","result":"x","id":2}"#, r#"{"jsonrpc":"2.0","result":-1,"id":2}"#, r#"{"jsonrpc":"2.0","result":null,"id":2}"#
+        r#"{"jsonrpc":"2.0","result":21247956,"id":2}"#, r#"{"jsonrpc":"2.0","id":2}"#, r#"{"jsonrpc":"2.0","error":5,"id":2}"#
+    ]
+    for answer in answers {
+        provide { FakeHost } {
+            let s = slot_stream(StreamOptions {}, [slot_event(5)])?
+            defer s.close()
+            plan([answer.clone()])
+            assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.BadReply(_))
+            assert !s.is_open()
+            // what came before is still there
+            assert s.next(in_ms(1_000))? is .Some(got) && got.slot == 5
+            assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+        }
+        provide { FakeHost } {
+            plan([SLOT_ANSWER])
+            let s = open_fake(StreamOptions {})?
+            defer s.close()
+            let slots = s.subscribe_slots()?
+            plan([answer.replace("21247956", "false")])
+            assert (try s.unsubscribe(slots)) is .Err(.BadReply(_))
+            assert !s.is_open()
+        }
+    }
+}
+
 test "stream: no answer in time ends the stream, and what came before is still there" {
     provide { FakeHost } {
         let s = slot_stream(StreamOptions { timeout_ms: 3_000 }, [slot_event(5)])?
@@ -211,6 +250,48 @@ test "stream: unsubscribe stops at once" {
         // a second time asks nothing
         s.unsubscribe(slots)?
         assert asked_for().len() == 2
+    }
+}
+
+test "stream: subscribing again gives nothing from before, even under the same number" {
+    provide { FakeHost } {
+        // real behaviour: Solana's server gives the same number again
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([account_change(100, ""), r#"{"jsonrpc":"2.0","result":7,"id":2}"#, account_change(101, "")])
+        plan([account_change(102, ""), r#"{"jsonrpc":"2.0","result":true,"id":3}"#, "{\"params\":{\"subscription\":5},\"method\":\"accountNotification\"}"])
+        plan([r#"{"jsonrpc":"2.0","result":true,"id":4}"#])
+        // an event can beat the answer, and then it is about the new one
+        plan([account_change(103, ""), r#"{"jsonrpc":"2.0","result":5,"id":5}"#, account_change(104, "")])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let first = s.subscribe_account(solana.ids.USDC)?
+        let other = s.subscribe_slots()?
+        s.unsubscribe(first)?
+        s.unsubscribe(other)?
+        let second = s.subscribe_account(solana.ids.USDC)?
+        for want in 103u64..105 {
+            let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+            assert got.slot == want && got.subscription == second
+        }
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: stopping something twice does not stop what took its number" {
+    provide { FakeHost } {
+        plan([SLOT_ANSWER])
+        plan([r#"{"jsonrpc":"2.0","result":true,"id":2}"#])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":3}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let first = s.subscribe_slots()?
+        s.unsubscribe(first)?
+        let second = s.subscribe_slots()?
+        assert first != second
+        s.unsubscribe(first)?
+        assert asked_for().len() == 3
+        say(SLOT_EVENT)
+        assert s.next(in_ms(1_000))? is .Some(got) && got.subscription == second
     }
 }
 
@@ -335,6 +416,69 @@ test "stream: a server that has gone silent is noticed after two minutes" {
         assert std.sys.Clock.now() - start == 120_000_000_000
         assert !s.is_open()
         assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+    }
+}
+
+/// Sends a slot event in this many pieces, one a second, starting `from` seconds from now.
+priv fn send_slowly(from: u64, pieces: u64) needs { Fake } {
+    let whole = text_frame("${SLOT_EVENT}${std.text.repeat(" ", 1_000)}")
+    let size = whole.len() / pieces
+    for i in 0..pieces {
+        let end = if i == pieces - 1 { whole.len() } else { (i + 1) * size }
+        later((from + i) * 1_000, whole[i * size..end])
+    }
+}
+
+test "stream: a message that takes minutes to arrive is not silence" {
+    // a pong cannot come in the middle of a message, so only the bytes show that the server is there
+    let cases: Vec<(u64, u64)> = [(59, 62), (0, 300), (100, 300)]
+    for (quiet, pieces) in cases {
+        provide { FakeHost } {
+            let s = slot_stream(StreamOptions {}, [])?
+            defer s.close()
+            send_slowly(quiet, pieces)
+            let start = std.sys.Clock.now()
+            assert s.next(in_ms(600_000))?.is_some()
+            assert std.sys.Clock.now() - start == (quiet + pieces - 1) * 1_000_000_000
+        }
+    }
+    // the same in many short waits
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        send_slowly(59, 300)
+        let waits: u64 = 0
+        while s.next(in_ms(300))?.is_none() { waits += 1 }
+        assert waits == (59 + 299) * 1_000 / 300
+    }
+}
+
+test "stream: part of a message answers a ping" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        let whole = text_frame(SLOT_EVENT)
+        // the first ping is sent after 60 seconds, and the second after 130
+        later(70_000, whole[..50])
+        later(140_000, whole[50..])
+        assert s.next(in_ms(600_000))?.is_some()
+        let (pings, _, _) = counts()
+        assert pings == 2
+    }
+}
+
+test "stream: a server that stops in the middle of a message has gone silent two minutes later" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        Fake.change { f => f.answers_pings = false }
+        later(0, text_frame(SLOT_EVENT)[..10])
+        for i in 1..90u64 { later(i * 1_000, b" ") }
+        let start = std.sys.Clock.now()
+        assert (try s.next(in_ms(3_600_000))) is .Err(.Silent)
+        assert std.sys.Clock.now() - start == (89 + 120) * 1_000_000_000
+        let (pings, _, _) = counts()
+        assert pings == 1 && !s.is_open()
     }
 }
 
@@ -481,6 +625,30 @@ test "stream: very small events are limited by number" {
     }
 }
 
+test "stream: a message of tiny log lines is refused before it fills the memory" {
+    let active: Vec<Subscription> = [Subscription { id: 2, topic: .Logs }]
+    let hostile = lines_event("", 500_000)
+    let before = std.perf.heap_bytes()
+    assert (try read_event(hostile, active)) is .Err(.BadReply(_))
+    assert std.perf.heap_bytes() - before < 6 * hostile.len()
+    // Solana's shortest line, as often as a message has room for
+    let lines: u64 = 500_000
+    assert read_event(lines_event("Program log: ", lines), active)? is .Some(got) && got.what is .Logs(logs) && logs.lines.len() == lines
+    // a small message can have lines of any length
+    assert read_event(lines_event("", 1_000), active)? is .Some(got) && got.what is .Logs(logs) && logs.lines.len() == 1_000
+    // and the stream goes on
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":2,"id":1}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let _ = s.subscribe_logs(solana.ids.USDC)?
+        say(hostile)
+        say(lines_event("Program log: ", 3))
+        assert (try s.next(in_ms(1_000))) is .Err(.BadReply(_))
+        assert s.is_open() && s.next(in_ms(1_000))?.is_some()
+    }
+}
+
 // ---- strange messages ----
 
 test "stream: a message split across reads and frames is one message" {
@@ -552,6 +720,17 @@ test "stream: bad account and log events are refused" {
     assert closed is .Some(e) && e.what == .Account(Account { lamports: 0, owner: solana.ids.SYSTEM, data: [], executable: false })
     let no_logs = read_event(r#"{"method":"logsNotification","params":{"result":{"context":{"slot":5},"value":{"signature":"1111111111111111111111111111111111111111111111111111111111111111","err":null,"logs":null}},"subscription":2}}"#, active)?
     assert no_logs is .Some(_)
+}
+
+test "stream: account data with escapes in it is read" {
+    let active: Vec<Subscription> = [Subscription { id: 5, topic: .Account }]
+    for data in ["////", r"\/\/\/\/", r"//\/\u002f", r"\u002F///"] {
+        let got = read_event(account_change(7, data), active)?
+        assert got is .Some(event) && event.what is .Account(a) && a.data == [255u8, 255, 255]
+    }
+    for data in [r"\n///", r"////\n", r"\\///", r"\/\/\/", r"\ud800///"] {
+        assert (try read_event(account_change(7, data), active)) is .Err(.BadReply(_))
+    }
 }
 
 test "stream: damaged messages never crash it" (seed: u64) {
