@@ -325,6 +325,12 @@ priv fn put_keys(mut out: Vec<u8>, keys: [Pubkey]) {
     }
 }
 
+/// The three counts of a header, in the order they are written.
+@inline(always)
+priv fn header_bits(h: Header) -> u32 {
+    h.required_signatures.to_u32() | (h.readonly_signed.to_u32() << 8) | (h.readonly_unsigned.to_u32() << 16)
+}
+
 @inline(always)
 priv fn put_v1(mut out: Vec<u8>, m: Message) {
     let c = m.config
@@ -333,25 +339,19 @@ priv fn put_v1(mut out: Vec<u8>, m: Message) {
     if c.compute_unit_limit.is_some() { mask = mask | 4 }
     if c.loaded_accounts_bytes.is_some() { mask = mask | 8 }
     if c.heap_bytes.is_some() { mask = mask | 16 }
-    out.push(0x81)
-    out.push(m.header.required_signatures)
-    out.push(m.header.readonly_signed)
-    out.push(m.header.readonly_unsigned)
+    out.push_u32_le(0x81 | (header_bits(m.header) << 8))
     out.push_u32_le(mask)
     out.push_bytes(m.recent_blockhash.bytes)
     out.push(m.instructions.len().to_u8())
     out.push(m.keys.len().to_u8())
     put_keys(mut out, m.keys)
-    if c.priority_fee is .Some(x) {
-        out.push_u64_le(x)
-    }
+    if c.priority_fee is .Some(x) { out.push_u64_le(x) }
     if c.compute_unit_limit is .Some(x) { out.push_u32_le(x) }
     if c.loaded_accounts_bytes is .Some(x) { out.push_u32_le(x) }
     if c.heap_bytes is .Some(x) { out.push_u32_le(x) }
     for ix in m.instructions {
-        out.push(ix.program_index)
-        out.push(ix.accounts.len().to_u8())
-        out.push_u16_le(ix.data.len().to_u16())
+        // the program, one byte for the number of accounts and two for the size of the data
+        out.push_u32_le(ix.program_index.to_u32() | (ix.accounts.len().to_u8().to_u32() << 8) | (ix.data.len().to_u16().to_u32() << 16))
     }
     for ix in m.instructions {
         out.push_bytes(ix.accounts)
@@ -366,9 +366,7 @@ priv fn put_message(mut out: Vec<u8>, m: Message) {
         return
     }
     if m.version == .V0 { out.push(0x80) }
-    out.push(m.header.required_signatures)
-    out.push(m.header.readonly_signed)
-    out.push(m.header.readonly_unsigned)
+    out.push_u24_le(header_bits(m.header))
     put_length(mut out, m.keys.len())
     put_keys(mut out, m.keys)
     out.push_bytes(m.recent_blockhash.bytes)

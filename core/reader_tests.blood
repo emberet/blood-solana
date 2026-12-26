@@ -1,0 +1,519 @@
+/// The first version of the reader and the writer, kept as a second opinion. It takes one field at a time from a
+/// `std.bytes.Reader`, shares no code with the fast ones, and says what the right answer is.
+namespace solana.reader_tests
+
+priv fn need_u8(mut r: std.bytes.Reader) -> u8 fails { solana.ParseError } {
+    if r.u8() is .Some(b) { b } else { fail solana.ParseError.Truncated }
+}
+
+priv fn need_key(mut r: std.bytes.Reader) -> solana.Pubkey fails { solana.ParseError } {
+    let .Some(b) = r.take(32) else { fail solana.ParseError.Truncated }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut bytes, b)
+    solana.Pubkey { bytes }
+}
+
+/// Solana's "compact-u16": seven bits a byte, low bits first, at most three bytes.
+priv fn need_length(mut r: std.bytes.Reader) -> u64 fails { solana.ParseError } {
+    let value: u64 = 0
+    for i in 0..3u64 {
+        let b = need_u8(mut r)?
+        value = value | ((b & 0x7f).to_u64() << (7 * i))
+        if b & 0x80 == 0 {
+            // a zero last byte means a shorter form exists
+            if (i > 0 && b == 0) || value > 0xffff { fail solana.ParseError.BadLength }
+            return value
+        }
+    }
+    fail solana.ParseError.BadLength
+}
+
+priv fn need_list(mut r: std.bytes.Reader) -> Vec<u8> fails { solana.ParseError } {
+    let n = need_length(mut r)?
+    let .Some(b) = r.take(n) else { fail solana.ParseError.Truncated }
+    b.to_vec()
+}
+
+priv fn need_u32(mut r: std.bytes.Reader) -> u32 fails { solana.ParseError } {
+    if r.u32_le() is .Some(x) { x } else { fail solana.ParseError.Truncated }
+}
+
+priv fn need_u16(mut r: std.bytes.Reader) -> u16 fails { solana.ParseError } {
+    if r.u16_le() is .Some(x) { x } else { fail solana.ParseError.Truncated }
+}
+
+priv fn need_bytes(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { solana.ParseError } {
+    let .Some(b) = r.take(n) else { fail solana.ParseError.Truncated }
+    b.to_vec()
+}
+
+/// Bits 0 and 1 are one 8-byte fee. Bits 2, 3 and 4 are 4 bytes each.
+priv fn need_config(mut r: std.bytes.Reader, mask: u32) -> solana.Config fails { solana.ParseError } {
+    if mask > 0x1f || mask & 3 == 1 || mask & 3 == 2 { fail solana.ParseError.BadConfig }
+    let c = solana.Config {}
+    if mask & 3 == 3 {
+        let low = need_u32(mut r)?
+        let high = need_u32(mut r)?
+        c.priority_fee = .Some(low.to_u64() | (high.to_u64() << 32))
+    }
+    if mask & 4 != 0 { c.compute_unit_limit = .Some(need_u32(mut r)?) }
+    if mask & 8 != 0 { c.loaded_accounts_bytes = .Some(need_u32(mut r)?) }
+    if mask & 16 != 0 { c.heap_bytes = .Some(need_u32(mut r)?) }
+    c
+}
+
+/// A v1 message after its version byte: SIMD-0385. All the counts come first, and the
+/// instructions' sizes come before any of their contents.
+priv fn need_v1(mut r: std.bytes.Reader) -> solana.Message fails { solana.ParseError } {
+    let header = solana.Header {
+        required_signatures: need_u8(mut r)?
+        readonly_signed: need_u8(mut r)?
+        readonly_unsigned: need_u8(mut r)?
+    }
+    let mask = need_u32(mut r)?
+    let recent_blockhash = need_key(mut r)?
+    let instruction_count = need_u8(mut r)?.to_u64()
+    let key_count = need_u8(mut r)?.to_u64()
+    if r.remaining() < key_count * 32 { fail solana.ParseError.Truncated }
+    let keys: Vec<solana.Pubkey> = Vec.with_capacity(key_count)
+    for _ in 0..key_count { keys.push(need_key(mut r)?) }
+    let config = need_config(mut r, mask)?
+
+    let sizes: Vec<(u8, u64, u64)> = Vec.with_capacity(instruction_count)
+    for _ in 0..instruction_count {
+        let program_index = need_u8(mut r)?
+        if program_index.to_u64() >= key_count { fail solana.ParseError.BadProgramIndex }
+        let accounts = need_u8(mut r)?.to_u64()
+        let data = need_u16(mut r)?.to_u64()
+        sizes.push((program_index, accounts, data))
+    }
+    let instructions: Vec<solana.CompiledInstruction> = Vec.with_capacity(instruction_count)
+    for size in sizes {
+        let accounts = need_bytes(mut r, size.1)?
+        let data = need_bytes(mut r, size.2)?
+        instructions.push(solana.CompiledInstruction { program_index: size.0, accounts, data })
+    }
+    solana.Message { version: .V1, header, keys, recent_blockhash, instructions, config }
+}
+
+priv fn need_signatures(mut r: std.bytes.Reader, count: u64) -> Vec<solana.Signature> fails { solana.ParseError } {
+    if r.remaining() < count * 64 { fail solana.ParseError.Truncated }
+    let out: Vec<solana.Signature> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(b) = r.take(64) else { fail solana.ParseError.Truncated }
+        let .Some(s) = solana.Signature.from_slice(b) else { fail solana.ParseError.Truncated }
+        out.push(s)
+    }
+    out
+}
+
+priv fn need_message(mut r: std.bytes.Reader) -> solana.Message fails { solana.ParseError } {
+    let first = need_u8(mut r)?
+    if first == 0x81 { return need_v1(mut r)? }
+    let version: solana.Version = .Legacy
+    let required = first
+    if first & 0x80 != 0 {
+        if first != 0x80 { fail solana.ParseError.UnsupportedVersion(first & 0x7f) }
+        version = .V0
+        required = need_u8(mut r)?
+    }
+    let header = solana.Header {
+        required_signatures: required
+        readonly_signed: need_u8(mut r)?
+        readonly_unsigned: need_u8(mut r)?
+    }
+
+    let key_count = need_length(mut r)?
+    // check the size before reserving memory for it
+    if r.remaining() < key_count * 32 { fail solana.ParseError.Truncated }
+    let keys: Vec<solana.Pubkey> = Vec.with_capacity(key_count)
+    for _ in 0..key_count { keys.push(need_key(mut r)?) }
+    let recent_blockhash = need_key(mut r)?
+
+    let instructions: Vec<solana.CompiledInstruction> = []
+    for _ in 0..need_length(mut r)? {
+        let program_index = need_u8(mut r)?
+        if program_index.to_u64() >= key_count { fail solana.ParseError.BadProgramIndex }
+        let accounts = need_list(mut r)?
+        let data = need_list(mut r)?
+        instructions.push(solana.CompiledInstruction { program_index, accounts, data })
+    }
+
+    let lookups: Vec<solana.AddressLookup> = []
+    if version == .V0 {
+        for _ in 0..need_length(mut r)? {
+            let table = need_key(mut r)?
+            let writable = need_list(mut r)?
+            let readonly = need_list(mut r)?
+            lookups.push(solana.AddressLookup { table, writable, readonly })
+        }
+    }
+    solana.Message { version, header, keys, recent_blockhash, instructions, lookups }
+}
+
+/// Reads one message and refuses anything after it.
+priv fn message(bytes: [u8]) -> solana.Message fails { solana.ParseError } {
+    let r = std.bytes.Reader.new(bytes)
+    let m = need_message(mut r)?
+    if !r.is_empty() { fail solana.ParseError.TrailingBytes }
+    m
+}
+
+/// Reads one transaction of any version. It does not check the signatures.
+///
+/// Legacy and v0 put the signatures first and v1 puts them last. The first byte tells them
+/// apart: it is a signature count, never over 127, or the v1 mark, 129.
+priv fn transaction(bytes: [u8]) -> solana.Transaction fails { solana.ParseError } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.peek_u8() is .Some(first) && first == 0x81 {
+        let message = need_message(mut r)?
+        let count = message.header.required_signatures.to_u64()
+        if count == 0 { fail solana.ParseError.NoSignatures }
+        let signatures = need_signatures(mut r, count)?
+        if !r.is_empty() { fail solana.ParseError.TrailingBytes }
+        return solana.Transaction { signatures, message }
+    }
+    let count = need_length(mut r)?
+    if count == 0 { fail solana.ParseError.NoSignatures }
+    let signatures = need_signatures(mut r, count)?
+    let message = need_message(mut r)?
+    if message.version == .V1 { fail solana.ParseError.UnsupportedVersion(1) }
+    if !r.is_empty() { fail solana.ParseError.TrailingBytes }
+    if message.header.required_signatures.to_u64() != count { fail solana.ParseError.SignatureCount }
+    solana.Transaction { signatures, message }
+}
+
+priv fn put_length(mut out: Vec<u8>, n: u64) requires n <= 0xffff {
+    let rest = n
+    while rest > 0x7f {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn put_list(mut out: Vec<u8>, xs: [u8]) {
+    put_length(mut out, xs.len())
+    out.push_bytes(xs)
+}
+
+priv fn put_v1(mut out: Vec<u8>, m: solana.Message) {
+    let c = m.config
+    let mask: u32 = 0
+    if c.priority_fee.is_some() { mask = mask | 3 }
+    if c.compute_unit_limit.is_some() { mask = mask | 4 }
+    if c.loaded_accounts_bytes.is_some() { mask = mask | 8 }
+    if c.heap_bytes.is_some() { mask = mask | 16 }
+    out.push(0x81)
+    out.push(m.header.required_signatures)
+    out.push(m.header.readonly_signed)
+    out.push(m.header.readonly_unsigned)
+    out.push_u32_le(mask)
+    out.push_bytes(m.recent_blockhash.bytes)
+    out.push(m.instructions.len().to_u8())
+    out.push(m.keys.len().to_u8())
+    for k in m.keys { out.push_bytes(k.bytes) }
+    if c.priority_fee is .Some(x) { out.push_u64_le(x) }
+    if c.compute_unit_limit is .Some(x) { out.push_u32_le(x) }
+    if c.loaded_accounts_bytes is .Some(x) { out.push_u32_le(x) }
+    if c.heap_bytes is .Some(x) { out.push_u32_le(x) }
+    for ix in m.instructions {
+        out.push(ix.program_index)
+        out.push(ix.accounts.len().to_u8())
+        out.push_u16_le(ix.data.len().to_u16())
+    }
+    for ix in m.instructions {
+        out.push_bytes(ix.accounts)
+        out.push_bytes(ix.data)
+    }
+}
+
+priv fn message_bytes(m: solana.Message) -> Vec<u8> {
+    if m.version == .V1 {
+        let v1: Vec<u8> = Vec.with_capacity(solana.MAX_V1_TRANSACTION_BYTES)
+        put_v1(mut v1, m)
+        return v1
+    }
+    let out: Vec<u8> = Vec.with_capacity(solana.MAX_TRANSACTION_BYTES)
+    if m.version == .V0 { out.push(0x80) }
+    out.push(m.header.required_signatures)
+    out.push(m.header.readonly_signed)
+    out.push(m.header.readonly_unsigned)
+    put_length(mut out, m.keys.len())
+    for k in m.keys { out.push_bytes(k.bytes) }
+    out.push_bytes(m.recent_blockhash.bytes)
+    put_length(mut out, m.instructions.len())
+    for ix in m.instructions {
+        out.push(ix.program_index)
+        put_list(mut out, ix.accounts)
+        put_list(mut out, ix.data)
+    }
+    if m.version == .V0 {
+        put_length(mut out, m.lookups.len())
+        for l in m.lookups {
+            out.push_bytes(l.table.bytes)
+            put_list(mut out, l.writable)
+            put_list(mut out, l.readonly)
+        }
+    }
+    out
+}
+
+priv fn transaction_bytes(t: solana.Transaction) -> Vec<u8> {
+    if t.message.version == .V1 {
+        let v1 = message_bytes(t.message)
+        for s in t.signatures { v1.push_bytes(s.bytes) }
+        return v1
+    }
+    let out: Vec<u8> = Vec.with_capacity(solana.MAX_TRANSACTION_BYTES)
+    put_length(mut out, t.signatures.len())
+    for s in t.signatures { out.push_bytes(s.bytes) }
+    let body = message_bytes(t.message)
+    out.push_bytes(body)
+    out
+}
+
+// ---- the comparison ----
+
+priv fn check(bytes: [u8]) {
+    let want = try transaction(bytes)
+    assert (try solana.Transaction.parse(bytes)) == want
+    let seen = try solana.TransactionView.parse(bytes)
+    match want {
+        .Err(e) => assert seen is .Err(f) && e == f
+        .Ok(t) => {
+            assert t.to_bytes() == bytes.to_vec()
+            let .Ok(v) = seen else {
+                assert false
+                return
+            }
+            check_view(v, t)
+        }
+    }
+}
+
+priv fn check_view(v: solana.TransactionView, t: solana.Transaction) {
+    let m = t.message
+    assert v.version == m.version && v.header == m.header && v.recent_blockhash() == m.recent_blockhash
+    assert v.signature_count() == t.signatures.len() && v.key_count() == m.keys.len()
+    assert v.instruction_count() == m.instructions.len() && v.lookup_count() == m.lookups.len()
+    for i in 0..t.signatures.len() + 1 { assert v.signature(i) == t.signatures.get_cloned(i) }
+    for i in 0..m.keys.len() + 1 { assert v.key(i) == m.keys.get_cloned(i) }
+    let walk = v.instructions()
+    for ix in m.instructions {
+        let .Some(x) = walk.next() else {
+            assert false
+            return
+        }
+        assert x.program_index == ix.program_index
+        assert std.slice.eq(x.accounts, ix.accounts) && std.slice.eq(x.data, ix.data)
+    }
+    assert walk.next().is_none() && walk.next().is_none()
+}
+
+priv fn check_message(bytes: [u8]) { assert (try solana.Message.parse(bytes)) == (try message(bytes)) }
+
+// ---- transactions to compare on ----
+
+/// Different bytes at every place, so that a part read from the wrong place shows.
+priv fn filler(n: u64, salt: u64) -> Vec<u8> { Vec.from_fn(n) { i => ((i * 7 + salt * 31 + i / 251) & 0xff).to_u8() } }
+
+priv fn keys(n: u64) -> Vec<solana.Pubkey> { Vec.from_fn(n) { i => solana.Pubkey { bytes: std.crypto.sha256([(i & 0xff).to_u8(), (i >> 8).to_u8()]) } } }
+
+/// Sizes of the parts: `lists` has one (accounts, data) pair for each instruction, and for each
+/// lookup table when `lookups` is set.
+priv struct Shape { signatures: u64 = 1, keys: u64 = 3, lists: Vec<(u64, u64)>, lookups: Vec<(u64, u64)> = [] }
+
+priv fn build(s: Shape, version: solana.Version, config: solana.Config) -> Vec<u8> {
+    let instructions: Vec<solana.CompiledInstruction> = []
+    for i in 0..s.lists.len() {
+        let (a, d) = s.lists[i]
+        instructions.push(solana.CompiledInstruction { program_index: (i % s.keys).to_u8(), accounts: filler(a, i), data: filler(d, i + 1) })
+    }
+    let lookups: Vec<solana.AddressLookup> = []
+    if version == .V0 {
+        for i in 0..s.lookups.len() {
+            let (w, r) = s.lookups[i]
+            lookups.push(solana.AddressLookup { table: keys(i + 9)[i], writable: filler(w, i + 2), readonly: filler(r, i + 3) })
+        }
+    }
+    let header = solana.Header { required_signatures: s.signatures.to_u8(), readonly_signed: 1, readonly_unsigned: 2 }
+    let message = solana.Message { version, header, keys: keys(s.keys), recent_blockhash: keys(300)[299], instructions, lookups, config }
+    let signatures: Vec<solana.Signature> = []
+    for i in 0..s.signatures { if solana.Signature.from_slice(filler(64, i)) is .Some(x) { signatures.push(x) } }
+    let t = solana.Transaction { signatures, message }
+    let bytes = transaction_bytes(t)
+    assert t.to_bytes() == bytes && t.message.to_bytes() == message_bytes(t.message)
+    bytes
+}
+
+priv fn small() -> Vec<Vec<u8>> {
+    let some = solana.Config { priority_fee: .Some(0x0102030405060708), compute_unit_limit: .Some(9), loaded_accounts_bytes: .Some(10), heap_bytes: .Some(32_768) }
+    let s = Shape { signatures: 2, lists: [(0, 5), (3, 0), (1, 130), (0, 0)], lookups: [(2, 0), (0, 129)] }
+    [
+        build(s, .Legacy, solana.Config {}), build(s, .V0, solana.Config {}), build(s, .V1, some)
+        build(Shape { lists: [(2, 12)] }, .V0, solana.Config {}), build(Shape { lists: [] }, .Legacy, solana.Config {})
+        build(Shape { lists: [(2, 12)] }, .V1, solana.Config { heap_bytes: .Some(7) }), build(Shape { lists: [] }, .V1, solana.Config {})
+    ]
+}
+
+test "reader: agrees with the first version on every cut and every changed byte" {
+    let all = small()
+    for t in move all {
+        check(t)
+        for n in 0..t.len() { check(t.view_of()[..n]) }
+        for i in 0..t.len() {
+            let was = t[i]
+            for v in [0u8, 1, 2, 3, 4, 5, 31, 32, 126, 127, 128, 129, 130, 254, 255] {
+                t[i] = v
+                check(t)
+            }
+            t[i] = was
+        }
+        t.push(0)
+        check(t)
+    }
+}
+
+test "reader: messages without signatures agree with the first version" {
+    for t in small() {
+        let from: u64 = if t[0] == 0x81 { 0 } else { 1 + 64 * t[0].to_u64() }
+        let to = if t[0] == 0x81 { t.len() - 64 * t[1].to_u64() } else { t.len() }
+        let m = t.view_of()[from..to].to_vec()
+        assert (try solana.Message.parse(m)).is_ok()
+        for n in 0..m.len() { check_message(m.view_of()[..n]) }
+        for i in 0..m.len() {
+            let was = m[i]
+            for v in [0u8, 1, 3, 127, 128, 129, 255] {
+                m[i] = v
+                check_message(m)
+            }
+            m[i] = was
+        }
+        m.push(0)
+        check_message(m)
+    }
+}
+
+/// A few changes at once, near each other or far apart, and sometimes a different size.
+test "reader: agrees with the first version on random damage" (seed: u64) {
+    let state = seed * 2 + 1
+    let originals = small()
+    for round in 0..1500u64 {
+        let t = originals[round % originals.len()].clone()
+        for _ in 0..1 + random(mut state, 4) {
+            let at = random(mut state, t.len())
+            t[at] = if random(mut state, 2) == 0 { (random(mut state, 6) + 125).to_u8() } else { random(mut state, 256).to_u8() }
+        }
+        match random(mut state, 6) {
+            0 => t.truncate(random(mut state, t.len()))
+            1 => t.append_copy(filler(random(mut state, 70), round))
+            _ => {}
+        }
+        check(t)
+    }
+}
+
+@overflow(wrap)
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state = state * 0x5851f42d4c957f2d + 0x14057b7ef767814f
+    (state >> 33) % below
+}
+
+/// A sound transaction, and the same one without its last byte or with one more.
+priv fn check_ends(t: Vec<u8>) {
+    check(t)
+    if t.len() > 0 { check(t.view_of()[..t.len() - 1]) }
+    let more = t.clone()
+    more.push(1)
+    check(more)
+}
+
+test "reader: every size at which a length or a copy changes its form" {
+    let none = solana.Config {}
+    for n in [0u64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 55, 56, 57, 126, 127, 128, 129, 255, 256, 257, 16_383, 16_384, 16_385, 65_535] {
+        for version in [solana.Version.Legacy, .V0] {
+            check_ends(build(Shape { lists: [(n, 3), (1, n)], lookups: [(n, 1), (0, n)] }, version, none))
+            check_ends(build(Shape { lists: [(1, n)] }, version, none))
+        }
+        check_ends(build(Shape { lists: [(std.num.min(n, 255), n), (1, 2)] }, .V1, none))
+        check_ends(build(Shape { lists: [(1, 2), (std.num.min(n, 255), n)] }, .V1, none))
+    }
+}
+
+test "reader: every number of parts at which a count changes its form" {
+    let none = solana.Config {}
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 126, 127, 128, 129, 255] {
+        let many: Vec<(u64, u64)> = Vec.filled(n, (1, 2))
+        for version in [solana.Version.Legacy, .V0, .V1] {
+            check_ends(build(Shape { signatures: n, lists: [(1, 2)] }, version, none))
+            check_ends(build(Shape { keys: std.num.max(n, 1), lists: [(1, 2)] }, version, none))
+            check_ends(build(Shape { lists: many.clone(), lookups: many.clone() }, version, none))
+        }
+        check_ends(build(Shape { lists: [], lookups: many }, .V0, none))
+    }
+    check_ends(build(Shape { keys: 256, lists: Vec.filled(300, (0, 1)), lookups: Vec.filled(300, (1, 0)) }, .V0, none))
+    check_ends(build(Shape { keys: 1000, lists: Vec.filled(17_000, (0, 0)) }, .Legacy, none))
+}
+
+test "reader: every set of v1 settings, and masks that are not one" {
+    for bits in 0..16u32 {
+        let c = solana.Config {
+            priority_fee: if bits & 1 != 0 { .Some(0x1122334455667788) } else { .None }
+            compute_unit_limit: if bits & 2 != 0 { .Some(0x01020304) } else { .None }
+            loaded_accounts_bytes: if bits & 4 != 0 { .Some(0x05060708) } else { .None }
+            heap_bytes: if bits & 8 != 0 { .Some(0x090a0b0c) } else { .None }
+        }
+        let t = build(Shape { lists: [(2, 40), (1, 3)] }, .V1, c)
+        check(t)
+        for mask in 0..256u32 {
+            t.put_u32_le(4, mask)
+            check(t)
+        }
+        for high in 8..32u32 {
+            t.put_u32_le(4, 1 << high)
+            check(t)
+        }
+    }
+}
+
+/// A length may take up to three bytes, but only when it needs them.
+test "reader: lengths that are too long or too large are refused" {
+    let whole = build(Shape { lists: [(2, 5)] }, .Legacy, solana.Config {})
+    // the counts of signatures, keys and instructions, and the lengths of both lists
+    let places: Vec<u64> = [0, 68, 68 + 1 + 96 + 32, 199, 202]
+    let forms: Vec<Vec<u8>> = [
+        [0x81, 0], [0x80, 0], [0x82, 0], [0x82, 0x80, 0], [0x82, 0x80, 0x80], [0x82, 0x80, 0x80, 0], [0xff, 0xff, 3]
+        [0xff, 0xff, 4], [0xff, 0xff, 0x7f], [0x80, 1], [0x80, 0x80, 1], [0x82], [0x82, 0x80]
+    ]
+    for p in places {
+        for f in forms {
+            let t = whole.view_of()[..p].to_vec()
+            t.push_bytes(f)
+            check(t)
+            t.push_bytes(whole.view_of()[p + 1..])
+            check(t)
+        }
+    }
+}
+
+/// A v1 message puts its signatures last, so one that comes after signatures is refused. If there
+/// is anything else wrong with it, that is the reason given.
+test "reader: a v1 message after signatures is refused" {
+    let v1 = build(Shape { lists: [(2, 5), (0, 1)] }, .V1, solana.Config { compute_unit_limit: .Some(5) })
+    let t: Vec<u8> = [1]
+    t.push_bytes(filler(64, 1))
+    t.push_bytes(v1.view_of()[..v1.len() - 64])
+    assert (try solana.Transaction.parse(t)) is .Err(e) && e == .UnsupportedVersion(1)
+    check(t)
+    for n in 0..t.len() { check(t.view_of()[..n]) }
+    for i in 65..t.len() {
+        let was = t[i]
+        for v in [0u8, 1, 3, 127, 128, 255] {
+            t[i] = v
+            check(t)
+        }
+        t[i] = was
+    }
+    check_ends(t)
+}

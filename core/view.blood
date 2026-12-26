@@ -33,10 +33,18 @@ pub struct InstructionWalk {
     priv contents: u64
 }
 
-// ---- the short way: whole, sound transactions ----
+// ---- the short way: a sound transaction ----
+
+// The code here only says yes or "not sure". It takes a transaction it has fully checked, and hands
+// anything else to `careful`, which reads one field after another and gives the reason for a
+// refusal. So the checks here can be grouped and done in any order.
 
 /// Checks a transaction and remembers where its parts are. It refuses exactly what
 /// `Transaction.parse` refuses, for the same reasons. Nothing is allocated.
+///
+/// v1 and one signature are what nearly every transaction has, and knowing the number of signatures
+/// up front means the message can be read without waiting for it. These two are put into the
+/// caller's own code, where the result can stay in registers.
 @inline(always)
 pub fn TransactionView.parse(bytes: [u8]) -> TransactionView fails { ParseError } {
     if bytes.len() > 0 && bytes[0] == 0x81 {
@@ -44,16 +52,18 @@ pub fn TransactionView.parse(bytes: [u8]) -> TransactionView fails { ParseError 
     } else if bytes.len() > 0 && bytes[0] == 1 {
         if quick_after_signatures(bytes, 1, 65) is .Some(v) { return v }
     }
-    let v = rare(bytes)?
+    let v = other(bytes)?
+    // built again from its fields, so that this rare result is no reason to keep the others in memory
     TransactionView {
         bytes, version: v.version, header: v.header, keys_at: v.keys_at, key_total: v.key_total
         instructions_at: v.instructions_at, instruction_total: v.instruction_total, lookup_total: v.lookup_total
     }
 }
 
+/// Any other number of signatures, or something that needs a closer look.
 @inline(never)
 @overflow(wrap)
-priv fn rare(bytes: [u8]) -> TransactionView fails { ParseError } {
+priv fn other(bytes: [u8]) -> TransactionView fails { ParseError } {
     if bytes.len() > 0 && bytes[0] < 0x80 {
         let n = bytes[0].to_u64()
         if quick_after_signatures(bytes, n, 1 + n * 64) is .Some(v) { return v }
@@ -61,7 +71,7 @@ priv fn rare(bytes: [u8]) -> TransactionView fails { ParseError } {
     careful(bytes)?
 }
 
-/// Reads a v1 transaction, or gives up with `.None` if there is anything wrong with it.
+/// Reads a v1 transaction, or gives `.None` if there is anything wrong with it.
 @inline(always)
 @overflow(wrap)
 priv fn quick_v1(bytes: [u8]) -> Option<TransactionView> {
@@ -90,6 +100,9 @@ priv fn quick_v1(bytes: [u8]) -> Option<TransactionView> {
     .Some(TransactionView { bytes, version: .V1, header, keys_at: 42, key_total, instructions_at, instruction_total, lookup_total: 0 })
 }
 
+/// Reads a legacy or v0 transaction whose message starts at `from`. It gives `.None` if there is
+/// anything wrong with it, and also if it has over 127 keys, instructions or lookup tables or a
+/// list of over 16,383 bytes. `careful` reads those, which real transactions do not have.
 @inline(always)
 @overflow(wrap)
 priv fn quick_after_signatures(bytes: [u8], signature_total: u64, from: u64) -> Option<TransactionView> {
@@ -133,7 +146,7 @@ priv fn quick_after_signatures(bytes: [u8], signature_total: u64, from: u64) -> 
     .Some(TransactionView { bytes, version, header, keys_at, key_total, instructions_at, instruction_total, lookup_total })
 }
 
-/// The bytes after a list with its length in front, when that length is one or two bytes.
+/// The bytes after a list with its length in front, if that length is one or two bytes and right.
 @inline(always)
 @overflow(wrap)
 priv fn quick_list(bytes: [u8]) -> Option<[u8]> {
