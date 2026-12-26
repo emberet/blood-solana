@@ -1,0 +1,677 @@
+namespace solana.rpc
+
+// Messages marked "real" are ones Solana's public server sent on 2026-12-27.
+
+const SLOT_ANSWER: str = r#"{"jsonrpc":"2.0","result":21247956,"id":1}"#
+const SLOT_EVENT: str = r#"{"jsonrpc":"2.0","method":"slotNotification","params":{"result":{"slot":486314132,"parent":486314131,"root":486314130},"subscription":21247956}}"#
+const CLOCK_EVENT: str = r#"{"jsonrpc":"2.0","method":"accountNotification","params":{"result":{"context":{"slot":486314131},"value":{"lamports":1169280,"data":["k5D8HAAAAACxDC9rAAAAAGUEAAAAAAAAZgQAAAAAAADRFTBrAAAAAA==","base64"],"owner":"Sysvar1111111111111111111111111111111111111","executable":false,"rentEpoch":18446744073709551615,"space":40}},"subscription":34721777}}"#
+const FINAL_EVENT: str = r#"{"jsonrpc":"2.0","method":"signatureNotification","params":{"result":{"context":{"slot":486314132},"value":{"err":{"InstructionError":[1,{"Custom":3}]}}},"subscription":43170618}}"#
+const SELL_EVENT: str = r#"{"jsonrpc":"2.0","method":"logsNotification","params":{"result":{"context":{"slot":486314157},"value":{"signature":"2hPFNe8VLdH1BsnUKc71hRQgS9jZdoWbErkKGRQmP4hufGmTJvAf6CRdMze8iaPNBtZD31vfk23MEoMHfwyxxBAN","err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]","Program 11111111111111111111111111111111 success","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]","Program log: Instruction: SellV3","Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb invoke [2]","Program log: Instruction: TransferChecked","Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb consumed 2857 of 16078 compute units","Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb success","Program data: vdt/007mYe7G2wmUi/ItlzqOZVBGHscALcnCZIY0gF/WiY1DMUHkn4Ch6gsAAAAAqMLd4HUGAAAA7/lJmf3QxUSDHc2E0VkjAhwnBAmnZE/qxJb1h3uvL+fXFTBrAAAAADSsI/wGAAAAABDYR+PPAwA0AAAAAAAAAAB4xftR0QIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABfAAAAAAAAACP7HAAAAAAA19SXrzREiFBHGWQaNAQqTW/7vfK86qcy5PC7vrDxHMYeAAAAAAAAAOMmCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAHNlbGwAAAAAAAAAAAAAAAAAAAAAAIgTAAAAAAAAkX0OAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAoeoLAAAAADSsI/wGAAAANAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlbONBQAAAAAAAAAAAAAAAAAAAAAAAAAA","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [2]","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P consumed 2197 of 5050 compute units","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P success","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P consumed 48769 of 49219 compute units","Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P success"]}},"subscription":21247916}}"#
+
+priv fn slot_event(slot: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"slotNotification\",\"params\":{\"result\":{\"slot\":$slot,\"parent\":1,\"root\":0},\"subscription\":21247956}}"
+}
+
+/// A stream that follows slots, with `more` sent right behind the answer.
+priv fn slot_stream(options: StreamOptions, more: [str]) -> Stream needs { Fake, Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.DnsTable } fails { StreamError } {
+    let all: Vec<str> = [SLOT_ANSWER]
+    for m in more { all.push(m.clone()) }
+    plan(all)
+    let s = open_fake(options)?
+    let started = try s.subscribe_slots()
+    if started is .Err(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+/// Why a stream does not open, or `.None` if it does.
+priv fn why_not(url: str, options: StreamOptions) -> Option<StreamError> needs { Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.DnsTable } {
+    std.sys.DnsTable.set("solana.test", ["64:ff9b::c60d:823a", "198.13.130.58"])
+    match move try Stream.open(Endpoint.new(url), options) {
+        .Ok(s) => {
+            s.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+// ---- what events look like ----
+
+test "stream: slots" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        say(SLOT_EVENT)
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        assert got.slot == 486_314_132
+        assert got.what == .Slot { parent: 486_314_131, root: 486_314_130 }
+        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"slotSubscribe","params":[]}"#]
+    }
+}
+
+test "stream: a real change to an account" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":34721777,"id":1}"#, CLOCK_EVENT])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let clock = solana.Pubkey.parse("SysvarC1ock11111111111111111111111111111111")?
+        let subscription = s.subscribe_account(clock)?
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        assert got.subscription == subscription && got.slot == 486_314_131
+        let .Account(a) = got.what else { fail NotFound {} }
+        assert a.lamports == 1_169_280 && a.data.len() == 40 && !a.executable
+        assert "${a.owner}" == "Sysvar1111111111111111111111111111111111111"
+        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"accountSubscribe","params":["SysvarC1ock11111111111111111111111111111111",{"encoding":"base64","commitment":"confirmed"}]}"#]
+    }
+}
+
+test "stream: a real pump.fun sale" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":21247916,"id":1}"#, SELL_EVENT])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let _ = s.subscribe_logs(solana.ids.PUMP_FUN)?
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        let .Logs(logs) = got.what else { fail NotFound {} }
+        assert "${logs.signature}" == "2hPFNe8VLdH1BsnUKc71hRQgS9jZdoWbErkKGRQmP4hufGmTJvAf6CRdMze8iaPNBtZD31vfk23MEoMHfwyxxBAN"
+        assert !logs.failed && !logs.is_cut() && logs.lines.len() == 14
+        let trades = logs.pump_trades()
+        assert trades.len() == 1
+        // these values were read from the bytes with Python
+        assert "${trades[0].mint}" == "EPFSdmTu641johY1EJv3F5UX8aAdi7m7xmKvK6qSpump"
+        assert "${trades[0].user}" == "H9kuqGKNYgPFYCA17uUTkaqXGum7MK8y1GwbS7cxsjDg"
+        assert !trades[0].is_buy && trades[0].timestamp == 1_798_313_431
+        assert trades[0].lamports == 199_926_144 && trades[0].tokens == 7_103_353_569_960
+        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"logsSubscribe","params":[{"mentions":["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"]},{"commitment":"confirmed"}]}"#]
+    }
+}
+
+test "stream: a signature reports once and ends by itself" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":43170618,"id":1}"#, FINAL_EVENT, FINAL_EVENT])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let signature = solana.Signature.parse("5PK3wDnDsjAXdPhCE1uYyoeqSM9VbPm77S8eDVtbamE9o7pX2G2JPtQd1uH1KF4ZQwwNj8QhrGQA4xZcuUqJVPk3")?
+        let subscription = s.subscribe_signature(signature, .Finalized)?
+        let got = s.next(in_ms(1_000))?
+        assert got == .Some(Event { subscription, slot: 486_314_132, what: .Signature { failed: true } })
+        // the second copy is about something that has ended
+        assert s.next(in_ms(1_000))?.is_none()
+        s.unsubscribe(subscription)?
+        let asked = asked_for()
+        assert asked.len() == 1
+        assert asked[0].ends_with(r#""method":"signatureSubscribe","params":["5PK3wDnDsjAXdPhCE1uYyoeqSM9VbPm77S8eDVtbamE9o7pX2G2JPtQd1uH1KF4ZQwwNj8QhrGQA4xZcuUqJVPk3",{"commitment":"finalized"}]}"#)
+    }
+}
+
+test "stream: the endpoint's commitment is asked for" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":1,"id":1}"#])
+        std.sys.DnsTable.set("solana.test", ["198.13.130.58"])
+        let e = Endpoint { url: FAKE_URL.clone(), commitment: .Processed }
+        let s = Stream.open(e, StreamOptions { local: true })?
+        defer s.close()
+        let _ = s.subscribe_logs(solana.ids.USDC)?
+        assert asked_for()[0].contains(r#""commitment":"processed""#)
+    }
+}
+
+// ---- requests and answers ----
+
+test "stream: events that come before an answer are kept, in order" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [slot_event(5)])?
+        defer s.close()
+        plan([slot_event(6), slot_event(7), r#"{"jsonrpc":"2.0","result":9,"id":2}"#, slot_event(8)])
+        let account = s.subscribe_account(solana.ids.USDC)?
+        for want in 5u64..9 {
+            let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+            assert got.slot == want && got.subscription != account
+        }
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: an event that beats its own answer is not lost" {
+    provide { FakeHost } {
+        plan([FINAL_EVENT, r#"{"jsonrpc":"2.0","result":43170618,"id":1}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let subscription = s.subscribe_signature(solana.Signature { bytes: [7; 64] }, .Confirmed)?
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        assert got.subscription == subscription
+    }
+}
+
+test "stream: a refusal keeps the server's words, and the stream goes on" {
+    provide { FakeHost } {
+        // real, both: the second is for a request the server could not read
+        plan([r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid Request: Invalid pubkey provided"},"id":1}"#])
+        plan([r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}"#])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":3}"#, SLOT_EVENT])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let first = try s.subscribe_account(solana.ids.USDC)
+        assert first is .Err(.Refused { code, message }) && code == -32602 && message == "Invalid Request: Invalid pubkey provided"
+        let second = try s.subscribe_account(solana.ids.USDC)
+        assert second is .Err(.Refused { code, .. }) && code == -32700
+        assert s.is_open()
+        let _ = s.subscribe_slots()?
+        assert s.next(in_ms(1_000))?.is_some()
+    }
+}
+
+test "stream: an answer to another request ends the stream" {
+    let answers: Vec<str> = [
+        r#"{"jsonrpc":"2.0","result":5,"id":2}"#, r#"{"jsonrpc":"2.0","result":5,"id":null}"#, r#"{"jsonrpc":"2.0","result":5}"#
+        r#"{"jsonrpc":"2.0","result":5,"id":"1"}"#, "{}", "", "null", "not json"
+    ]
+    for answer in answers {
+        provide { FakeHost } {
+            plan([answer.clone()])
+            let s = open_fake(StreamOptions {})?
+            defer s.close()
+            assert (try s.subscribe_slots()) is .Err(.BadReply(_))
+            assert !s.is_open()
+            assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+            assert (try s.subscribe_slots()) is .Err(.Ended)
+        }
+    }
+}
+
+test "stream: no answer in time ends the stream, and what came before is still there" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions { timeout_ms: 3_000 }, [slot_event(5)])?
+        defer s.close()
+        plan([slot_event(6)])
+        let start = std.sys.Clock.now()
+        assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.Unanswered)
+        assert std.sys.Clock.now() - start == 3_000_000_000
+        for want in 5u64..7 {
+            let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+            assert got.slot == want
+        }
+        assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+    }
+}
+
+test "stream: unsubscribe stops at once" {
+    provide { FakeHost } {
+        plan([SLOT_ANSWER, slot_event(5)])
+        plan([slot_event(6), r#"{"jsonrpc":"2.0","result":true,"id":2}"#, slot_event(7)])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let slots = s.subscribe_slots()?
+        s.unsubscribe(slots)?
+        assert asked_for()[1] == r#"{"jsonrpc":"2.0","id":2,"method":"slotUnsubscribe","params":[21247956]}"#
+        assert s.next(in_ms(1_000))?.is_none()
+        // a second time asks nothing
+        s.unsubscribe(slots)?
+        assert asked_for().len() == 2
+    }
+}
+
+test "stream: unsubscribing a signature that is being reported is not an error" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":43170618,"id":1}"#])
+        // real words
+        plan([FINAL_EVENT, r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid subscription id."},"id":2}"#])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":3}"#])
+        plan([r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid subscription id."},"id":4}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let signature = s.subscribe_signature(solana.Signature { bytes: [7; 64] }, .Confirmed)?
+        s.unsubscribe(signature)?
+        assert s.next(in_ms(1_000))?.is_none()
+        // for the others it means something is wrong
+        let slots = s.subscribe_slots()?
+        assert (try s.unsubscribe(slots)) is .Err(.Refused { .. })
+        assert s.is_open()
+    }
+}
+
+test "stream: the same question twice is one subscription" {
+    provide { FakeHost } {
+        // real behaviour: both answers have the same number
+        plan([SLOT_ANSWER])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":2}"#, SLOT_EVENT])
+        plan([r#"{"jsonrpc":"2.0","result":true,"id":3}"#])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":4}"#])
+        plan([r#"{"jsonrpc":"2.0","result":21247956,"id":5}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let a = s.subscribe_slots()?
+        let b = s.subscribe_slots()?
+        assert a == b
+        assert s.next(in_ms(100))?.is_some() && s.next(in_ms(100))?.is_none()
+        s.unsubscribe(a)?
+        s.unsubscribe(b)?
+        assert asked_for().len() == 3
+        // but not for two different questions
+        let _ = s.subscribe_slots()?
+        assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.BadReply(_))
+    }
+}
+
+// ---- time ----
+
+test "stream: next gives up at the deadline and not before" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        later(800, text_frame(slot_event(5)))
+        let start = std.sys.Clock.now()
+        assert s.next(in_ms(500))?.is_none()
+        assert std.sys.Clock.now() - start == 500_000_000
+        assert s.next(in_ms(500))?.is_some()
+        assert std.sys.Clock.now() - start == 800_000_000
+    }
+}
+
+test "stream: a deadline that has passed still gives what is there" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        say(slot_event(5))
+        say(slot_event(6))
+        assert s.next(0)?.is_some()
+        assert s.next(0)?.is_some()
+        assert s.next(0)?.is_none()
+    }
+}
+
+test "stream: a server that never stops talking cannot hold next past its deadline" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        Fake.change { f => f.read_ns = 1_000_000 }
+        for i in 0..400u64 {
+            // pings, and events of something nobody asked for
+            say(CLOCK_EVENT)
+            later(0, frame(http.WS_OPCODE_PING, b"x"))
+        }
+        let start = std.sys.Clock.now()
+        assert s.next(in_ms(50))?.is_none()
+        assert std.sys.Clock.now() - start < 60_000_000
+    }
+}
+
+test "stream: pings are answered with the same bytes" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        later(10, frame(http.WS_OPCODE_PING, b"are you there"))
+        assert s.next(in_ms(100))?.is_none()
+        let pongs: Vec<str> = []
+        Fake.change { f => pongs = f.pongs.clone() }
+        assert pongs == ["are you there"]
+    }
+}
+
+test "stream: a quiet server is asked once a minute, and is fine if it answers" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        let start = std.sys.Clock.now()
+        // many short waits count the same as a long one
+        for _ in 0..600u64 { assert s.next(in_ms(1_000))?.is_none() }
+        assert std.sys.Clock.now() - start == 600_000_000_000
+        let (pings, _, _) = counts()
+        assert pings == 10
+        assert s.is_open()
+    }
+}
+
+test "stream: a server that has gone silent is noticed after two minutes" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        Fake.change { f => f.answers_pings = false }
+        let start = std.sys.Clock.now()
+        assert (try s.next(in_ms(3_600_000))) is .Err(.Silent)
+        assert std.sys.Clock.now() - start == 120_000_000_000
+        assert !s.is_open()
+        assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+    }
+}
+
+test "stream: a program that was busy does not take its own silence for the server's" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        Fake.change { f => f.answers_pings = false }
+        assert s.next(in_ms(59_000))?.is_none()
+        for _ in 0..5u64 {
+            Fake.change { f => f.now += 3_600_000_000_000 }
+            assert s.next(in_ms(1))?.is_none()
+        }
+        let (pings, _, _) = counts()
+        assert pings == 0 && s.is_open()
+    }
+}
+
+// ---- endings ----
+
+test "stream: the server's reason for closing is kept" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        say(slot_event(5))
+        later(0, close_frame(1013, "too slow"))
+        assert s.next(in_ms(1_000))?.is_some()
+        let got = try s.next(in_ms(1_000))
+        assert got is .Err(.Closed { code: .Some(code), reason }) && code == 1013 && reason == "too slow"
+        let .Err(e) = got else { fail NotFound {} }
+        assert "$e" == "the server closed the stream (1013): too slow"
+        assert !s.is_open()
+        assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+        assert (try s.subscribe_slots()) is .Err(.Ended)
+    }
+}
+
+test "stream: a connection that just ends is an error too" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [slot_event(5)])?
+        defer s.close()
+        Fake.change { f => f.hangs_up = true }
+        assert s.next(in_ms(1_000))?.is_some()
+        assert (try s.next(in_ms(1_000))) is .Err(.Closed { code: .None, .. })
+    }
+    // also in the middle of a message, and while waiting for an answer
+    provide { FakeHost } {
+        plan_bytes(text_frame(SLOT_ANSWER)[..20])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        Fake.change { f => f.hangs_up = true }
+        assert (try s.subscribe_slots()) is .Err(.Closed { code: .None, .. })
+        assert !s.is_open()
+    }
+}
+
+test "stream: close says goodbye, and every connection is closed once" {
+    provide { FakeHost } {
+        slot_stream(StreamOptions {}, [])?.close()
+        let (_, _, goodbyes) = counts()
+        let closed: u64 = 0
+        Fake.change { f => closed = f.closed }
+        assert goodbyes == 1 && closed == 1
+    }
+}
+
+test "stream: a server that refuses the connection says why" {
+    provide { FakeHost } {
+        Fake.change { f => f.refusal = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n" }
+        let .Some(e) = why_not(FAKE_URL, StreamOptions { local: true }) else { fail NotFound {} }
+        assert "$e" == "the server answered HTTP 429 instead of opening a stream"
+        let closed: u64 = 0
+        Fake.change { f => closed = f.closed }
+        assert closed == 1
+    }
+}
+
+// ---- limits ----
+
+test "stream: a message over the limit ends the stream before it is stored" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions { max_message_bytes: 1_000 }, [])?
+        defer s.close()
+        // a header that promises 1 GiB, and nothing after it
+        later(0, [0x81, 127, 0, 0, 0, 0, 0x40, 0, 0, 0])
+        let got = try s.next(in_ms(1_000))
+        let .Err(e) = got else { fail NotFound {} }
+        assert "$e" == "a message is over the limit of 1000 bytes"
+        assert !s.is_open()
+    }
+    // the same in small pieces that never end
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions { max_message_bytes: 1_000 }, [])?
+        defer s.close()
+        later(0, http.ws_encode_frame(false, http.WS_OPCODE_TEXT, [32u8; 600], .None))
+        later(0, http.ws_encode_frame(false, http.WS_OPCODE_CONTINUATION, [32u8; 600], .None))
+        assert (try s.next(in_ms(1_000))) is .Err(.Broken(.Protocol(.TooLarge { .. })))
+    }
+}
+
+test "stream: the largest account there can be fits the default limit" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":1,"id":1}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let _ = s.subscribe_account(solana.ids.USDC)?
+        let size: u64 = 10_485_760
+        let data = std.enc.base64_str(Vec.filled(size, 7u8), .Standard)
+        say("{\"jsonrpc\":\"2.0\",\"method\":\"accountNotification\",\"params\":{\"result\":{\"context\":{\"slot\":5},\"value\":{\"lamports\":1,\"data\":[\"$data\",\"base64\"],\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"rentEpoch\":0,\"space\":$size}},\"subscription\":1}}")
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        let .Account(a) = got.what else { fail NotFound {} }
+        assert a.data.len() == size && a.data[size - 1] == 7
+    }
+}
+
+test "stream: events that pile up before an answer are limited, and the ones held can be read" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions { max_message_bytes: 1_000 }, [])?
+        defer s.close()
+        let flood: Vec<str> = []
+        for i in 0..50u64 { flood.push(slot_event(i)) }
+        flood.push(r#"{"jsonrpc":"2.0","result":9,"id":2}"#)
+        plan(flood)
+        assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.QueueFull)
+        let held = 1_000 / slot_event(10).len()
+        for i in 0..held {
+            let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+            assert got.slot == i
+        }
+        assert (try s.next(in_ms(1_000))) is .Err(.Ended)
+    }
+}
+
+test "stream: very small events are limited by number" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        let one = text_frame(r#"{"method":1}"#)
+        let flood: Vec<u8> = []
+        for _ in 0..MAX_QUEUED + 1 { flood.push_bytes(one) }
+        plan_bytes(flood)
+        assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.QueueFull)
+        assert s.queue.len() == MAX_QUEUED
+    }
+}
+
+// ---- strange messages ----
+
+test "stream: a message split across reads and frames is one message" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        Fake.change { f => f.read_size = 1 }
+        let bytes = std.bytes.of_str(SLOT_EVENT)
+        later(0, http.ws_encode_frame(false, http.WS_OPCODE_TEXT, bytes[..40], .None))
+        later(5, frame(http.WS_OPCODE_PING, b"between"))
+        later(9, http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, bytes[40..], .None))
+        let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+        assert got.slot == 486_314_132
+    }
+}
+
+test "stream: a bad event is an error, and the next one still arrives" {
+    let bad: Vec<str> = [
+        "", "null", "[]", "not json", r#"{"method":5}"#, r#"{"method":"slotNotification"}"#
+        r#"{"jsonrpc":"2.0","result":true,"id":7}"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":-1,"parent":1,"root":0},"subscription":21247956}}"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":"5","parent":1,"root":0},"subscription":21247956}}"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":5,"root":0},"subscription":21247956}}"#
+        r#"{"method":"slotNotification","params":{"result":null,"subscription":21247956}}"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":5,"parent":1,"root":0},"subscription":21247956"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":5,"parent":1,"root":0},"subscription":"21247956"}}"#
+        r#"{"method":"slotNotification","params":{"result":{"slot":5,"parent":1,"root":0},"subscription":21247956}} {}"#
+        r#"{"method":"rootNotification","params":{"result":42,"subscription":21247956}}"#
+        r#"{"method":"accountNotification","params":{"result":{"slot":5,"parent":1,"root":0},"subscription":21247956}}"#
+    ]
+    // nested deeper than any reader should follow
+    bad.push(std.text.repeat("[", 200_000))
+    bad.push("{\"method\":\"slotNotification\",\"params\":${std.text.repeat("{\"a\":", 200_000)}")
+    for text in bad {
+        provide { FakeHost } {
+            let s = slot_stream(StreamOptions {}, [])?
+            defer s.close()
+            say(text)
+            say(SLOT_EVENT)
+            assert (try s.next(in_ms(1_000))) is .Err(.BadReply(_))
+            assert s.is_open() && s.next(in_ms(1_000))?.is_some()
+        }
+    }
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions {}, [])?
+        defer s.close()
+        later(0, frame(http.WS_OPCODE_BINARY, SLOT_EVENT))
+        say(r#"{"jsonrpc":"2.0","error":{"code":-32005,"message":"Too many requests"},"id":null}"#)
+        assert (try s.next(in_ms(1_000))) is .Err(.BadReply(_))
+        assert (try s.next(in_ms(1_000))) is .Err(.Refused { code, .. }) && code == -32005
+        assert s.is_open()
+    }
+}
+
+test "stream: bad account and log events are refused" {
+    let active: Vec<Subscription> = [Subscription { id: 1, topic: .Account }, Subscription { id: 2, topic: .Logs }]
+    let bad: Vec<str> = [
+        r#"{"method":"accountNotification","params":{"result":{"context":{"slot":5},"value":null},"subscription":1}}"#
+        r#"{"method":"accountNotification","params":{"result":{"context":{"slot":5},"value":{"lamports":1,"data":["!","base64"],"owner":"11111111111111111111111111111111","executable":false}},"subscription":1}}"#
+        r#"{"method":"accountNotification","params":{"result":{"context":{"slot":5},"value":{"lamports":1,"data":["","base64"],"owner":"1111111111111111111111111111111","executable":false}},"subscription":1}}"#
+        r#"{"method":"accountNotification","params":{"result":{"value":{"lamports":1,"data":["","base64"],"owner":"11111111111111111111111111111111","executable":false}},"subscription":1}}"#
+        r#"{"method":"logsNotification","params":{"result":{"context":{"slot":5},"value":{"signature":"abc","err":null,"logs":[]}},"subscription":2}}"#
+        r#"{"method":"logsNotification","params":{"result":{"context":{"slot":5},"value":{"signature":"1111111111111111111111111111111111111111111111111111111111111111","err":null,"logs":[5]}},"subscription":2}}"#
+        r#"{"method":"logsNotification","params":{"result":{"context":{"slot":5},"value":{"signature":"1111111111111111111111111111111111111111111111111111111111111111","logs":[]}},"subscription":2}}"#
+    ]
+    for text in bad { assert (try read_event(text, active)) is .Err(.BadReply(_)) }
+    // the same shapes with nothing wrong
+    let closed = read_event(r#"{"method":"accountNotification","params":{"result":{"context":{"slot":5},"value":{"lamports":0,"data":["","base64"],"owner":"11111111111111111111111111111111","executable":false}},"subscription":1}}"#, active)?
+    assert closed is .Some(e) && e.what == .Account(Account { lamports: 0, owner: solana.ids.SYSTEM, data: [], executable: false })
+    let no_logs = read_event(r#"{"method":"logsNotification","params":{"result":{"context":{"slot":5},"value":{"signature":"1111111111111111111111111111111111111111111111111111111111111111","err":null,"logs":null}},"subscription":2}}"#, active)?
+    assert no_logs is .Some(_)
+}
+
+test "stream: damaged messages never crash it" (seed: u64) {
+    let events: Vec<str> = [SLOT_EVENT, CLOCK_EVENT, FINAL_EVENT, SELL_EVENT, SLOT_ANSWER]
+    let active: Vec<Subscription> = [
+        Subscription { id: 21_247_956, topic: .Slot }, Subscription { id: 34_721_777, topic: .Account }
+        Subscription { id: 43_170_618, topic: .Signature }, Subscription { id: 21_247_916, topic: .Logs }
+    ]
+    let x: u64 = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1
+    let read: u64 = 0
+    for _ in 0..500u64 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let bytes = std.bytes.of_str(events[x % events.len()])
+        let at = (x >> 8) % bytes.len()
+        match (x >> 40) % 3 {
+            0 => bytes[at] = 32 + ((x >> 48) % 95).to_u8()
+            1 => bytes.truncate(at)
+            _ => bytes = bytes[at..].to_vec()
+        }
+        let text = std.bytes.to_str(bytes)?
+        if (try sort_message(text)).is_ok() { read += 1 }
+        match try read_event(text, active) {
+            .Ok(.Some(event)) => {
+                if event.what is .Logs(logs) { assert logs.pump_trades().len() <= 1 }
+            }
+            .Ok(.None) => ()
+            .Err(e) => assert e is .BadReply(_)
+        }
+    }
+    // some damage is inside a text, so the message still reads
+    assert read > 0 && read < 500
+}
+
+// ---- trades ----
+
+const PUMP: str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+const OTHER: str = "Evi1111111111111111111111111111111111111111"
+const TRADE: str = "Program data: vdt/007mYe7G2wmUi/ItlzqOZVBGHscALcnCZIY0gF/WiY1DMUHkn4Ch6gsAAAAAqMLd4HUGAAAA7/lJmf3QxUSDHc2E0VkjAhwnBAmnZE/qxJb1h3uvL+fXFTBrAAAAAA=="
+
+priv fn trades_in(failed: bool, move lines: Vec<str>) -> u64 {
+    TransactionLogs { signature: solana.Signature { bytes: [0; 64] }, failed, lines }.pump_trades().len()
+}
+
+test "stream: only pump.fun's own trades count" {
+    assert trades_in(false, ["Program $PUMP invoke [1]", TRADE, TRADE, "Program $PUMP success"]) == 2
+    // called by another program
+    assert trades_in(false, ["Program $OTHER invoke [1]", "Program $PUMP invoke [2]", TRADE, "Program $PUMP success", "Program $OTHER success"]) == 1
+    // after pump.fun called another program and it ended
+    assert trades_in(false, ["Program $PUMP invoke [1]", "Program $OTHER invoke [2]", "Program $OTHER success", TRADE, "Program $PUMP success"]) == 1
+    // the same bytes from another program, before, inside and after pump.fun
+    assert trades_in(false, ["Program $OTHER invoke [1]", TRADE, "Program $OTHER success"]) == 0
+    assert trades_in(false, ["Program $PUMP invoke [1]", "Program $OTHER invoke [2]", TRADE, "Program $OTHER success", "Program $PUMP success"]) == 0
+    assert trades_in(false, ["Program $OTHER invoke [1]", "Program $PUMP invoke [2]", "Program $PUMP success", TRADE, "Program $OTHER success"]) == 0
+    assert trades_in(false, ["Program $OTHER invoke [1]", "Program $PUMP invoke [2]", "Program $PUMP failed: custom program error: 0x1", TRADE]) == 0
+    assert trades_in(false, [TRADE]) == 0
+}
+
+test "stream: a program cannot pretend to be pump.fun in its own log" {
+    let tricks: Vec<str> = [
+        "Program log: Program $PUMP invoke [2]", "Program log: x\nProgram $PUMP invoke [2]"
+        "Program log: $PUMP invoke [2]", "Program data: $PUMP invoke [2]", "Program return: $PUMP invoke [2]"
+        "Program log: invoke [2]", "Program $PUMP consumed 5 of 9 compute units", "Program $PUMP", "Program  invoke [2]"
+        "Program", "Program ", ""
+    ]
+    for trick in tricks {
+        assert trades_in(false, ["Program $OTHER invoke [1]", trick.clone(), TRADE, "Program $OTHER success"]) == 0
+        // and it cannot hide pump.fun's either
+        assert trades_in(false, ["Program $PUMP invoke [1]", trick.clone(), TRADE, "Program $PUMP success"]) == 1
+    }
+}
+
+test "stream: trades that were undone or may be misplaced do not count" {
+    assert trades_in(true, ["Program $PUMP invoke [1]", TRADE, "Program $PUMP success"]) == 0
+    assert trades_in(false, ["Program $PUMP invoke [1]", TRADE, "Log truncated", TRADE]) == 1
+    let cut = TransactionLogs { signature: solana.Signature { bytes: [0; 64] }, failed: false, lines: ["Log truncated"] }
+    assert cut.is_cut()
+    // more ends than starts
+    assert trades_in(false, ["Program $PUMP success", "Program $PUMP success", "Program $PUMP invoke [1]", TRADE]) == 1
+}
+
+// ---- the address ----
+
+test "stream: it connects over IPv4 when it can, and https means wss" {
+    provide { FakeHost } {
+        slot_stream(StreamOptions {}, [])?.close()
+        let dialed: Vec<str> = []
+        Fake.change { f => dialed = f.dialed.clone() }
+        assert dialed == ["198.13.130.58:80"]
+    }
+    provide { FakeHost } {
+        // no TLS server here, so it ends after dialing
+        Fake.change { f => f.hangs_up = true }
+        assert why_not("https://solana.test/?api-key=SECRET", StreamOptions {}) is .Some(.Broken(.Transport(_)))
+        let dialed: Vec<str> = []
+        Fake.change { f => dialed = f.dialed.clone() }
+        assert dialed == ["198.13.130.58:443"]
+    }
+}
+
+test "stream: addresses that are not allowed are refused before connecting, without showing the key" {
+    let urls: Vec<(str, str)> = [
+        ("ws://solana.test/?api-key=SECRET", "plain ws:// needs the `local` option")
+        ("http://solana.test/?api-key=SECRET", "plain ws:// needs the `local` option")
+        ("ftp://solana.test/?api-key=SECRET", "the address is not a wss:// or https:// URL")
+        ("solana.test/?api-key=SECRET", "the address is not a wss:// or https:// URL")
+        ("wss://solana.test/?api-key=SECRET\r\nX: y", "the address is not a wss:// or https:// URL")
+    ]
+    for (url, want) in urls {
+        provide { FakeHost } {
+            let .Some(e) = why_not(url, StreamOptions {}) else { fail NotFound {} }
+            assert "$e" == want
+            let dials: u64 = 0
+            Fake.change { f => dials = f.dialed.len() }
+            assert dials == 0
+        }
+    }
+    provide { FakeHost } {
+        std.sys.DnsTable.set("home.test", ["10.0.0.1"])
+        assert why_not("wss://home.test/", StreamOptions {}) is .Some(.Broken(.Transport(.PrivateAddress { .. })))
+    }
+}

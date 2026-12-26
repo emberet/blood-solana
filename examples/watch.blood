@@ -1,0 +1,78 @@
+/// Prints pump.fun trades as they happen on mainnet, then stops. It only reads.
+///
+///     blood run examples.watch.main -- 20 10
+///
+/// stops after 20 trades or 10 seconds, whichever is first.
+namespace examples.watch
+
+/// `units` of something with this many decimals, such as `1.500000000` for 1,500,000,000 and 9.
+priv fn amount(units: u64, decimals: u64) -> str {
+    let one: u64 = 1
+    for _ in 0..decimals { one *= 10 }
+    let part = "${units % one}"
+    let zeros = ""
+    for _ in part.len()..decimals { zeros.push("0") }
+    "${units / one}.$zeros$part"
+}
+
+/// Some coins are priced in another token. pump.fun reports 0 lamports for those trades, and
+/// `TradeEvent` does not have the other amount.
+pub fn trade_line(slot: u64, t: solana.pump.TradeEvent) -> str {
+    let side = if t.is_buy { "buy " } else { "sell" }
+    let price = if t.lamports == 0 { "no SOL" } else { "${amount(t.lamports, 9)} SOL" }
+    "$slot $side ${amount(t.tokens, 6)} of ${t.mint} for $price by ${t.user}\n"
+}
+
+test "watch: a trade is one line, and a price that is not in SOL is not shown as 0" {
+    let t = solana.pump.TradeEvent { mint: solana.ids.USDC, lamports: 1_050_000_000, tokens: 7_000_001, is_buy: true, user: solana.ids.SYSTEM, timestamp: 0 }
+    assert trade_line(5, t) == "5 buy  7.000001 of EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v for 1.050000000 SOL by 11111111111111111111111111111111\n"
+    let other = solana.pump.TradeEvent { lamports: 0, is_buy: false, ..t }
+    assert trade_line(5, other) == "5 sell 7.000001 of EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v for no SOL by 11111111111111111111111111111111\n"
+}
+
+/// How many trades it printed.
+priv fn watch(mut s: solana.rpc.Stream, trades: u64, seconds: u64) -> u64 needs { solana.rpc.Sockets, std.sys.Stdio } fails { solana.rpc.StreamError, std.sys.IoError } {
+    let _ = s.subscribe_logs(solana.ids.PUMP_FUN)?
+    let until = http.read_deadline(std.sys.Clock.now(), seconds.saturating_mul(1_000))
+    let seen: u64 = 0
+    while seen < trades && s.next(until)? is .Some(event) {
+        let .Logs(logs) = event.what else { continue }
+        for t in logs.pump_trades() {
+            if seen == trades { break }
+            std.sys.Stdio.write_out(trade_line(event.slot, t))?
+            seen += 1
+        }
+    }
+    seen
+}
+
+priv fn run(trades: u64, seconds: u64) -> u64 needs { solana.rpc.Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { solana.rpc.StreamError, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+    let s = solana.rpc.Stream.open(server, solana.rpc.StreamOptions {})?
+    defer s.close()
+    watch(mut s, trades, seconds)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let trades = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 20 }
+    let seconds = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 10 }
+    if trades == 0 || seconds == 0 || args.len() > 2 {
+        std.sys.Stdio.eprintln("usage: watch [TRADES] [SECONDS]")
+        return 2
+    }
+    try {
+        let seen = provide { solana.rpc.Host } { run(trades, seconds)? }
+        std.sys.Stdio.eprintln("$seen trades")
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("cannot write: ${std.sys.IoError { path, kind }}")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}

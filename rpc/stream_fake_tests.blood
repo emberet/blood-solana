@@ -1,0 +1,257 @@
+/// A pretend Solana server for the stream tests. It lives in memory and has its own clock, so no
+/// test uses the network and a test of two silent minutes takes no time.
+namespace solana.rpc
+
+priv const FAKE_URL: str = "ws://solana.test/?api-key=SECRET"
+
+/// Bytes the client can read once the clock reaches `at`.
+priv struct Parcel { at: u64, bytes: Vec<u8> }
+
+priv struct FakeState {
+    now: u64 = 1_000
+    dialed: Vec<str> = []
+    /// What the client sent that is not yet a whole request or frame.
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    upgraded: bool = false
+    /// An HTTP answer to send in place of the good one.
+    refusal: str = ""
+    asked: Vec<str> = []
+    pongs: Vec<str> = []
+    pings: u64 = 0
+    answers_pings: bool = true
+    goodbyes: u64 = 0
+    closed: u64 = 0
+    /// What to send after each request, oldest first.
+    plan: Vec<Vec<u8>> = []
+    planned_at: u64 = 0
+    parcels: Vec<Parcel> = []
+    parcel_at: u64 = 0
+    /// Hang up once everything is read.
+    hangs_up: bool = false
+    /// The most bytes one read gives, and what it costs in time.
+    read_size: u64 = 16_384
+    read_ns: u64 = 0
+    wants_write: bool = false
+}
+
+priv shareable service Fake {
+    fn change(f: (mut FakeState) -> ());
+}
+
+priv fn drop_state(move s: std.sync.Shared<std.sync.Mutex<FakeState>>) { std.sync.Shared.release_mutex(move s) }
+
+priv layer FakeMemory: Fake {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex(FakeState {})
+    defer drop_state(state)
+    fn change(f: (mut FakeState) -> ()) { std.sync.Shared.with_mutex(state) { mut s => f(mut s) } }
+}
+
+// ---- the server's side ----
+
+priv fn frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(http.ws_encode_frame(true, opcode, payload, .None))
+}
+
+priv fn text_frame(text: str) -> Vec<u8> { frame(http.WS_OPCODE_TEXT, text) }
+
+priv fn close_frame(code: u16, reason: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    frame(http.WS_OPCODE_CLOSE, payload)
+}
+
+/// Sends these after the next request that has nothing planned, in one piece.
+priv fn plan(messages: [str]) needs { Fake } {
+    let all: Vec<u8> = []
+    for m in messages { all.push_bytes(text_frame(m)) }
+    plan_bytes(all)
+}
+
+priv fn plan_bytes(bytes: [u8]) needs { Fake } {
+    Fake.change { s => s.plan.push(bytes.to_vec()) }
+}
+
+/// Sends bytes this many milliseconds from now. Call it in the order they should arrive.
+priv fn later(ms: u64, bytes: [u8]) needs { Fake } {
+    Fake.change { s => s.parcels.push(Parcel { at: s.now + ms * 1_000_000, bytes: bytes.to_vec() }) }
+}
+
+priv fn say(text: str) needs { Fake } { later(0, text_frame(text)) }
+
+priv fn asked_for() -> Vec<str> needs { Fake } {
+    let out: Vec<str> = []
+    Fake.change { s => out = s.asked.clone() }
+    out
+}
+
+/// How many pings the server got, pongs it got, and goodbyes it got.
+priv fn counts() -> (u64, u64, u64) needs { Fake } {
+    let out: (u64, u64, u64) = (0, 0, 0)
+    Fake.change { s => out = (s.pings, s.pongs.len(), s.goodbyes) }
+    out
+}
+
+/// Reads what the client sent, and queues what a server would answer.
+priv fn FakeState.answer(mut s: FakeState) {
+    if !s.upgraded {
+        let head = std.bytes.to_str(s.inbox) ?? ""
+        let end = head.find("\r\n\r\n") ?? return
+        s.inbox.consume(end + 4)
+        let reply = s.refusal.clone()
+        if reply.is_empty() {
+            let from = head.find("Sec-WebSocket-Key: ") ?? return
+            let key: view str = head[from + 19..from + 43]
+            reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
+        } else {
+            s.hangs_up = true
+        }
+        s.upgraded = true
+        s.send(std.bytes.of_str(reply))
+    }
+    while http.ws_decode_frame(s.inbox, 65_536) is .Frame { frame: got, consumed } {
+        s.inbox.consume(consumed)
+        assert got.masked
+        if got.opcode == http.WS_OPCODE_TEXT {
+            s.asked.push(std.bytes.to_str(got.payload) ?? "not text")
+            if s.planned_at < s.plan.len() {
+                let next = s.plan[s.planned_at].clone()
+                s.planned_at += 1
+                s.send(move next)
+            }
+        } else if got.opcode == http.WS_OPCODE_PING {
+            s.pings += 1
+            if s.answers_pings { s.send(frame(http.WS_OPCODE_PONG, got.payload)) }
+        } else if got.opcode == http.WS_OPCODE_PONG {
+            s.pongs.push(std.bytes.to_str(got.payload) ?? "not text")
+        } else if got.opcode == http.WS_OPCODE_CLOSE {
+            s.goodbyes += 1
+            s.send(frame(http.WS_OPCODE_CLOSE, got.payload))
+        }
+    }
+}
+
+priv fn FakeState.send(mut s: FakeState, move bytes: Vec<u8>) { s.parcels.push(Parcel { at: s.now, bytes }) }
+
+/// Whether a read gives something, even if that is the end.
+priv fn FakeState.has_news(s: FakeState) -> bool {
+    if s.parcel_at == s.parcels.len() { return s.hangs_up }
+    s.parcels[s.parcel_at].at <= s.now
+}
+
+/// One read. `.None` when nothing is there yet, and no bytes at the end.
+priv fn FakeState.read(mut s: FakeState) -> Option<Vec<u8>> {
+    if !s.has_news() { return .None }
+    s.now += s.read_ns
+    if s.parcel_at == s.parcels.len() { return .Some([]) }
+    let at = s.parcel_at
+    let bytes = std.mem.take(mut s.parcels[at].bytes)
+    if bytes.len() > s.read_size {
+        s.parcels[at].bytes = bytes[s.read_size..].to_vec()
+        bytes.truncate(s.read_size)
+    } else {
+        s.parcel_at += 1
+    }
+    .Some(bytes)
+}
+
+/// Moves the clock to the next news, or by `timeout` if there is none before then.
+priv fn FakeState.wait(mut s: FakeState, timeout: Option<u64>) -> u64 {
+    if s.wants_write || s.has_news() { return 1 }
+    let end = s.now + (timeout ?? 3_600_000_000_000)
+    if s.parcel_at < s.parcels.len() && s.parcels[s.parcel_at].at <= end {
+        s.now = s.parcels[s.parcel_at].at
+        return 1
+    }
+    s.now = end
+    0
+}
+
+// ---- the machine's side ----
+
+priv layer FakeClock: std.sys.Clock needs { Fake } {
+    fn now() -> u64 {
+        let out: u64 = 0
+        Fake.change { s => out = s.now }
+        out
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer FakePoll: std.sys.Poll needs { Fake } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        Fake.change { s => s.wants_write = interest.contains(.Writable) }
+    }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let out: u64 = 0
+        Fake.change { s => out = s.wait(timeout_ns) }
+        out
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+priv fn unused() -> std.sys.IoError { std.sys.io(.Invalid, "a stream does not do this") }
+
+priv layer FakeNet: std.sys.Net needs { Fake } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        Fake.change { s => s.dialed.push(addr.text()) }
+        std.os.from_raw(1_000_000)
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        Fake.change { s => s.dialed.push(addr.text()) }
+        .Connected(std.os.from_raw(1_000_000))
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        Fake.change { s =>
+            s.inbox.push_bytes(tx.view_range(from, tx.len()))
+            s.answer()
+        }
+        tx.len() - from
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got: Option<Vec<u8>> = .None
+        Fake.change { s => got = s.read() }
+        let .Some(bytes) = got else { fail std.sys.io(.WouldBlock, "nothing yet") }
+        into.push_bytes(bytes)
+        bytes.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        Fake.change { s => s.closed += 1 }
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unused() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
+}
+
+/// Everything `Stream` needs, with the same address lookup as `solana.rpc.Host`.
+priv bundle FakeHost = {
+    FakeMemory, FakeClock, FakePoll, FakeNet,
+    std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, http.DnsLookup, PreferIpv4
+}
+
+priv fn open_fake(options: StreamOptions) -> Stream needs { Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.DnsTable } fails { StreamError } {
+    std.sys.DnsTable.set("solana.test", ["64:ff9b::c60d:823a", "198.13.130.58"])
+    Stream.open(Endpoint.new(FAKE_URL), StreamOptions { local: true, ..options })?
+}
+
+/// A deadline this far from now.
+priv fn in_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
