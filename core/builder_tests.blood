@@ -1,0 +1,234 @@
+/// Building messages, compared with a slow builder that is easy to check by reading.
+namespace solana.builder
+
+priv fn key(n: u8) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n]) } }
+
+/// Address number `n` of a kind. The kinds are made to be hard to tell apart: random ones, ones
+/// that differ only in the last two bytes, only in the first two, or only in the bytes the word
+/// used for sorting does not see.
+priv fn address(kind: u64, n: u64) -> solana.Pubkey {
+    let (low, high) = ((n & 255).to_u8(), (n >> 8).to_u8())
+    let bytes: [u8; 32] = [7; 32]
+    match kind {
+        0 => { bytes = std.crypto.sha256([low, high]) }
+        1 => {
+            bytes[30] = high
+            bytes[31] = low
+        }
+        2 => {
+            bytes[0] = low
+            bytes[1] = high
+        }
+        3 => {
+            bytes[1] = (n & 3).to_u8() | 4
+            bytes[2] = low
+            bytes[3] = high
+        }
+        _ => {
+            bytes = [0; 32]
+            bytes[31] = low
+            bytes[8] = high
+        }
+    }
+    solana.Pubkey { bytes }
+}
+
+@derive(Copy)
+priv struct Entry { meta: solana.AccountMeta, stays: bool, table: Option<u64>, place: u64 }
+
+priv fn rank(a: solana.AccountMeta) -> u64 { (if a.signer { 0 } else { 2 }) + (if a.writable { 0 } else { 1 }) }
+
+priv fn slot_of(entries: Vec<Entry>, key: solana.Pubkey) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].meta.key == key { return i }
+    }
+    entries.len()
+}
+
+/// The same message as `solana.Message.build_with_tables`, one rule at a time.
+priv fn slow(payer: solana.Pubkey, ixs: [solana.Instruction], blockhash: solana.Pubkey, tables: [solana.LookupTable]) -> solana.Message {
+    let entries: Vec<Entry> = [Entry { meta: solana.AccountMeta.signer(payer), stays: true, table: .None, place: 0 }]
+    for i in 0..ixs.len() {
+        let uses: Vec<solana.AccountMeta> = [solana.AccountMeta.readonly(ixs[i].program)]
+        for a in ixs[i].accounts { uses.push(a) }
+        for u in 0..uses.len() {
+            let at = slot_of(entries, uses[u].key)
+            if at == entries.len() { entries.push(Entry { meta: uses[u], stays: false, table: .None, place: 0 }) }
+            entries[at].meta.signer = entries[at].meta.signer || uses[u].signer
+            entries[at].meta.writable = entries[at].meta.writable || uses[u].writable
+            if u == 0 { entries[at].stays = true }
+            let nonce = i == 0 && ixs[0].program == solana.ids.SYSTEM && ixs[0].data.len() >= 4 && ixs[0].data[0] == 4
+                && ixs[0].data[1] == 0 && ixs[0].data[2] == 0 && ixs[0].data[3] == 0
+            if nonce && u == 1 { entries[at].stays = true }
+        }
+    }
+    for e in mut entries {
+        if e.stays || e.meta.signer { continue }
+        for t in 0..tables.len() {
+            for p in 0..tables[t].addresses.len() {
+                if e.table.is_none() && tables[t].addresses[p] == e.meta.key {
+                    e.table = .Some(t)
+                    e.place = p
+                }
+            }
+        }
+    }
+    let first = entries[0].meta.key
+    // the message's own keys, then what tables load to write, then to read
+    entries.sort_by { a, b =>
+        let (ga, gb) = (group(a, tables.len()), group(b, tables.len()))
+        if (a.meta.key == first) != (b.meta.key == first) { return if a.meta.key == first { .Less } else { .Greater } }
+        if ga != gb { ga.cmp(gb) } else { std.bytes.cmp(a.meta.key.bytes, b.meta.key.bytes) }
+    }
+    let m = solana.Message {
+        version: .V0
+        header: solana.Header { required_signatures: 0, readonly_signed: 0, readonly_unsigned: 0 }
+        keys: []
+        recent_blockhash: blockhash
+        instructions: []
+    }
+    for e in entries {
+        if e.table.is_some() { continue }
+        m.keys.push(e.meta.key)
+        if e.meta.signer { m.header.required_signatures += 1 }
+        if e.meta.signer && !e.meta.writable { m.header.readonly_signed += 1 }
+        if !e.meta.signer && !e.meta.writable { m.header.readonly_unsigned += 1 }
+    }
+    for t in 0..tables.len() {
+        let l = solana.AddressLookup { table: tables[t].key, writable: [], readonly: [] }
+        for e in entries {
+            if e.table != .Some(t) { continue }
+            if e.meta.writable { l.writable.push(e.place.to_u8()) } else { l.readonly.push(e.place.to_u8()) }
+        }
+        if !l.writable.is_empty() || !l.readonly.is_empty() { m.lookups.push(l) }
+    }
+    for ix in ixs {
+        let accounts: Vec<u8> = []
+        for a in ix.accounts { accounts.push(slot_of(entries, a.key).to_u8()) }
+        m.instructions.push(solana.CompiledInstruction { program_index: slot_of(entries, ix.program).to_u8(), accounts, data: ix.data.clone() })
+    }
+    m
+}
+
+priv fn group(e: Entry, tables: u64) -> u64 {
+    if e.table is .Some(t) { 4 + t + (if e.meta.writable { 0 } else { tables }) } else { rank(e.meta) }
+}
+
+/// Up to six instructions over accounts of a few kinds, with many repeats.
+priv fn random_instructions(mut random: std.Tape, most: u64) -> Vec<solana.Instruction> {
+    let pool = 1 + random.pick(most)
+    let kinds = 1 + random.pick(5)
+    let ixs: Vec<solana.Instruction> = []
+    for _ in 0..1 + random.pick(6) {
+        let accounts: Vec<solana.AccountMeta> = []
+        for _ in 0..random.pick(most) {
+            let key = address(random.pick(kinds), random.pick(pool))
+            accounts.push(solana.AccountMeta { key, signer: random.pick(12) == 0, writable: random.pick(2) == 0 })
+        }
+        let program = if random.pick(4) == 0 { solana.ids.SYSTEM } else { address(0, random.pick(4)) }
+        let data: Vec<u8> = if random.pick(2) == 0 { [4, 0, 0, 0] } else { [1, 2] }
+        ixs.push(solana.Instruction { program, accounts, data })
+    }
+    ixs
+}
+
+test "builder: matches the slow builder on small messages" (seed: u64, mut random: std.Tape) {
+    let ixs = random_instructions(mut random, 24)
+    let payer = address(random.pick(5), random.pick(24))
+    assert solana.Message.build(payer, ixs, key(200))? == slow(payer, ixs, key(200), [])
+}
+
+test "builder: matches the slow builder on big messages" (seed: u64, mut random: std.Tape) {
+    let ixs = random_instructions(mut random, 40)
+    let payer = address(0, 300)
+    assert solana.Message.build_unbounded(payer, ixs, key(200))? == slow(payer, ixs, key(200), [])
+}
+
+test "builder: matches the slow builder with lookup tables" (seed: u64, mut random: std.Tape) {
+    let ixs = random_instructions(mut random, 30)
+    let payer = address(0, random.pick(30))
+    let tables: Vec<solana.LookupTable> = []
+    for t in 0..random.pick(5) {
+        let addresses: Vec<solana.Pubkey> = []
+        for _ in 0..random.pick(40) { addresses.push(address(random.pick(5), random.pick(30))) }
+        tables.push(solana.LookupTable { key: address(0, 1000 + t), addresses })
+    }
+    let m = solana.Message.build_with_tables(payer, ixs, key(200), tables)?
+    assert m == slow(payer, ixs, key(200), tables)
+    assert solana.Message.parse(m.to_bytes())? == m
+}
+
+/// `count` accounts of one kind and a program, in an order that is not theirs.
+priv fn crowd(kind: u64, count: u64) -> solana.Instruction {
+    let accounts: Vec<solana.AccountMeta> = []
+    for n in 0..count { accounts.push(solana.AccountMeta { key: address(kind, n * 77 % count), signer: n < 60, writable: n % 3 != 0 }) }
+    solana.Instruction { program: key(1), accounts, data: [9] }
+}
+
+test "builder: 256 accounts fit and 257 do not, whatever the addresses" {
+    for kind in 0..5u64 {
+        // the payer and the program are two more
+        let full = [crowd(kind, 254), crowd(kind, 254)]
+        let m = solana.Message.build_unbounded(key(0), full, key(200))?
+        assert m == slow(key(0), full, key(200), [])
+        assert m.keys.len() == 256
+        assert (try solana.Message.build_unbounded(key(0), [crowd(kind, 255)], key(200))) is .Err(.TooManyAccounts)
+    }
+}
+
+test "builder: 127 signers fit and 128 do not" {
+    let signers: Vec<solana.AccountMeta> = []
+    for n in 0..126u64 { signers.push(solana.AccountMeta.signer_readonly(address(0, n))) }
+    let ix = solana.Instruction { program: key(1), accounts: signers, data: [] }
+    assert solana.Message.build(key(0), [ix.clone()], key(200))?.header == solana.Header { required_signatures: 127, readonly_signed: 126, readonly_unsigned: 1 }
+    ix.accounts.push(solana.AccountMeta.signer(address(0, 126)))
+    assert (try solana.Message.build(key(0), [ix], key(200))) is .Err(.TooManyAccounts)
+}
+
+test "builder: tables do not make room for a 257th account" {
+    let table = solana.LookupTable { key: key(3), addresses: [] }
+    for n in 0..255u64 { table.addresses.push(address(0, n)) }
+    assert solana.Message.build_with_tables(key(0), [crowd(0, 254)], key(200), [table.clone()])?.keys.len() == 62
+    assert (try solana.Message.build_with_tables(key(0), [crowd(0, 255)], key(200), [table])) is .Err(.TooManyAccounts)
+}
+
+test "builder: a table can be read up to its 256th address" {
+    let table = solana.LookupTable { key: key(3), addresses: Vec.filled(255, key(9)) }
+    table.addresses.push(key(4))
+    let ix = solana.Instruction { program: key(1), accounts: [solana.AccountMeta.writable(key(4))], data: [] }
+    let m = solana.Message.build_with_tables(key(0), [ix.clone()], key(200), [table.clone()])?
+    assert m.lookups == [solana.AddressLookup { table: key(3), writable: [255], readonly: [] }]
+    ix.accounts = [solana.AccountMeta.writable(key(5))]
+    table.addresses.push(key(5))
+    assert (try solana.Message.build_with_tables(key(0), [ix], key(200), [table])) is .Err(.TableTooLong)
+}
+
+test "builder: tables do not get around the other refusals" {
+    let none: Vec<solana.Instruction> = []
+    assert (try solana.Message.build_with_tables(key(0), none, key(200), [])) is .Err(.NoInstructions)
+    let big = solana.Instruction { program: key(2), accounts: [], data: Vec.filled(1233, 0) }
+    assert (try solana.Message.build_with_tables(key(0), [big], key(200), [])) is .Err(.TooLarge(1233))
+}
+
+test "lookup table: refuses data that is not one" {
+    let data: Vec<u8> = Vec.filled(56 + 64, 0)
+    data[0] = 1
+    let table = solana.LookupTable.parse(key(3), data)
+    assert table == .Some(solana.LookupTable { key: key(3), addresses: [solana.ids.SYSTEM, solana.ids.SYSTEM] })
+    for n in 0..data.len() {
+        // every other length ends inside the header or an address
+        if n != 56 && n != 88 { assert solana.LookupTable.parse(key(3), data.view_of()[0..n]).is_none() }
+    }
+    for kind in 0..4u8 {
+        data[0] = kind
+        assert solana.LookupTable.parse(key(3), data).is_some() == (kind == 1)
+    }
+    data[0] = 1
+    data[21] = 2
+    assert solana.LookupTable.parse(key(3), data).is_none()
+    let long: Vec<u8> = Vec.filled(56 + 32 * 256, 0)
+    long[0] = 1
+    assert solana.LookupTable.parse(key(3), long).is_some()
+    for _ in 0..32u64 { long.push(0) }
+    assert solana.LookupTable.parse(key(3), long).is_none()
+}

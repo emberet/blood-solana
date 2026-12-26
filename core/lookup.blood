@@ -1,0 +1,118 @@
+/// Address lookup tables: on-chain lists of up to 256 addresses. A v0 message can name an address
+/// by its place in one, which takes 1 byte instead of 32.
+namespace solana
+
+/// The most addresses a table can hold.
+pub const LOOKUP_TABLE_MAX_ADDRESSES: u64 = 256
+
+const TABLE_HEADER_BYTES: u64 = 56
+
+@derive(Eq)
+pub struct LookupTable {
+    /// The table's own address.
+    pub key: Pubkey
+    pub addresses: Vec<Pubkey>
+}
+
+/// `.None` if the data is not a lookup table. Check that the Address Lookup Table program owns
+/// the account before trusting the answer: any program can store bytes that look like this.
+///
+/// Solana refuses a table that was deactivated a few minutes ago or more, and does not load
+/// addresses that were added in the same slot. Neither is checked here.
+pub fn LookupTable.parse(key: Pubkey, data: [u8]) -> Option<LookupTable> {
+    let n = data.len()
+    if n < TABLE_HEADER_BYTES || (n - TABLE_HEADER_BYTES) % 32 != 0 { return .None }
+    let count = (n - TABLE_HEADER_BYTES) / 32
+    // 1 marks a table in use. Byte 21 says whether it has an owner who can still change it.
+    if count > LOOKUP_TABLE_MAX_ADDRESSES || std.bytes.load_u32_le(data, 0) != 1 || data[21] > 1 { return .None }
+    let addresses: Vec<Pubkey> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = TABLE_HEADER_BYTES + 32 * i
+        addresses.push(Pubkey.from_slice(data[at..at + 32])?)
+    }
+    .Some(LookupTable { key, addresses })
+}
+
+/// `Message.build` with lookup tables: a v0 message that names accounts by their place in a table
+/// where it can.
+///
+/// Signers and the programs that are called stay in the message's own keys, because Solana needs
+/// them there, and so does the nonce account of a transaction that starts by using one. Every
+/// other account moves to the first table that has it. A table that nothing moves to is left out.
+/// The rules, and the bytes they lead to, are those of `v0::Message::try_compile` in Solana's
+/// solana-message crate (Apache-2.0).
+pub fn Message.build_with_tables(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey, tables: [LookupTable]) -> Message fails { BuildError } {
+    number_accounts(payer, instructions, recent_blockhash, .V0, MAX_TRANSACTION_BYTES, tables)?
+}
+
+/// Is this the System program's "advance nonce account", which makes the first instruction of a
+/// transaction decide how long the transaction stays valid?
+priv fn uses_nonce(ix: Instruction) -> bool {
+    ix.program == ids.SYSTEM && ix.data.len() >= 4 && std.bytes.load_u32_le(ix.data, 0) == 4
+}
+
+/// Fills in the keys, lookups and indexes of a message whose instructions still hold the numbers
+/// from `roll`. `order` is the order the accounts would have without tables.
+///
+/// The indexes count the message's own keys, then what each table loads to write, then what each
+/// table loads to read. Those are the groups here, and within one the order stays the same.
+priv fn move_to_tables(
+    mut m: Message,
+    roll: Roll,
+    n: u64,
+    order: [u8; 256],
+    instructions: [Instruction],
+    tables: [LookupTable],
+) fails { BuildError } {
+    let stays: [bool; 256] = [false; 256]
+    for ix in m.instructions { stays[ix.program_index.to_u64()] = true }
+    if uses_nonce(instructions[0]) && !m.instructions[0].accounts.is_empty() { stays[m.instructions[0].accounts[0].to_u64()] = true }
+    for i in 0..n {
+        if roll.words[i] < 0x8000 { stays[i] = true }
+    }
+
+    // find each account's table, counting only the tables that are used, and its place there
+    let table: [u64; 256] = [0; 256]
+    let place: [u8; 256] = [0; 256]
+    let moved: [bool; 256] = [false; 256]
+    for t in tables {
+        let used = false
+        for at in 0..t.addresses.len() {
+            let .Some(i) = number_of(roll, t.addresses[at]) else { continue }
+            if stays[i] || moved[i] { continue }
+            if at > 255 { fail .TableTooLong }
+            if !used { m.lookups.push(AddressLookup { table: t.key, writable: [], readonly: [] }) }
+            used = true
+            moved[i] = true
+            table[i] = m.lookups.len() - 1
+            place[i] = at.to_u8()
+        }
+    }
+
+    // where each group starts
+    let used = m.lookups.len()
+    let starts: Vec<u64> = Vec.filled(2 * used + 2, 0)
+    let group: [u64; 256] = [0; 256]
+    for i in 0..n {
+        let reads = roll.words[i] >= 0xc000
+        if moved[i] { group[i] = 1 + table[i] + (if reads { used } else { 0 }) }
+        starts[group[i] + 1] += 1
+        if moved[i] && reads { m.header.readonly_unsigned -= 1 }
+    }
+    for g in 1..starts.len() { starts[g] += starts[g - 1] }
+
+    let index: [u8; 256] = [0; 256]
+    for at in 0..n {
+        let i = order[at].to_u64()
+        index[i] = starts[group[i]].to_u8()
+        starts[group[i]] += 1
+        if !moved[i] {
+            m.keys.push(roll.keys[i])
+        } else if group[i] > used {
+            m.lookups[table[i]].readonly.push(place[i])
+        } else {
+            m.lookups[table[i]].writable.push(place[i])
+        }
+    }
+    renumber(mut m.instructions, index)
+}
