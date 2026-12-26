@@ -97,7 +97,537 @@ pub fn decode(text: str) -> Vec<u8> fails { Error } {
 
 /// Decodes exactly `out.len()` bytes into `out`, for addresses (32) and signatures (64).
 pub fn decode_exact(text: str, mut out: [u8]) fails { Error } {
+    if out.len() == 32 {
+        let _ = std.slice.copy_bytes(mut out, decode_32(text)?)
+        return
+    }
+    if out.len() == 64 {
+        let _ = std.slice.copy_bytes(mut out, decode_64(text)?)
+        return
+    }
     let bytes = decode(text)?
     if bytes.len() != out.len() { fail .WrongLength }
     let _ = std.slice.copy_bytes(mut out, bytes)
+}
+
+// Fixed sizes: addresses and signatures.
+//
+// The general loops above divide the whole number once per character. Here the number is split
+// into limbs of four base58 digits, and a table turns 32-bit words into limbs (or back) with one
+// round of multiplications that a vector unit does side by side. Firedancer's fd_base58 (Apache-2.0)
+// and its Rust port five8 (MIT) use the same idea with limbs of five digits; four digits fit a
+// 32-bit lane exactly, so digits and letters need no shuffling afterwards. No code is copied.
+
+/// 58^4, one limb.
+const LIMB: u64 = 11_316_496
+
+/// `TO_LIMBS[24 * i + j]` is limb `j - 2` of 2^(32 * (15 - i)), most significant first. 64 bytes
+/// make 22 limbs, and the two empty ones in front fill up the last vector. 32 bytes use the lower
+/// right quarter.
+const TO_LIMBS: [u32; 400] = to_limbs()
+
+priv fn to_limbs() -> [u32; 400] {
+    let t: [u32; 400] = [0; 400]
+    t[383] = 1
+    for row in 1..16 {
+        // each row is the one below it times 2^32
+        let at = 24 * (15 - row)
+        let carry: u64 = 0
+        for k in 0..24 {
+            let x = (t[at + 47 - k].to_u64() << 32) + carry
+            t[at + 23 - k] = (x % LIMB).to_u32()
+            carry = x / LIMB
+        }
+    }
+    t
+}
+
+/// `TO_WORDS[16 * i + j]` is 32-bit word `j` of 58^(4 * (23 - i)), most significant first. Two empty
+/// rows in front stand for the two limbs that 64 bytes never have. 32 bytes use the lower right
+/// quarter.
+const TO_WORDS: [u32; 400] = to_words()
+
+priv fn to_words() -> [u32; 400] {
+    let t: [u32; 400] = [0; 400]
+    t[383] = 1
+    for row in 1..22 {
+        // each row is the one below it times 58^4
+        let at = 16 * (23 - row)
+        let carry: u64 = 0
+        for k in 0..16 {
+            let x = t[at + 31 - k].to_u64() * LIMB + carry
+            t[at + 15 - k] = x.to_u32()
+            carry = x >> 32
+        }
+    }
+    t
+}
+
+/// Four, but the compiler can only tell that it is 4 or `4 + spare`. A loop over the four lanes of
+/// a vector then stays a loop until it is turned into vector multiplications. With a plain 4 it is
+/// first unrolled into single ones, which are twice as slow. Tables and sums have `spare` entries
+/// more than they need, so no index can be out of bounds and no check is needed in the loop. The
+/// short loops take 8, because 4 still leaves them small enough to unroll, and the long ones take 4.
+@inline(always)
+@overflow(wrap)
+priv fn four_lanes(spare: u64) -> u64 {
+    let zero: u64 = 0
+    (zero.black_box() & spare) + 4
+}
+
+/// A table from its start, but the compiler can only tell that it is one of the first four entries.
+/// With numbers it knows it would unroll the loop as well, to build each one into an instruction.
+@inline(always)
+priv fn whole(table: [u32]) -> [u32] {
+    let zero: u64 = 0
+    let from = zero.black_box() & 3
+    table[from..from + 392]
+}
+
+/// Sums of products are under 22 * 2^32 * 58^4 < 2^60, so this mask never changes one. It keeps the
+/// compiler from adding up all rows of a table in one chain, where each multiplication waits for
+/// the one before.
+const SUM_BITS: u64 = 0xfff_ffff_ffff_ffff
+
+/// The sum of `product(i)` for the rows `first..end` of a table, at most 25 of them.
+@inline(always)
+@overflow(wrap)
+priv fn sum_rows(first: u64, end: u64, product: u64 -> u64) -> u64 {
+    let all: u64 = 0
+    for run in 0..5 {
+        let some: u64 = 0
+        for k in 0..5 {
+            let i = first + 5 * run + k
+            if i < end { some += product(i) }
+        }
+        all += if run == 0 { some } else { some & SUM_BITS }
+    }
+    all
+}
+
+/// `v / 58^4` for any `v` under 2^60.
+@inline(always)
+@overflow(wrap)
+priv fn div_limb(v: u64) -> u64 { v.mul_hi(0xBDC4_09E9_BF22_917) >> 19 }
+
+/// `ALPHABET`, filled up to four vectors.
+const LETTERS: [u8; 64] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz\0\0\0\0\0\0"
+
+/// 1 / 58^2, to split a limb into two pairs of digits.
+const PAIR_INVERSE: f32 = 1.0 / 3364.0
+
+/// The letters of the digits `from..from + 16`, and zero for all others.
+@inline(always)
+priv fn piece(digits: simd<u8, 16>, from: u64) -> simd<u8, 16> {
+    std.simd.u8x16.load(LETTERS, from).swizzle(digits ^ from.to_u8())
+}
+
+/// The base58 text of four limbs under 58^4.
+@inline(always)
+@overflow(wrap)
+priv fn letters(limbs: simd<u32, 4>) -> simd<u8, 16> {
+    // every limb is a whole number under 2^24, so `f32` holds it exactly, and the product never
+    // rounds across a whole number: `base58_fixed_tests.blood` checks that
+    let l = limbs.to_array()
+    let f = std.simd.f32x4.from_array([l[0].to_f32(), l[1].to_f32(), l[2].to_f32(), l[3].to_f32()])
+    let h = (f * PAIR_INVERSE).to_array()
+    let high = std.simd.u32x4.from_array([h[0].to_u32(), h[1].to_u32(), h[2].to_u32(), h[3].to_u32()])
+    let mem: [u8; 16] = [0; 16]
+    // the two halves of a lane: limb / 58^2 and limb % 58^2
+    ((limbs << 16) - high * ((3364 << 16) - 1)).store(mut mem, 0)
+    let pairs = std.simd.i16x8.load(mem, 0)
+    let p = pairs.to_array()
+    // 1130 / 2^16 is just over 1 / 58, close enough for every pair under 58^2
+    let tens = std.simd.i16x8.from_array([
+        p[0].to_u16().mul_hi(1130).to_i16()
+        p[1].to_u16().mul_hi(1130).to_i16()
+        p[2].to_u16().mul_hi(1130).to_i16()
+        p[3].to_u16().mul_hi(1130).to_i16()
+        p[4].to_u16().mul_hi(1130).to_i16()
+        p[5].to_u16().mul_hi(1130).to_i16()
+        p[6].to_u16().mul_hi(1130).to_i16()
+        p[7].to_u16().mul_hi(1130).to_i16()
+    ])
+    ((pairs << 8) - tens * ((58 << 8) - 1)).store(mut mem, 0)
+    let digits = std.simd.u8x16.load(mem, 0)
+
+    // each piece of the alphabet answers for its own 16 digits, and gives zero for the others
+    piece(digits, 0) | piece(digits, 16) | (piece(digits, 32) | piece(digits, 48))
+}
+
+/// Turns the sums into limbs under 58^4 and writes them two to a `u64`, which moves to a vector
+/// register in one go. What a sum has over 58^4 goes to the limb before it.
+///
+/// Going through all limbs in a row means waiting for each division before the next. So the limbs
+/// are done in groups of four at the same time, and each group starts from a guess at what comes in,
+/// made from the next two sums alone. A guess is one too low about once in a thousand times. It is
+/// then not what the next group gives, and everything is done again in a row.
+@inline(always)
+@overflow(wrap)
+priv fn carry_limbs(sums: [u64], count: u64, mut limbs: [u8]) {
+    let wrong: u64 = 0
+    let guess: u64 = 0
+    for g in 0..count / 4 {
+        let at = 4 * g
+        let carry: u64 = if at + 4 == count { 0 } else { div_limb(sums[at + 4] + div_limb(sums[at + 5])) }
+        let given = carry_four(sums, at, carry, mut limbs)
+        if g > 0 { wrong = wrong | (given ^ guess) }
+        guess = carry
+    }
+    if wrong != 0 { carry_in_a_row(sums, count, mut limbs) }
+}
+
+/// Four limbs from `at`, with `carry` coming in. Returns what goes out to the limb before them.
+@inline(always)
+@overflow(wrap)
+priv fn carry_four(sums: [u64], at: u64, carry: u64, mut limbs: [u8]) -> u64 {
+    let d = sums[at + 3] + carry
+    let from_d = div_limb(d)
+    let c = sums[at + 2] + from_d
+    let from_c = div_limb(c)
+    let b = sums[at + 1] + from_c
+    let from_b = div_limb(b)
+    let a = sums[at] + from_b
+    let from_a = div_limb(a)
+    std.bytes.store_u64_le_slice(mut limbs, 4 * at, (a - from_a * LIMB) | ((b - from_b * LIMB) << 32))
+    std.bytes.store_u64_le_slice(mut limbs, 4 * at + 8, (c - from_c * LIMB) | ((d - from_d * LIMB) << 32))
+    from_a
+}
+
+@cold
+@overflow(wrap)
+priv fn carry_in_a_row(sums: [u64], count: u64, mut limbs: [u8]) {
+    let carry: u64 = 0
+    for g in 0..count / 4 { carry = carry_four(sums, count - 4 - 4 * g, carry, mut limbs) }
+}
+
+/// 240 to 255 and then 0 to 47. Sixteen entries from `16 + n` move a vector's bytes down by `n`
+/// places, and sixteen from `n` bring in the first `n` bytes of the next vector behind them.
+const MOVE_DOWN: [u8; 64] = move_down()
+
+@overflow(wrap)
+priv fn move_down() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..64 { t[i] = i.to_u8() - 16 }
+    t
+}
+
+/// Four big-endian words from `bytes`, from word `from` on, to `w[at..at + 4]`.
+@inline(always)
+priv fn load_words(bytes: [u8], from: u64, mut w: [u64; 16], at: u64) {
+    let swap = std.simd.u8x16.from_array([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+    let mem: [u8; 16] = [0; 16]
+    std.simd.u8x16.load(bytes, 4 * from).swizzle(swap).store(mut mem, 0)
+    let v = std.simd.u32x4.load(mem, 0)
+    for i in 0..4 { w[at + i] = v.lane(i).to_u64() }
+}
+
+/// The 48 letters of 32 bytes, in three vectors. Only 44 can be more than leading '1's.
+@inline(always)
+@overflow(wrap)
+priv fn letters_32(bytes: [u8; 32]) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>, u32) {
+    let w: [u64; 16] = [0; 16]
+    for i in 0..2 { load_words(bytes, 4 * i, mut w, 8 + 4 * i) }
+    let table = whole(TO_LIMBS)
+    let sums: [u64; 20] = [0; 20]
+    for j in 0..four_lanes(8) {
+        // the rows left out hold only zeros in these columns
+        sums[j] = sum_rows(8, 10) { i => w[i] * table[24 * i + 12 + j].to_u64() }
+        sums[4 + j] = sum_rows(8, 13) { i => w[i] * table[24 * i + 16 + j].to_u64() }
+        sums[8 + j] = sum_rows(8, 16) { i => w[i] * table[24 * i + 20 + j].to_u64() }
+    }
+    let limbs: [u8; 48] = [0; 48]
+    carry_limbs(sums, 12, mut limbs)
+    let a = letters(std.simd.u32x4.load(limbs, 0))
+    let b = letters(std.simd.u32x4.load(limbs, 16))
+    let c = letters(std.simd.u32x4.load(limbs, 32))
+    (a, b, c, std.bytes.load_u32_le(limbs, 4))
+}
+
+/// Writes the base58 text of 32 bytes to the start of `out` and returns its length, 32 to 44. The
+/// rest of `out` stays as it was.
+@overflow(wrap)
+pub fn encode_32(bytes: [u8; 32], mut out: [u8; 44]) -> u64 {
+    let (a, b, c, second) = letters_32(bytes)
+    if bytes[0] == 0 {
+        let text: [u8; 48] = [0; 48]
+        a.store(mut text, 0)
+        b.store(mut text, 16)
+        c.store(mut text, 32)
+        return copy_text(bytes, text, mut out)
+    }
+    let missing = missing_letter(second)
+    let (x, y, z) = move_down_32(a, b, c, missing)
+    // each byte is written once: a reader right behind would wait for writes that overlap
+    x.store(mut out, 0)
+    y.store(mut out, 16)
+    let end: [u8; 16] = [0; 16]
+    z.store(mut end, 0)
+    std.bytes.store_u64_le_slice(mut out, 32, std.bytes.load_u64_le(end, 0))
+    let kept: u32 = if missing == 0 { 0 } else { out[43].to_u32() << 24 }
+    std.bytes.store_u32_le_slice(mut out, 40, std.bytes.load_u32_le(end, 8) | kept)
+    44 - missing
+}
+
+/// How many of the most letters a number can have it lacks, if its first byte is not zero. The
+/// smallest such number, 2^248 or 2^504, has just one less than the most, so this is 0 or 1 and
+/// depends on whether the first limb that can hold a letter has all four digits.
+@inline(always)
+priv fn missing_letter(limb: u32) -> u64 { if limb < 58 * 58 * 58 { 1 } else { 0 } }
+
+/// Takes the four leading '1's, and one more if a letter is missing, off the front of 48 letters.
+/// Zero bytes come in at the end.
+@inline(always)
+priv fn move_down_32(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, missing: u64) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let here = std.simd.u8x16.load(MOVE_DOWN, 20 + missing)
+    let next = std.simd.u8x16.load(MOVE_DOWN, 4 + missing)
+    (a.swizzle(here) | b.swizzle(next), b.swizzle(here) | c.swizzle(next), c.swizzle(here))
+}
+
+/// The base58 text of 32 bytes.
+@overflow(wrap)
+pub fn text_32(bytes: [u8; 32]) -> str {
+    if bytes[0] == 0 {
+        let short: [u8; 44] = [0; 44]
+        let n = encode_32(bytes, mut short)
+        return std.bytes.to_str_ascii(short[0..n]) ?? ""
+    }
+    let (a, b, c, second) = letters_32(bytes)
+    let missing = missing_letter(second)
+    let (x, y, z) = move_down_32(a, b, c, missing)
+    let text: [u8; 48] = [0; 48]
+    x.store(mut text, 0)
+    y.store(mut text, 16)
+    z.store(mut text, 32)
+    // whole vectors go in and the end comes off again, so nothing is read that is half written
+    let out = std.text.Builder.with_capacity(48)
+    // letters and zero bytes are ASCII, so this cannot fail
+    out.push_utf8(text) ?? ()
+    out.truncate(44 - missing)
+    out.finish()
+}
+
+/// Writes the base58 text of 64 bytes to the start of `out` and returns its length, 64 to 88. The
+/// rest of `out` stays as it was.
+@overflow(wrap)
+pub fn encode_64(bytes: [u8; 64], mut out: [u8; 88]) -> u64 {
+    let w: [u64; 16] = [0; 16]
+    for i in 0..4 { load_words(bytes, 4 * i, mut w, 4 * i) }
+    let table = whole(TO_LIMBS)
+    let sums: [u64; 28] = [0; 28]
+    for j in 0..four_lanes(4) {
+        // the rows left out hold only zeros in these columns
+        sums[j] = sum_rows(0, 1) { i => w[i] * table[24 * i + j].to_u64() }
+        sums[4 + j] = sum_rows(0, 4) { i => w[i] * table[24 * i + 4 + j].to_u64() }
+        sums[8 + j] = sum_rows(0, 7) { i => w[i] * table[24 * i + 8 + j].to_u64() }
+        sums[12 + j] = sum_rows(0, 10) { i => w[i] * table[24 * i + 12 + j].to_u64() }
+        sums[16 + j] = sum_rows(0, 13) { i => w[i] * table[24 * i + 16 + j].to_u64() }
+        sums[20 + j] = sum_rows(0, 16) { i => w[i] * table[24 * i + 20 + j].to_u64() }
+    }
+    let limbs: [u8; 96] = [0; 96]
+    carry_limbs(sums, 24, mut limbs)
+
+    let text: [u8; 96] = [0; 96]
+    for i in 0..6 { letters(std.simd.u32x4.load(limbs, 16 * i)).store(mut text, 16 * i) }
+    if bytes[0] == 0 { return copy_text(bytes, text, mut out) }
+    let missing = missing_letter(std.bytes.load_u32_le(limbs, 8))
+    let here = std.simd.u8x16.load(MOVE_DOWN, 24 + missing)
+    let next = std.simd.u8x16.load(MOVE_DOWN, 8 + missing)
+    for i in 0..5 {
+        let v = std.simd.u8x16.load(text, 16 * i).swizzle(here) | std.simd.u8x16.load(text, 16 * i + 16).swizzle(next)
+        v.store(mut out, 16 * i)
+    }
+    let end: [u8; 16] = [0; 16]
+    std.simd.u8x16.load(text, 80).swizzle(here).store(mut end, 0)
+    let kept: u64 = if missing == 0 { 0 } else { out[87].to_u64() << 56 }
+    std.bytes.store_u64_le_slice(mut out, 80, std.bytes.load_u64_le(end, 0) | kept)
+    88 - missing
+}
+
+/// Copies the text of a number that starts with zero bytes: `text` holds all its digits, with too
+/// many leading '1's, and there must be exactly one per leading zero byte.
+@inline(never)
+priv fn copy_text(bytes: [u8], text: [u8], mut out: [u8]) -> u64 {
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    let ones: u64 = 0
+    while ones < text.len() && text[ones] == '1' { ones += 1 }
+    // a number has at least as many leading zeros in base 58 at this width as it has zero bytes
+    std.slice.copy_bytes(mut out, text[ones - zeros..text.len()])
+}
+
+/// Which sets of high halves a low half of a letter can go with, and which set each high half is.
+/// A byte is in the alphabet only if the two agree.
+const LOW_SETS: [u8; 16] = [4, 15, 15, 15, 15, 15, 15, 15, 15, 13, 14, 10, 2, 10, 10, 8]
+const HIGH_SET: [u8; 16] = [0, 0, 0, 1, 2, 4, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// 0 to 15, to move letters along a vector.
+const COUNT_UP: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// What to add to a letter to get its digit, by its high half. The alphabet skips I, O and l. The
+/// two in the middle of a high half make the digits after them one less, from `SKIP_AT` on.
+const DIGIT_GAP: [u8; 16] = [0, 0, 0, 207, 200, 198, 192, 191, 0, 0, 0, 0, 0, 0, 0, 0]
+const SKIP_AT: [u8; 16] = [255, 255, 255, 255, 'J', 255, 'm', 255, 255, 255, 255, 255, 255, 255, 255, 255]
+
+/// The values of 16 letters. The second half of the answer is zero where there is no such letter,
+/// and 255 where there is.
+@inline(always)
+@overflow(wrap)
+priv fn values(text: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let high = text >> 4
+    let sets = std.simd.u8x16.load(LOW_SETS, 0).swizzle(text & 15) & std.simd.u8x16.load(HIGH_SET, 0).swizzle(high)
+    let skipped = text >= std.simd.u8x16.load(SKIP_AT, 0).swizzle(high)
+    (text + std.simd.u8x16.load(DIGIT_GAP, 0).swizzle(high) + mask(skipped), mask(sets != 0))
+}
+
+/// 255 for true and 0 for false.
+@inline(always)
+priv fn mask(m: simd<bool, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.select(m, std.simd.u8x16.splat(255), std.simd.u8x16.splat(0))
+}
+
+/// Sixteen digits as four limbs, written to `limbs[at..at + 4]`.
+@inline(always)
+@overflow(wrap)
+priv fn join(digits: simd<u8, 16>, mut limbs: [u32], at: u64) {
+    let first = std.simd.u8x16.from_array([58, 1, 0, 0, 58, 1, 0, 0, 58, 1, 0, 0, 58, 1, 0, 0])
+    let second = std.simd.u8x16.from_array([0, 0, 58, 1, 0, 0, 58, 1, 0, 0, 58, 1, 0, 0, 58, 1])
+    let pairs = std.simd.u8x16.udot(std.simd.u32x4.splat(0), digits, first)
+    std.simd.u8x16.udot(pairs * 3364, digits, second).store_slice(mut limbs, at)
+}
+
+/// Writes `count` 32-bit words, big-endian, whose sums still hold what must be added to the word
+/// before. Returns what is left over in front of the first one, which is zero if the number fits.
+@inline(always)
+@overflow(wrap)
+priv fn carry_words(sums: [u64], count: u64, mut bytes: [u8]) -> u64 {
+    // in pairs at the same time first: one 64-bit word each, and under 2^29 for the pair before
+    let over: u64 = 0
+    let wrapped = false
+    for k in 0..count / 2 {
+        let high = sums[2 * k] + (sums[2 * k + 1] >> 32)
+        let word = (high << 32) | (sums[2 * k + 1] & 0xffff_ffff)
+        let more: u64 = if 2 * k + 2 == count { 0 } else { (sums[2 * k + 2] + (sums[2 * k + 3] >> 32)) >> 32 }
+        let whole = word + more
+        if whole < more { wrapped = true }
+        std.bytes.store_u64_le_slice(mut bytes, 8 * k, whole.swap_bytes())
+        if k == 0 { over = high >> 32 }
+    }
+    // almost never: the addition itself went past 64 bits
+    if wrapped { return carry_words_in_a_row(sums, count, mut bytes) }
+    over
+}
+
+@cold
+@overflow(wrap)
+priv fn carry_words_in_a_row(sums: [u64], count: u64, mut bytes: [u8]) -> u64 {
+    let carry: u64 = 0
+    for k in 0..count {
+        let v = sums[count - 1 - k] + carry
+        std.bytes.store_u32_be_slice(mut bytes, 4 * (count - 1 - k), v.to_u32())
+        carry = v >> 32
+    }
+    carry
+}
+
+/// Why a text that is not an address or a signature is refused. The first bad character comes
+/// before a wrong length.
+@cold
+priv fn refusal(text: str) -> Error {
+    if text.len() > MAX_TEXT { return .TooLong }
+    for i in 0..text.len() {
+        if digit(text.byte(i)) == 255 { return .BadCharacter(i) }
+    }
+    .WrongLength
+}
+
+/// Does `text` start with one '1' for each leading zero byte?
+@inline(never)
+priv fn zeros_match(text: str, bytes: [u8]) -> bool {
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    let ones: u64 = 0
+    while ones < text.len() && text.byte(ones) == '1' { ones += 1 }
+    zeros == ones
+}
+
+/// Reads base58 text that must be exactly 32 bytes.
+@overflow(wrap)
+pub fn decode_32(text: str) -> [u8; 32] fails { Error } {
+    let t: [u8] = text
+    let n = t.len()
+    // 32 bytes take 32 to 44 letters
+    if n < 32 || n > 44 { fail refusal(text) }
+    let (a, known_a) = values(std.simd.u8x16.load(t, 0))
+    let (b, known_b) = values(std.simd.u8x16.load(t, n - 32))
+    let (c, known_c) = values(std.simd.u8x16.load(t, n - 16))
+    if ((known_a & known_b & known_c) != 255).bitmask() != 0 { fail refusal(text) }
+
+    // the last letter goes in the last place, and places before the first letter are zero
+    let limbs: [u32; 12] = [0; 12]
+    join(a.swizzle(std.simd.u8x16.load(COUNT_UP, 0) + (n - 48).to_u8()), mut limbs, 0)
+    join(b, mut limbs, 4)
+    join(c, mut limbs, 8)
+    let wide: [u64; 24] = [0; 24]
+    for i in 0..12 { wide[12 + i] = limbs[i].to_u64() }
+
+    let table = whole(TO_WORDS)
+    let sums: [u64; 16] = [0; 16]
+    for j in 0..four_lanes(8) {
+        // the rows left out hold only zeros in these columns
+        sums[j] = sum_rows(13, 18) { i => wide[i] * table[16 * i + 8 + j].to_u64() }
+        sums[4 + j] = sum_rows(13, 24) { i => wide[i] * table[16 * i + 12 + j].to_u64() }
+    }
+    let bytes: [u8; 32] = [0; 32]
+    if carry_words(sums, 8, mut bytes) != 0 { fail .WrongLength }
+    if (bytes[0] == 0 || t[0] == '1') && !zeros_match(text, bytes) { fail .WrongLength }
+    bytes
+}
+
+/// Reads base58 text that must be exactly 64 bytes.
+@overflow(wrap)
+pub fn decode_64(text: str) -> [u8; 64] fails { Error } {
+    let t: [u8] = text
+    let n = t.len()
+    // 64 bytes take 64 to 88 letters
+    if n < 64 || n > 88 { fail refusal(text) }
+    if n < 80 { return decode_64_short(text)? }
+    let digits: [u8; 96] = [0; 96]
+    let (first, known) = values(std.simd.u8x16.load(t, 0))
+    first.swizzle(std.simd.u8x16.load(COUNT_UP, 0) + (n - 96).to_u8()).store(mut digits, 0)
+    for i in 1..6 {
+        let (d, k) = values(std.simd.u8x16.load(t, n - 96 + 16 * i))
+        d.store(mut digits, 16 * i)
+        known = known & k
+    }
+    if (known != 255).bitmask() != 0 { fail refusal(text) }
+
+    let limbs: [u32; 24] = [0; 24]
+    for i in 0..6 { join(std.simd.u8x16.load(digits, 16 * i), mut limbs, 4 * i) }
+    let wide: [u64; 24] = [0; 24]
+    for i in 0..24 { wide[i] = limbs[i].to_u64() }
+
+    let table = whole(TO_WORDS)
+    let sums: [u64; 20] = [0; 20]
+    for j in 0..four_lanes(4) {
+        // the rows left out hold only zeros in these columns
+        sums[j] = sum_rows(2, 7) { i => wide[i] * table[16 * i + j].to_u64() }
+        sums[4 + j] = sum_rows(2, 13) { i => wide[i] * table[16 * i + 4 + j].to_u64() }
+        sums[8 + j] = sum_rows(2, 18) { i => wide[i] * table[16 * i + 8 + j].to_u64() }
+        sums[12 + j] = sum_rows(2, 24) { i => wide[i] * table[16 * i + 12 + j].to_u64() }
+    }
+    let bytes: [u8; 64] = [0; 64]
+    if carry_words(sums, 16, mut bytes) != 0 { fail .WrongLength }
+    if (bytes[0] == 0 || t[0] == '1') && !zeros_match(text, bytes) { fail .WrongLength }
+    bytes
+}
+
+/// Reads a signature with so many leading zeros that its text has under 80 letters.
+@cold
+priv fn decode_64_short(text: str) -> [u8; 64] fails { Error } {
+    let v = decode(text)?
+    if v.len() != 64 { fail .WrongLength }
+    let bytes: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut bytes, v)
+    bytes
 }

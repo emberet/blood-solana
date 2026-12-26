@@ -13,9 +13,7 @@ pub struct Signature { pub bytes: [u8; 64] }
 /// Solana addresses have no checksum. A mistyped or cut-off one can still be a valid address that
 /// nobody controls, so parsing one does not mean it is the right one.
 pub fn Pubkey.parse(text: str) -> Pubkey fails { base58.Error } {
-    let bytes: [u8; 32] = [0; 32]
-    base58.decode_exact(text, mut bytes)?
-    Pubkey { bytes }
+    Pubkey { bytes: base58.decode_32(text)? }
 }
 
 /// An address from a 32-byte slice, or `.None` for any other length.
@@ -27,21 +25,16 @@ pub fn Pubkey.from_slice(b: [u8]) -> Option<Pubkey> {
 }
 
 /// The base58 text of an address.
-pub fn Pubkey.to_base58(k: Pubkey) -> str { base58.encode(k.bytes) ?? "" }
+pub fn Pubkey.to_base58(k: Pubkey) -> str { base58.text_32(k.bytes) }
 
 /// Writes the base58 text into `out` and returns its length, at most 44. Nothing is allocated.
-pub fn Pubkey.write_base58(k: Pubkey, mut out: [u8; 44]) -> u64 {
-    let text = k.to_base58()
-    std.slice.copy_bytes(mut out, text)
-}
+pub fn Pubkey.write_base58(k: Pubkey, mut out: [u8; 44]) -> u64 { base58.encode_32(k.bytes, mut out) }
 
 /// Could a private key exist for this address? False for derived addresses.
 pub fn Pubkey.is_on_curve(k: Pubkey) -> bool { curve.is_on_curve(k.bytes) }
 
 pub fn Signature.parse(text: str) -> Signature fails { base58.Error } {
-    let bytes: [u8; 64] = [0; 64]
-    base58.decode_exact(text, mut bytes)?
-    Signature { bytes }
+    Signature { bytes: base58.decode_64(text)? }
 }
 
 pub fn Signature.from_slice(b: [u8]) -> Option<Signature> {
@@ -51,13 +44,14 @@ pub fn Signature.from_slice(b: [u8]) -> Option<Signature> {
     .Some(Signature { bytes })
 }
 
-pub fn Signature.to_base58(s: Signature) -> str { base58.encode(s.bytes) ?? "" }
+pub fn Signature.to_base58(s: Signature) -> str {
+    let text: [u8; 88] = [0; 88]
+    let n = base58.encode_64(s.bytes, mut text)
+    std.bytes.to_str_ascii(text[0..n]) ?? ""
+}
 
 /// Writes the base58 text into `out` and returns its length, at most 88. Nothing is allocated.
-pub fn Signature.write_base58(s: Signature, mut out: [u8; 88]) -> u64 {
-    let text = s.to_base58()
-    std.slice.copy_bytes(mut out, text)
-}
+pub fn Signature.write_base58(s: Signature, mut out: [u8; 88]) -> u64 { base58.encode_64(s.bytes, mut out) }
 
 impl std.Show for Pubkey {
     fn show(x: Pubkey, mut s: str) { s.push(x.to_base58()) }
