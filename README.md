@@ -32,8 +32,8 @@ Blood has no central registry, so point at this repository in `package.blood`. T
 
 ```blood
 deps: [
-    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.0", path: "core" }, caps: [] }
-    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.1", path: "core" }, caps: [] }
+    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
@@ -58,7 +58,7 @@ To fit more accounts, read a lookup table with `solana.LookupTable.parse` and bu
 
 ## Read trades
 
-One record for every venue: pump.fun, PumpSwap, Raydium (AMM v4, CPMM, CLMM and LaunchLab) and Jupiter. It has the pool, the trader, both tokens with exact amounts, the fees the venue states, the slot and the signature.
+One record for every venue: pump.fun, PumpSwap, Raydium (AMM v4, CPMM, CLMM and LaunchLab) and Jupiter. It has the pool, the trader, both tokens with exact amounts, the fees, the slot and the signature.
 
 ```blood
 fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
@@ -71,6 +71,7 @@ fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs {
 - **A route counts once**, from its first token to its last, for Jupiter and for PumpSwap's `multi_hop_swap`. Other apps' routes are listed as the separate trades they make.
 - **Amounts are what the trader paid and got**, all fees included. They come from the token transfers that ran, not from what a venue says.
 - **A trade that cannot be read for sure is left out.** So an empty list can also mean a kind of trade this library does not know.
+- **Fees are what the venue states, and what a token kept for itself.** Some Token-2022 tokens keep a part of every transfer. That part is listed as `.Token`, for the trader's two tokens, if the balances can tell how much it was.
 - An empty fee list does not mean free: AMM v4 and CLMM do not state their pool fee.
 
 To read a saved reply without a network, use `solana.rpc.read_receipt` and `solana.Receipt.trades`.
@@ -165,7 +166,7 @@ Middle times in nanoseconds on an Apple M4, one thread, on real mainnet data. Ev
 | **Is an address on the curve?** | 48,506 | 466 (solana-address) | **104 times slower** |
 | **Find a token account's address** | 97,923 | 1,110 (solana-address) | **88 times slower** |
 
-These were measured for 0.2.0, and 0.3.0 is as fast. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
+These were measured for 0.2.0. 0.3.0 is as fast, and 0.3.1 did not change any of this code. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
 
 ## How it was checked
 
@@ -175,6 +176,7 @@ These were measured for 0.2.0, and 0.3.0 is as fast. If you derive many addresse
 - **Damaged transactions:** two runs of 20,000. The two never disagreed on contents, and this library never accepted one that solders refused. It refuses about 10% that solders accepts, nearly all for leftover bytes.
 
 - **Trades:** 785 in 1,920 mainnet transactions, with [`tools/trade_check.py`](tools/trade_check.py). It replays every movement of tokens and SOL, proves the replay against the balances the chain recorded, and then finds each trade in it. 222 of them, at least 20 for each venue, are in [`testdata/trades`](testdata/trades/) for the tests.
+- **The same 222 trades against [Helius](https://www.helius.dev)**, an outside service, with [`tools/trade_indexer.py`](tools/trade_indexer.py). 217 agree: the amounts are equal, or differ by exactly the fees listed here. For 3 of those the tool adds the second part of a pump.fun buy, which Helius leaves out. The other 5 are `multi_hop_swap`s, which Helius does not list, so only the balances prove them. Helius does not confirm which pool was used or how the fees were divided.
 - **Token-2022:** 401 mainnet mints and 120 made-up mints and accounts read the same as Token-2022's own Rust code, and 564 fees come to the same.
 - **Healing streams:** 1,000 pretend chains with random drops, refusals and failed requests. Every transaction came exactly once.
 
@@ -187,6 +189,11 @@ The tests also compare built messages, lookup tables, derived addresses, token a
 - Token-2022's confidential transfers, and the scaled amounts that some tokens ask apps to show
 - Trades on other venues, such as Orca and Meteora, except inside a Jupiter route
 - Signing and sending, which are left out on purpose
+
+## Changes in 0.3.1
+
+- A trade's fees now have what a token kept for itself on every venue. Before, only CPMM and CLMM trades had it. No amount changed.
+- The trades were compared with an outside service.
 
 ## Changes in 0.3.0
 
