@@ -1,0 +1,785 @@
+/// Following Solana live over one WebSocket: accounts, logs, signatures and slots as they change.
+///
+/// Events can be missed, and nothing marks the gap. Solana sends each one once and keeps none, so
+/// whatever happens between two streams never arrives, and a server may also drop a reader that
+/// falls behind. A stream never reconnects on its own: every call fails once the connection is
+/// gone. After opening another, read the state again with `Endpoint.account`,
+/// `Endpoint.signatures_for` or `Endpoint.transaction` if a gap matters.
+///
+/// Like the rest of `solana.rpc` it only reads. Provide `solana.rpc.Host` in a program, which also
+/// makes streams prefer IPv4.
+namespace solana.rpc
+
+/// With no word from the server for this long, a stream asks for a sign of life. After as long
+/// again it gives up. Any byte is a word, so a large message may take as long as it needs. Only time
+/// spent waiting in a stream call counts.
+priv const QUIET_NS: u64 = 60_000_000_000
+
+/// The least time `next` listens, so that a loop that is late still hears the server.
+priv const LEAST_WAIT_NS: u64 = 1_000_000
+
+/// Longest wait for the server's goodbye.
+priv const CLOSE_MS: u64 = 1_000
+
+/// The most events a stream holds while it waits for an answer.
+priv const MAX_QUEUED: u64 = 10_000
+
+/// The fewest bytes a message must have for each log line in it. Solana's shortest line is
+/// `Program log: `, which takes 16 with its quotes and comma. Every line takes 24 bytes of memory or
+/// more, so without this a message of empty lines would take 20 times its own size.
+priv const LEAST_LINE: u64 = 16
+
+/// This many log lines are fine at any length.
+priv const FREE_LINES: u64 = 1_000
+
+@derive(Copy)
+pub struct StreamOptions {
+    /// Longest wait for the connection to open, and for the answer to each request. Looking up the
+    /// server's name comes on top.
+    pub timeout_ms: u64 = 10_000
+    /// The largest message to accept, and the most to hold in unread events. The default fits the
+    /// largest account Solana allows, 10 MiB, in base64.
+    ///
+    /// A hostile server can make a stream use up to about eight times this much memory at once, or
+    /// 2 MiB if that is more. On macOS the whole process can still grow to about 60 times this,
+    /// because the system keeps large blocks after they are freed. With a limit of 1 MiB it does not,
+    /// and that fits everything but accounts of more than 750 KB.
+    pub max_message_bytes: u64 = 16_777_216
+    /// Allows plain `ws://` and private addresses, for a validator on your own machine. It listens
+    /// for streams one port above its RPC port: `ws://127.0.0.1:8900`.
+    pub local: bool = false
+}
+
+/// Why a stream call failed. The stream still works after `.Refused`, and after a `.BadReply` from
+/// `next`. After anything else it has ended: close it and open another. `Stream.is_open` says which.
+pub enum StreamError {
+    /// The connection could not be opened, or it broke.
+    Broken { error: http.WsConnError }
+    /// The server ended the connection. `code` is WebSocket's number for why, if it gave one.
+    Closed { code: Option<u16>, reason: str }
+    /// Not one byte came for two minutes of waiting, not even the answer to a ping.
+    Silent
+    /// The server did not answer a request in time.
+    Unanswered
+    /// More events came before an answer than a stream may hold.
+    QueueFull
+    /// The stream had already ended.
+    Ended
+    /// The server understood the request and refused it.
+    Refused { code: i64, message: str }
+    /// The server sent something the RPC documentation does not describe.
+    BadReply { detail: str }
+}
+
+impl std.Show for StreamError {
+    fn show(x: StreamError, mut s: str) {
+        match x {
+            .Broken(e) => show_broken(e, mut s)
+            .Closed { code: .Some(code), reason } => {
+                s.push("the server closed the stream ($code)")
+                if !reason.is_empty() { s.push(": $reason") }
+            }
+            .Closed { .. } => s.push("the server closed the stream without a reason")
+            .Silent => s.push("the server went silent")
+            .Unanswered => s.push("the server did not answer in time")
+            .QueueFull => s.push("too many events came before the server's answer")
+            .Ended => s.push("this stream has already ended")
+            .Refused { code, message } => s.push("the server refused: $message ($code)")
+            .BadReply(d) => s.push("unexpected message: $d")
+        }
+    }
+}
+
+/// Leaves out the address, because a provider's URL often has a secret key in it.
+priv fn show_broken(e: http.WsConnError, mut s: str) {
+    match e {
+        .Protocol(.BadUrl { url }) | .Transport(.BadUrl { url }) => {
+            let right = wants_tls(url).is_some() && (try std.url.parse_view(url)).is_ok()
+            s.push(if right { "the address has a host, port or user name that a stream cannot use" } else { "the address is not a wss:// or https:// URL" })
+        }
+        .Protocol(.TooLarge { max, .. }) => s.push("a message is over the limit of $max bytes")
+        .Transport(.Insecure { .. }) => s.push("plain ws:// needs the `local` option")
+        .Protocol(.BadUpgrade { status, .. }) if status != 0 => {
+            s.push("the server answered HTTP $status instead of opening a stream")
+        }
+        _ => e.show(mut s)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Topic { Account, Logs, Signature, Slot }
+
+/// One thing a stream follows. Keep it to tell events apart or to stop.
+@derive(Copy, Eq)
+pub struct Subscription {
+    /// The server's number for it, which means nothing on another connection. A server can give the
+    /// number of something that has ended to the next one.
+    priv id: u64
+    priv topic: Topic
+    /// The number of the request that started it, which is never used again.
+    priv request: u64 = 0
+    /// The SHA-256 of what was asked, to notice a server that gives two things one number.
+    priv question: [u8; 32] = [0; 32]
+}
+
+@derive(Eq)
+pub struct Event {
+    pub subscription: Subscription
+    /// The slot it happened in. Before `.Finalized` the chain can switch to a fork, so this can go
+    /// back and an event can turn out not to have happened.
+    pub slot: u64
+    pub what: Update
+}
+
+@derive(Eq)
+pub enum Update {
+    /// The whole account as it is now. A closed account has 0 lamports and no data.
+    Account(Account)
+    /// A transaction that mentions the address, landed or failed.
+    Logs(TransactionLogs)
+    /// The signature reached the commitment, and this subscription has ended. A failed transaction
+    /// paid its fee, but its instructions were undone.
+    Signature { failed: bool }
+    /// The server started on this slot, which builds on `parent`. `root` can no longer be undone.
+    Slot { parent: u64, root: u64 }
+}
+
+@derive(Eq)
+pub struct TransactionLogs {
+    pub signature: solana.Signature
+    /// It landed and paid its fee, but its instructions were undone.
+    pub failed: bool
+    pub lines: Vec<str>
+}
+
+/// The line Solana writes when it cuts a transaction's logs, by default at 10,000 bytes.
+priv const CUT: str = "Log truncated"
+
+/// Whether Solana left out some of the logs. Trades can be missing then.
+pub fn TransactionLogs.is_cut(t: TransactionLogs) -> bool { t.lines.contains(CUT) }
+
+/// The pump.fun trades in a transaction, in order. None if it failed, because then none happened.
+///
+/// Any program can log the bytes of a trade. These are only the ones that pump.fun's own program
+/// logged, which the lines around them show.
+pub fn TransactionLogs.pump_trades(t: TransactionLogs) -> Vec<solana.pump.TradeEvent> {
+    let out: Vec<solana.pump.TradeEvent> = []
+    if t.failed { return out }
+    let pump = "${solana.ids.PUMP_FUN}"
+    // for each program that is running, outermost first: is it pump.fun?
+    let running: Vec<bool> = []
+    for line in t.lines {
+        // short lines can still follow a cut, but the start or end of a program may be missing
+        if line == CUT { break }
+        if running.len() > 0 && running[running.len() - 1] {
+            if solana.pump.TradeEvent.from_log(line) is .Some(trade) {
+                out.push(trade)
+                continue
+            }
+        }
+        match read_step(line) {
+            .Starts(program) => running.push(program == pump)
+            .Ends => running.truncate(running.len().saturating_sub(1))
+            .Neither => ()
+        }
+    }
+    out
+}
+
+priv enum Step { Starts { program: str }, Ends, Neither }
+
+/// `Program <address> invoke [2]`, `Program <address> success` or `Program <address> failed: ...`.
+/// What a program itself logs starts with `Program log:` or `Program data:`, so it cannot fake one.
+priv fn read_step(line: str) -> Step {
+    if !line.starts_with("Program ") { return .Neither }
+    let rest: view str = line[8..]
+    let end = rest.find(" ") ?? return .Neither
+    let program: view str = rest[..end]
+    if program.is_empty() || program.ends_with(":") { return .Neither }
+    let what: view str = rest[end + 1..]
+    if what.starts_with("invoke [") {
+        .Starts(program.to_owned())
+    } else if what == "success" || what.starts_with("failed: ") {
+        .Ends
+    } else {
+        .Neither
+    }
+}
+
+/// An open connection. End it with `close`.
+pub struct Stream {
+    /// The connection, or nothing once the stream has ended. It goes at once, because it can hold
+    /// most of two messages that will never be whole.
+    priv conn: Vec<http.WsConn>
+    priv commitment: Commitment
+    priv timeout_ms: u64
+    priv max_queued_bytes: u64
+    priv next_id: u64
+    /// What the server still sends events about, oldest first. No two have the same number.
+    priv active: Vec<Subscription>
+    /// Signatures that have ended, but whose report is still in the queue.
+    priv reported: Vec<Reported>
+    /// Events that came while waiting for an answer.
+    priv queue: std.VecDeque<Early>
+    priv queued_bytes: u64
+    /// How many events have left the queue.
+    priv taken: u64
+    /// How long calls have waited since the server last sent anything.
+    priv quiet_ns: u64
+    /// Whether a ping is waiting for its answer.
+    priv pinged: bool
+}
+
+/// An event that came before the answer to a request.
+priv struct Early {
+    /// As the server sent it.
+    text: str
+    /// The number of that request.
+    during: u64
+}
+
+/// A signature's report in the queue. The server forgot the signature as it sent this, and can have
+/// given its number to something else since.
+priv struct Reported {
+    event: Event
+    /// How many events were in the queue before it, from the first there ever was.
+    place: u64
+    /// Whether the caller still wants it.
+    wanted: bool
+}
+
+/// What a stream needs once it is open.
+pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+/// Connects to a server. An `https://` address is opened as `wss://`, which is where Solana's public
+/// servers and most providers have their streams. The endpoint's commitment is used for accounts
+/// and logs.
+pub fn Stream.open(e: Endpoint, options: StreamOptions) -> Stream needs { Sockets, std.sys.TlsRoots, http.HostLookup } fails { StreamError } {
+    let dial = http.WsDialConfig {
+        allow_insecure: options.local
+        allow_private_ips: options.local
+        connect_timeout_ms: options.timeout_ms
+        client: http.WsClientConfig {
+            max_frame_bytes: options.max_message_bytes
+            max_message_bytes: options.max_message_bytes
+        }
+    }
+    let conn = http.WsConn.connect(stream_url(e.url), [], .None, dial) catch {
+        error => fail StreamError.Broken { error }
+    }
+    let held = Vec.new_linear<http.WsConn>()
+    held.push_linear(move conn)
+    Stream {
+        conn: held
+        commitment: e.commitment
+        timeout_ms: options.timeout_ms
+        max_queued_bytes: options.max_message_bytes
+        next_id: 1
+        active: []
+        reported: []
+        queue: std.VecDeque.new()
+        queued_bytes: 0
+        taken: 0
+        quiet_ns: 0
+        pinged: false
+    }
+}
+
+/// The same address for a stream. `http.parse_url` reads it, as it does for ordinary calls, so an
+/// address that works for those works here too. What it cannot read is left for `http.WsConn` to
+/// refuse.
+priv fn stream_url(url: str) -> str {
+    let .Some(tls) = wants_tls(url) else { return url.clone() }
+    let web = if tls { "https" } else { "http" }
+    let u = http.parse_url("$web${url[url.find("://") ?? 0..]}") catch { http.BadUrl { .. } => return url.clone() }
+    let scheme = if tls { "wss" } else { "ws" }
+    "$scheme://${u.host}:${u.port}${u.target}"
+}
+
+/// Whether an address asks for TLS, or `.None` if it is not for the web. Capitals mean the same.
+priv fn wants_tls(url: str) -> Option<bool> {
+    let end = url.find("://") ?? return .None
+    match std.text.lower(url[..end]) {
+        "https" | "wss" => .Some(true)
+        "http" | "ws" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Whether the stream can still be used. It learns that the connection is gone only by using it.
+pub fn Stream.is_open(s: Stream) -> bool { !s.conn.is_empty() }
+
+/// Drops the connection without a goodbye. Events that came before stay in the queue.
+priv fn Stream.end(mut s: Stream) needs { Sockets } {
+    if (try s.conn.pop_linear()) is .Ok(conn) { conn.abort() }
+}
+
+/// Follows an account. Every change to its lamports, data or owner is an event, starting with the
+/// next one: read what it is now with `Endpoint.account`, after subscribing.
+///
+/// This and the other subscribe calls wait for the server's answer, and keep events that come
+/// meanwhile for `next`. Asking for the same thing twice can give the same subscription, and then
+/// one `unsubscribe` stops both.
+pub fn Stream.subscribe_account(mut s: Stream, address: solana.Pubkey) -> Subscription needs { Sockets } fails { StreamError } {
+    let level = commitment_name(s.commitment)
+    s.subscribe(.Account, "[\"$address\",{\"encoding\":\"base64\",\"commitment\":\"$level\"}]")?
+}
+
+/// Follows every transaction that mentions an address, with its logs. A program's address gives
+/// everything that calls it, which can be hundreds of transactions a second.
+pub fn Stream.subscribe_logs(mut s: Stream, mentions: solana.Pubkey) -> Subscription needs { Sockets } fails { StreamError } {
+    let level = commitment_name(s.commitment)
+    s.subscribe(.Logs, "[{\"mentions\":[\"$mentions\"]},{\"commitment\":\"$level\"}]")?
+}
+
+/// Waits for one transaction to be settled enough. There is a single event, and then the
+/// subscription ends by itself. There is none for a transaction that never lands or that landed
+/// more than a few minutes ago, and there may be none for the second of two equal questions. So give
+/// `next` a deadline and then ask `Endpoint.transaction`.
+pub fn Stream.subscribe_signature(mut s: Stream, signature: solana.Signature, reaches: Commitment) -> Subscription needs { Sockets } fails { StreamError } {
+    let level = commitment_name(reaches)
+    s.subscribe(.Signature, "[\"$signature\",{\"commitment\":\"$level\"}]")?
+}
+
+/// Follows the slots the server works on, a few a second. They are not settled.
+pub fn Stream.subscribe_slots(mut s: Stream) -> Subscription needs { Sockets } fails { StreamError } {
+    s.subscribe(.Slot, "[]")?
+}
+
+/// The next event, or `.None` when `deadline` comes first. `deadline` is a time on
+/// `std.sys.Clock.now()`, such as `http.read_deadline(std.sys.Clock.now(), 5_000)` for five seconds
+/// from now.
+///
+/// Call it often enough to keep up: servers drop slow readers. It also answers the server's pings,
+/// which can take a few seconds past the deadline on a stuck network, and notices when a server
+/// has gone silent.
+pub fn Stream.next(mut s: Stream, deadline: u64) -> Option<Event> needs { Sockets } fails { StreamError } {
+    while s.queue.pop_front() is .Some(early) {
+        s.queued_bytes -= early.text.len()
+        if s.early_event(early)? is .Some(event) { return .Some(event) }
+    }
+    let least = std.sys.Clock.now().saturating_add(LEAST_WAIT_NS)
+    let until = std.num.max(deadline, least)
+    while s.receive(until)? is .Some(text) {
+        if s.event_in(text, s.next_id)? is .Some(event) { return .Some(event) }
+    }
+    .None
+}
+
+/// Stops following something. `next` gives no event of it from here on, not even one that already
+/// came. Subscribing to the same thing again starts afresh. The server is not asked if it has ended,
+/// as a signature has once its report came, read or not.
+pub fn Stream.unsubscribe(mut s: Stream, subscription: Subscription) needs { Sockets } fails { StreamError } {
+    for i in 0..s.reported.len() {
+        if s.reported[i].event.subscription == subscription { s.reported[i].wanted = false }
+    }
+    if !s.forget(subscription) { return }
+    let answer = s.ask(subscription.topic, "Unsubscribe", "[${subscription.id}]")?
+    let stopped = read_flag(answer) catch {
+        // the server forgets a signature as it reports it, which can cross with this request
+        Error.Refused { .. } if subscription.topic is .Signature => true
+        e => fail s.unusable(move e)
+    }
+    if !stopped { fail s.unusable(.BadReply("the server did not stop a subscription")) }
+}
+
+/// Says goodbye and closes the connection. Takes up to a second.
+pub fn Stream.close(move s: Stream) needs { Sockets } {
+    let Stream { conn, .. } = move s
+    conn.drain_with() { move c => c.close(http.WsClose.normal(), CLOSE_MS) }
+}
+
+// ---- requests ----
+
+/// `rpc.blood` has the same words, but only for its own file.
+priv fn commitment_name(c: Commitment) -> str {
+    match c {
+        .Processed => "processed"
+        .Confirmed => "confirmed"
+        .Finalized => "finalized"
+    }
+}
+
+/// `accountSubscribe`, `accountUnsubscribe` and `accountNotification` differ only in the end.
+priv fn topic_name(t: Topic) -> str {
+    match t {
+        .Account => "account"
+        .Logs => "logs"
+        .Signature => "signature"
+        .Slot => "slot"
+    }
+}
+
+priv fn Stream.subscribe(mut s: Stream, topic: Topic, params: str) -> Subscription needs { Sockets } fails { StreamError } {
+    let request = s.next_id
+    let answer = s.ask(topic, "Subscribe", params)?
+    let id = read_number(answer) catch { e => fail s.unusable(move e) }
+    let question = std.crypto.sha256(params)
+    if subscription_with(id, s.active) is .Some(old) {
+        if old.topic != topic || old.question != question {
+            fail s.unusable(.BadReply("one number for two subscriptions"))
+        }
+        return old
+    }
+    let new = Subscription { id, topic, request, question }
+    s.active.push(new)
+    if topic is .Signature { s.find_report(new) }
+    new
+}
+
+/// What to fail with when an answer is no use. A refusal changed nothing, so the stream goes on.
+/// Anything else ends it: the server may now be sending something that nobody can name or stop.
+priv fn Stream.unusable(mut s: Stream, move e: Error) -> StreamError needs { Sockets } {
+    if !(e is .Refused { .. }) { s.end() }
+    as_stream_error(move e)
+}
+
+/// Whether it was there.
+priv fn Stream.forget(mut s: Stream, subscription: Subscription) -> bool {
+    let before = s.active.len()
+    s.active.retain { a => a != subscription }
+    s.active.len() < before
+}
+
+/// Ends a signature whose report is at this place in the queue.
+priv fn Stream.note_report(mut s: Stream, move event: Event, place: u64) {
+    let _ = s.forget(event.subscription)
+    s.reported.push(Reported { event, place, wanted: true })
+}
+
+/// A report can also come before the answer that gives the signature its number.
+priv fn Stream.find_report(mut s: Stream, signature: Subscription) {
+    for i in 0..s.queue.len() {
+        let .Some(early) = s.queue.get(i) else { return }
+        let place = s.taken + i
+        let known = s.reported.any { r => r.place == place }
+        if known || early.during != signature.request { continue }
+        if (try read_event(early.text, [signature])) is .Ok(.Some(event)) {
+            s.note_report(event, place)
+            return
+        }
+    }
+}
+
+/// Sends one request and returns the whole answer. `params` is JSON made in this file from
+/// addresses, signatures and numbers, so it never needs escaping.
+///
+/// If it leaves without the answer the stream is over, because a late one would match nothing.
+priv fn Stream.ask(mut s: Stream, topic: Topic, verb: str, params: str) -> str needs { Sockets } fails { StreamError } {
+    if !s.is_open() { fail .Ended }
+    let id = s.next_id
+    s.next_id += 1
+    let until = http.read_deadline(std.sys.Clock.now(), s.timeout_ms)
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"${topic_name(topic)}$verb\",\"params\":$params}"
+    s.conn[0].send_text(request, until) catch {
+        error => {
+            s.end()
+            fail StreamError.Broken { error }
+        }
+    }
+    s.answer_to(id, until) catch {
+        e => {
+            s.end()
+            fail e
+        }
+    }
+}
+
+priv fn Stream.answer_to(mut s: Stream, id: u64, until: u64) -> str needs { Sockets } fails { StreamError } {
+    while s.receive(until)? is .Some(text) {
+        match sort_message(text)? {
+            .Notice => {
+                if s.queue.len() >= MAX_QUEUED || text.len() > s.max_queued_bytes - s.queued_bytes {
+                    fail .QueueFull
+                }
+                if is_report(text) && (try read_event(text, s.active)) is .Ok(.Some(event)) {
+                    s.note_report(event, s.taken + s.queue.len())
+                }
+                s.queued_bytes += text.len()
+                s.queue.push_back(Early { text, during: id })
+            }
+            .Answer(to) => {
+                // a server that could not read the request refuses it without its id
+                let ours = to == .Some(id) || (to.is_none() && refusal(text).is_some())
+                if !ours { fail .BadReply("an answer to something else") }
+                return text
+            }
+        }
+    }
+    fail .Unanswered
+}
+
+/// The next text message, or `.None` at `until`. Pings are answered by `http.WsConn`.
+priv fn Stream.receive(mut s: Stream, until: u64) -> Option<str> needs { Sockets } fails { StreamError } {
+    if !s.is_open() { fail .Ended }
+    loop {
+        let start = std.sys.Clock.now()
+        if start >= until { return .None }
+        let quiet_end = start.saturating_add(QUIET_NS.saturating_sub(s.quiet_ns))
+        let last_byte: u64 = 0
+        let got = provide { LastByte.Memory, NotesBytes } {
+            let got = try s.conn[0].next_event(std.num.min(until, quiet_end))
+            last_byte = LastByte.at()
+            got
+        }
+        match move got {
+            .Err(.Transport(.Timeout)) if !(s.conn[0].phase() is .Closed) => {
+                let now = std.sys.Clock.now()
+                if last_byte == 0 {
+                    s.quiet_ns += now - start
+                } else {
+                    // part of a message came
+                    s.quiet_ns = now - last_byte
+                    s.pinged = false
+                }
+                if s.quiet_ns >= QUIET_NS { s.check_alive()? }
+            }
+            .Err(error) => {
+                s.end()
+                fail StreamError.Broken { error }
+            }
+            .Ok(.None) => {
+                s.end()
+                fail .Ended
+            }
+            .Ok(.Some(event)) => {
+                s.quiet_ns = 0
+                s.pinged = false
+                match move event {
+                    .Message(.Text(text)) => return .Some(text)
+                    .Message(.Binary(_)) => fail .BadReply("a message that is not text")
+                    .Closed(how) => {
+                        s.end()
+                        fail closed_by(how)
+                    }
+                    .Opened { .. } | .Ping(_) | .Pong(_) => ()
+                }
+            }
+        }
+    }
+}
+
+/// After a quiet minute: asks for an answer, or gives up if the last ping got none.
+priv fn Stream.check_alive(mut s: Stream) needs { Sockets } fails { StreamError } {
+    if s.pinged {
+        s.end()
+        fail .Silent
+    }
+    s.quiet_ns = 0
+    s.pinged = true
+    s.conn[0].send_ping([], http.read_deadline(std.sys.Clock.now(), s.timeout_ms)) catch {
+        error => {
+            s.end()
+            fail StreamError.Broken { error }
+        }
+    }
+}
+
+/// When the server's last byte came, or 0 if none has. `http.WsConn` tells only of whole messages.
+priv shareable service LastByte {
+    fn note(at: u64)
+    fn at() -> u64
+}
+
+priv layer LastByte.Memory: LastByte {
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn note(at: u64) { std.sync.Atomic.store(last, at, .Relaxed) }
+    fn at() -> u64 { std.sync.Atomic.load(last, .Relaxed) }
+}
+
+/// The same network, with a note of each time it brings something.
+priv layer NotesBytes: std.sys.Net needs { std.sys.Net, std.sys.Clock, LastByte } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if n > 0 { LastByte.note(std.sys.Clock.now()) }
+        n
+    }
+    ..
+}
+
+priv fn closed_by(how: http.WsClosed) -> StreamError {
+    match how {
+        .Clean(.Status { code, reason }) => .Closed { code: .Some(code), reason: reason.clone() }
+        .Clean(.NoStatus) | .Abnormal => .Closed { code: .None, reason: "" }
+    }
+}
+
+// ---- messages ----
+
+@derive(Copy)
+priv enum Message {
+    Notice
+    Answer { to: Option<u64> }
+}
+
+priv fn sort_message(text: str) -> Message fails { StreamError } {
+    read_message(text) catch {
+        std.json.Bad { at, expected, .. } => fail StreamError.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+/// Checks that all of it is one JSON value, because the reading after this stops once it has what
+/// it needs.
+priv fn read_message(text: str) -> Message fails { StreamError, std.json.Bad } {
+    let end = std.json.Cursor.new(text)
+    end.skip_value()?
+    if !end.at_end() { fail .BadReply("something after the end of the JSON") }
+    let c = std.json.Cursor.new(text)
+    if c.opt_field("method")?.is_some() { .Notice } else { .Answer(c.opt_u64("id")?) }
+}
+
+/// Whether an event says what became of a signature. Other events need not be read until later.
+priv fn is_report(text: str) -> bool {
+    (try std.json.Cursor.new(text).opt_str("method")) is .Ok(.Some(name)) && name == "signatureNotification"
+}
+
+/// The event in a message that has just left the queue, or `.None` if it is about something no
+/// longer followed.
+priv fn Stream.early_event(mut s: Stream, early: Early) -> Option<Event> fails { StreamError } {
+    let place = s.taken
+    s.taken += 1
+    let .Some(i) = s.reported.find_index { r => r.place == place } else {
+        return s.event_in(early.text, early.during)?
+    }
+    let report = s.reported.remove(i) catch { NotFound {} => return .None }
+    if report.wanted { .Some(report.event) } else { .None }
+}
+
+/// The event in a message, or `.None` if it is about something no longer followed. `during` is the
+/// number of the newest request when it came.
+priv fn Stream.event_in(mut s: Stream, text: str, during: u64) -> Option<Event> fails { StreamError } {
+    if sort_message(text)? is .Answer { .. } {
+        if refusal(text) is .Some(r) { fail as_stream_error(move r) }
+        fail .BadReply("an answer to nothing")
+    }
+    // what started later cannot have caused it, even if the server gave it the same number
+    let followed = s.active.len()
+    while followed > 0 && s.active[followed - 1].request > during { followed -= 1 }
+    let found = read_event(text, s.active[..followed]) catch { e => fail as_stream_error(move e) }
+    // the server forgets a signature after its one event
+    if found is .Some(event) && event.what is .Signature { .. } {
+        let _ = s.forget(event.subscription)
+    }
+    found
+}
+
+priv fn as_stream_error(move e: Error) -> StreamError {
+    match move e {
+        .Refused { code, message } => .Refused { code, message }
+        .BadReply(detail) => .BadReply { detail }
+        .Http(error) => .BadReply { detail: error.describe() }
+    }
+}
+
+priv fn read_event(text: str, active: [Subscription]) -> Option<Event> fails { Error } {
+    parse_event(text, active) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn parse_event(text: str, active: [Subscription]) -> Option<Event> fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let params = c.field("params")?
+    let id = params.field("subscription")?.as_u64()?
+    let .Some(subscription) = subscription_with(id, active) else { return .None }
+    let topic = subscription.topic
+    if c.field("method")?.as_str()? != "${topic_name(topic)}Notification" {
+        fail Error.BadReply("an event of the wrong kind")
+    }
+    let result = params.field("result")?
+    if topic is .Slot {
+        let slot = result.field("slot")?.as_u64()?
+        let what = Update.Slot { parent: result.field("parent")?.as_u64()?, root: result.field("root")?.as_u64()? }
+        return .Some(Event { subscription, slot, what })
+    }
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let value = result.field("value")?
+    let what = match topic {
+        .Account => Update.Account(as_changed(value)?)
+        .Logs => Update.Logs(as_logs(value, std.num.max(text.len() / LEAST_LINE, FREE_LINES))?)
+        _ => Update.Signature { failed: !(value.field("err")?.kind()? is .Null) }
+    }
+    .Some(Event { subscription, slot, what })
+}
+
+priv fn subscription_with(id: u64, active: [Subscription]) -> Option<Subscription> {
+    for a in active {
+        if a.id == id { return .Some(a) }
+    }
+    .None
+}
+
+/// The account in an event. `as_account` takes the text of the data as it stands, but JSON may write
+/// its `/` as `\/`.
+priv fn as_changed(c: std.json.Cursor) -> Account fails { Error, std.json.Bad } {
+    if c.kind()? is .Null { fail Error.BadReply("a change to no account") }
+    let lamports = c.field("lamports")?.as_u64()?
+    let owner = as_key(c.field("owner")?)?
+    let data = as_bytes(c.field("data")?.index(0)?)?
+    let executable = c.field("executable")?.as_bool()?
+    Account { lamports, owner, data, executable }
+}
+
+/// Base64 text. It is copied only if something in it is escaped.
+priv fn as_bytes(c: std.json.Cursor) -> Vec<u8> fails { Error, std.json.Bad } {
+    let raw = c.as_str_raw()?
+    if std.bytes.find_byte_opt(raw, '\\').is_none() { return from_base64(raw)? }
+    from_base64(c.as_str()?)?
+}
+
+priv fn from_base64(text: [u8]) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.BadReply("data is not base64") }
+}
+
+/// Refuses more than `most` lines, which is at least `FREE_LINES`.
+priv fn as_logs(c: std.json.Cursor, most: u64) -> TransactionLogs fails { Error, std.json.Bad } {
+    let signature = solana.Signature.parse(c.field("signature")?.as_str()?) catch {
+        _ => fail Error.BadReply("a signature is not 64 bytes of base58")
+    }
+    let failed = !(c.field("err")?.kind()? is .Null)
+    let lines: Vec<str> = []
+    if c.opt_field("logs")? is .Some(found) {
+        let list = found
+        loop {
+            if lines.len() == FREE_LINES {
+                let total = FREE_LINES + count_items(list)?
+                if total > most { fail Error.BadReply("too many log lines for its size") }
+                // one block for all, because growing in steps needs a second one to copy from. A
+                // power of two, because the system can then use it again for the next message.
+                let room: u64 = 1_024
+                while room < total { room *= 2 }
+                lines.reserve(room - FREE_LINES)
+            }
+            let .Some(line) = list.next_elem()? else { break }
+            lines.push(line.as_str()?)
+        }
+    }
+    TransactionLogs { signature, failed, lines }
+}
+
+/// How many items of a list are still to come.
+priv fn count_items(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let list = c
+    let n: u64 = 0
+    while list.next_elem()?.is_some() { n += 1 }
+    n
+}
+
+priv fn read_number(answer: str) -> u64 fails { Error } {
+    let c = result_in(answer)?
+    c.as_u64() catch { _ => fail Error.BadReply("a subscription without a number") }
+}
+
+priv fn read_flag(answer: str) -> bool fails { Error } {
+    let c = result_in(answer)?
+    c.as_bool() catch { _ => fail Error.BadReply("expected yes or no") }
+}
+
+priv fn result_in(answer: str) -> std.json.Cursor from { answer } fails { Error } {
+    result_of(answer) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
