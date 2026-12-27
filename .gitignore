@@ -11,3 +11,5 @@ node_modules/
 bench/rust/target/
 bench/js/package-lock.json
 tools/token2022/target/
+# answers from Helius, which tools/trade_indexer.py saves
+testdata/trades/helius.json
