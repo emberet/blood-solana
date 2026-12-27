@@ -1,0 +1,125 @@
+/// Small histories whose profits can be worked out by hand. `tools/profit_check.py` compares large
+/// random ones with a second program.
+namespace solana
+
+const COIN: u8 = 50
+const OTHER_COIN: u8 = 51
+priv const SOL_: Pubkey = ids.WRAPPED_SOL
+
+priv fn traded_for(token_in: Pubkey, amount_in: u64, token_out: Pubkey, amount_out: u64) -> Trade {
+    Trade { venue: .Jupiter, pool: .None, trader: addr(1), token_in, token_out, amount_in, amount_out, fees: [], slot: 1, signature: Signature { bytes: [1; 64] } }
+}
+
+/// Transaction `n`, whose trades explain all that changed.
+priv fn did(n: u8, move trades: Vec<Trade>) -> WalletActivity {
+    let changes: Vec<AccountChange> = []
+    for t in trades {
+        if t.token_in != SOL_ { changes.push(AccountChange { account: addr(2), mint: t.token_in, before: t.amount_in, after: 0 }) }
+        if t.token_out != SOL_ { changes.push(AccountChange { account: addr(2), mint: t.token_out, before: 0, after: t.amount_out }) }
+    }
+    WalletActivity { signature: Signature { bytes: [n; 64] }, slot: n.to_u64(), time: .Some(n.to_i64() * 100), trades, changes, sol_before: 0, sol_after: 0, network_fee: 5, decimals: [] }
+}
+
+/// Transaction `n`, in which this much of the coin came or left without a trade.
+priv fn moved(n: u8, before: u64, after: u64) -> WalletActivity {
+    let a = did(n, [])
+    a.changes.push(AccountChange { account: addr(2), mint: addr(COIN), before, after })
+    a
+}
+
+priv fn buys(n: u8, money: Pubkey, cost: u64, units: u64) -> WalletActivity { did(n, [traded_for(money, cost, addr(COIN), units)]) }
+priv fn sells(n: u8, units: u64, money: Pubkey, price: u64) -> WalletActivity { did(n, [traded_for(addr(COIN), units, money, price)]) }
+
+priv fn worked(history: [WalletActivity], options: ProfitOptions) -> ProfitReport fails { NotFound } { profit(history, options) ?? fail NotFound {} }
+
+test "profit: a sale takes what was bought first" {
+    // 10 for 100, 10 for 300, and then 15 sold for 600: they cost 100 and half of 300
+    let r = worked([buys(1, SOL_, 100, 10), buys(2, SOL_, 300, 10), sells(3, 15, SOL_, 600)], ProfitOptions {})?
+    assert r.tokens.len() == 1 && r.tokens[0].flags.is_empty() && r.tokens[0].held == 5 && r.network_fees == 15
+    let x = r.tokens[0].results[0]
+    assert x == MoneyResult { money: SOL_, paid: 400, got: 600, sold: 15, cost: 250, proceeds: 600, held: 5, held_cost: 150 }
+    assert x.realised() == 350
+}
+
+test "profit: at average cost, all units cost the same" {
+    let r = worked([buys(1, SOL_, 100, 10), buys(2, SOL_, 300, 10), sells(3, 15, SOL_, 200)], ProfitOptions { method: .AverageCost })?
+    let x = r.tokens[0].results[0]
+    assert x.cost == 300 && x.held_cost == 100 && x.realised() == -100
+}
+
+test "profit: a cost that does not divide is never lost" {
+    // 3 units for 100, sold one by one: 33, 33 and the 34 that is left
+    let r = worked([buys(1, SOL_, 100, 3), sells(2, 1, SOL_, 40), sells(3, 1, SOL_, 40)], ProfitOptions {})?
+    assert r.tokens[0].results[0].cost == 66 && r.tokens[0].results[0].held_cost == 34
+    let all = worked([buys(1, SOL_, 100, 3), sells(2, 1, SOL_, 40), sells(3, 1, SOL_, 40), sells(4, 1, SOL_, 40)], ProfitOptions {})?
+    assert all.tokens[0].results[0].cost == 100 && all.tokens[0].results[0].held == 0
+}
+
+test "profit: stablecoins are kept apart from SOL without a price, and counted in it with one" {
+    let history = [buys(1, ids.USDC, 50, 10), sells(2, 10, ids.USDC, 80), buys(3, SOL_, 7, 1)]
+    let apart = worked(history, ProfitOptions {})?
+    assert apart.tokens[0].results.len() == 2 && apart.tokens[0].results[0].money == SOL_ && apart.tokens[0].results[0].paid == 7
+    assert apart.tokens[0].results[1].money == ids.USDC && apart.tokens[0].results[1].realised() == 30
+    // 1 is worth 2 lamports at first, and 3 from the second transaction on
+    let prices = [SolPrice { mint: ids.USDC, from: 200, units: 1, lamports: 3 }, SolPrice { mint: ids.USDC, from: 0, units: 10, lamports: 20 }]
+    let together = worked(history, ProfitOptions { prices: prices.to_vec() })?
+    assert together.tokens[0].results.len() == 1 && together.tokens[0].results[0].cost == 100 && together.tokens[0].results[0].proceeds == 240
+    // a price from later than the trade is no use
+    let late = worked(history, ProfitOptions { prices: [SolPrice { mint: ids.USDC, from: 10_000, units: 1, lamports: 3 }] })?
+    assert late == apart
+}
+
+test "profit: what was bought with one money and sold for another is not a profit in either" {
+    let r = worked([buys(1, SOL_, 100, 10), sells(2, 10, ids.USDC, 80)], ProfitOptions {})?
+    let t = r.tokens[0]
+    assert t.results[0].sold == 0 && t.results[0].paid == 100 && t.results[1].got == 80 && t.results[1].proceeds == 0
+    assert t.flags == [ProfitFlag.SoldForOtherMoney { signature: Signature { bytes: [2; 64] }, units: 10, cost: MoneyAmount { money: SOL_, amount: 100 }, got: MoneyAmount { money: ids.USDC, amount: 80 } }]
+}
+
+test "profit: tokens that came without a trade are flagged, and their cost is not guessed" {
+    // 10 came free, 10 were bought for 100, and 15 sold for 300: the first 10 bring 200 that is no profit
+    let r = worked([moved(1, 0, 10), buys(2, SOL_, 100, 10), sells(3, 15, SOL_, 300)], ProfitOptions {})?
+    let t = r.tokens[0]
+    assert t.flags == [
+        ProfitFlag.Arrived { signature: Signature { bytes: [1; 64] }, units: 10 }
+        ProfitFlag.SoldWithoutCost { signature: Signature { bytes: [3; 64] }, units: 10, got: MoneyAmount { money: SOL_, amount: 200 } }
+    ]
+    assert t.results[0].sold == 5 && t.results[0].cost == 50 && t.results[0].proceeds == 100 && t.results[0].got == 300
+}
+
+test "profit: tokens that left take their cost with them" {
+    let r = worked([buys(1, SOL_, 100, 10), moved(2, 10, 6), sells(3, 6, SOL_, 90)], ProfitOptions {})?
+    let t = r.tokens[0]
+    assert t.flags == [ProfitFlag.Left { signature: Signature { bytes: [2; 64] }, units: 4, cost: [MoneyAmount { money: SOL_, amount: 40 }] }]
+    assert t.results[0].cost == 60 && t.results[0].realised() == 30 && t.held == 0
+    // more than there was means that the history has a hole
+    let hole = worked([buys(1, SOL_, 100, 10), sells(2, 15, SOL_, 300)], ProfitOptions {})?
+    assert hole.tokens[0].flags[0] == ProfitFlag.NotInHistory { signature: Signature { bytes: [2; 64] }, units: 5 }
+    assert hole.tokens[0].results[0].proceeds == 200
+}
+
+test "profit: a token bought with another token has no known cost" {
+    let r = worked([buys(1, SOL_, 100, 10), did(2, [traded_for(addr(COIN), 10, addr(OTHER_COIN), 4)])], ProfitOptions {})?
+    assert r.tokens[0].flags == [ProfitFlag.SoldForToken { signature: Signature { bytes: [2; 64] }, units: 10, other: addr(OTHER_COIN), cost: [MoneyAmount { money: SOL_, amount: 100 }] }]
+    assert r.tokens[0].held == 0 && r.tokens[1].held == 4 && r.tokens[1].results.is_empty()
+    assert r.tokens[1].flags == [ProfitFlag.BoughtWithToken { signature: Signature { bytes: [2; 64] }, units: 4, other: addr(COIN) }]
+}
+
+test "profit: a route through another token in one transaction is one purchase" {
+    let r = worked([did(1, [traded_for(SOL_, 100, addr(OTHER_COIN), 9), traded_for(addr(OTHER_COIN), 9, addr(COIN), 10)])], ProfitOptions {})?
+    assert r.tokens.len() == 1 && r.tokens[0].mint == addr(COIN) && r.tokens[0].results[0].paid == 100 && r.tokens[0].flags.is_empty()
+    // and one that ends in the money it started with belongs to no token
+    let round = worked([did(1, [traded_for(SOL_, 100, addr(OTHER_COIN), 9), traded_for(addr(OTHER_COIN), 9, addr(COIN), 10), traded_for(addr(COIN), 10, SOL_, 130)])], ProfitOptions {})?
+    assert round.tokens.is_empty() && round.round_trips[0].gave.amount == 100 && round.round_trips[0].got.amount == 130
+}
+
+test "profit: SOL for a stablecoin is an exchange, not a profit" {
+    let r = worked([did(1, [traded_for(SOL_, 100, ids.USDC, 20)])], ProfitOptions {})?
+    assert r.tokens.is_empty() && r.exchanges.len() == 1 && r.exchanges[0].got == MoneyAmount { money: ids.USDC, amount: 20 }
+}
+
+test "profit: amounts that cannot be added up give nothing, never a wrong sum" {
+    let most = std.u64.MAX
+    assert profit([buys(1, SOL_, most, 10), buys(2, SOL_, 1, 10)], ProfitOptions {}).is_none()
+    assert profit([buys(1, SOL_, 1, most), buys(2, SOL_, 1, 10)], ProfitOptions { method: .AverageCost }).is_none()
+}

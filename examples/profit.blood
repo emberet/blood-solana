@@ -1,0 +1,96 @@
+/// Works out what a wallet gained and lost on each token, from a history that `examples.history` saved.
+/// It uses no network.
+///
+///     blood run examples.profit.main -- PROGRESS_FILE [average] [MINT:FROM:UNITS:LAMPORTS ...]
+///
+/// Prints one line for each token and kind of money, with tabs between: the token, the money, what
+/// was paid and got in all, the units sold, their cost, what they brought, the profit, the units
+/// held and their cost. Lines that start with `flag` tell what is not in those. Every number is in
+/// smallest units. A price says that UNITS of a stablecoin are worth LAMPORTS from the Unix time FROM on.
+namespace examples.profit
+
+priv struct Problem { text: str }
+
+priv fn money(m: solana.MoneyAmount) -> str { "${m.amount} ${m.money}" }
+
+priv fn costs(list: [solana.MoneyAmount]) -> str {
+    if list.is_empty() { return "-" }
+    let out: Vec<str> = []
+    for m in list { out.push(money(m)) }
+    std.text.join(out, ",")
+}
+
+priv fn flag_text(f: solana.ProfitFlag) -> str {
+    match f {
+        .Arrived { signature, units } => "arrived\t$units\t-\t$signature"
+        .Left { signature, units, cost } => "left\t$units\t${costs(cost)}\t$signature"
+        .BoughtWithToken { signature, units, other } => "bought-with-token\t$units\t$other\t$signature"
+        .SoldForToken { signature, units, other, cost } => "sold-for-token\t$units\t$other ${costs(cost)}\t$signature"
+        .SoldWithoutCost { signature, units, got } => "sold-without-cost\t$units\t${money(got)}\t$signature"
+        .SoldForOtherMoney { signature, units, cost, got } => "sold-for-other-money\t$units\t${money(cost)} ${money(got)}\t$signature"
+        .Mixed { signature, units, came } => "mixed\t$units\t${if came { "came" } else { "went" }}\t$signature"
+        .NotInHistory { signature, units } => "not-in-history\t$units\t-\t$signature"
+    }
+}
+
+/// The report as text.
+pub fn report_text(r: solana.ProfitReport) -> str {
+    let out = ""
+    for t in r.tokens {
+        for x in t.results {
+            out.push("token\t${t.mint}\t${x.money}\t${x.paid}\t${x.got}\t${x.sold}\t${x.cost}\t${x.proceeds}\t${x.realised()}\t${x.held}\t${x.held_cost}\n")
+        }
+        for f in t.flags { out.push("flag\t${t.mint}\t${flag_text(f)}\n") }
+        out.push("held\t${t.mint}\t${t.held}\n")
+    }
+    for x in r.exchanges { out.push("exchange\t${money(x.gave)}\t${money(x.got)}\t${x.signature}\n") }
+    for x in r.round_trips { out.push("round-trip\t${money(x.gave)}\t${money(x.got)}\t${x.signature}\n") }
+    out.push("network-fees\t${r.network_fees}\n")
+    out
+}
+
+priv fn as_price(text: str) -> Option<solana.SolPrice> {
+    let parts: Vec<str> = []
+    for p in std.text.split_views(text, ":") { parts.push(p.to_owned()) }
+    if parts.len() != 4 { return .None }
+    let mint = solana.Pubkey.parse(parts[0]) catch { _ => return .None }
+    let from = std.num.parse_i64(parts[1]) catch { _ => return .None }
+    let units = std.num.parse_u64(parts[2]) catch { _ => return .None }
+    let lamports = std.num.parse_u64(parts[3]) catch { _ => return .None }
+    .Some(solana.SolPrice { mint, from, units, lamports })
+}
+
+priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = args[0]
+    let options = solana.ProfitOptions {}
+    for i in 1..args.len() {
+        if args[i] == "average" {
+            options.method = .AverageCost
+        } else {
+            options.prices.push(as_price(args[i]) ?? fail Problem { text: "${args[i]}: not a price" })
+        }
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
+    let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$path: $e" } }
+    let r = solana.profit(h.activity(), options) ?? fail Problem { text: "the amounts are too large to add up" }
+    report_text(r)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: profit PROGRESS_FILE [average] [MINT:FROM:UNITS:LAMPORTS ...]")
+        return 2
+    }
+    try {
+        let text = provide { std.sys.Host } { run(args)? }
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+        _ => 1
+    }
+}

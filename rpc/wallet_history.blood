@@ -377,7 +377,8 @@ priv struct Pair { slot: u64, first: u64, second: u64 }
 
 priv fn WalletHistory.matters(h: WalletHistory, k: u64) -> bool {
     let .Read { at } = h.entries[k].reading else { return false }
-    !h.activities[at].trades.is_empty() || !h.activities[at].changes.is_empty()
+    let a = h.activities[at]
+    !a.trades.is_empty() || !a.changes.is_empty() || a.sol_before != a.sol_after
 }
 
 /// The entries that matter, oldest first, and the first slot whose order is not known.
@@ -509,8 +510,8 @@ priv fn read_block_signatures(body: [u8]) -> Vec<solana.Signature> fails { Error
 
 // ---- results ----
 
-/// What each transaction did for the wallet, oldest first. Ones that failed or changed nothing are
-/// left out. Before the history is complete, this is what is known so far.
+/// What each transaction did for the wallet, oldest first. Ones that changed nothing are left out, and
+/// so are ones that failed, though they cost the wallet a fee. Before the history is complete, this is what is known so far.
 pub fn WalletHistory.activity(h: WalletHistory) -> Vec<solana.WalletActivity> {
     let (order, _) = h.sorted()
     let out: Vec<solana.WalletActivity> = []

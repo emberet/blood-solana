@@ -1,0 +1,380 @@
+/// What a wallet gained and lost on each token, worked out from what each transaction did for it.
+///
+/// Every number is a whole number of smallest units: lamports for SOL. Nothing is rounded but the
+/// cost of a part of a purchase, which is rounded down, and what that leaves out stays with the rest
+/// of the purchase. So costs always add up to what was paid.
+///
+/// This only does sums over trades that a wallet made. It does not know any country's tax rules.
+namespace solana
+
+/// Which tokens a sale takes, when the wallet has bought at several prices.
+@derive(Copy, Eq)
+pub enum CostMethod {
+    /// The ones it got first.
+    Fifo
+    /// All that were bought with the same money, at their average cost.
+    AverageCost
+}
+
+/// What a stablecoin is worth from a moment on: `units` of it, in its smallest unit, are worth
+/// `lamports`.
+@derive(Copy, Eq)
+pub struct SolPrice {
+    pub mint: Pubkey
+    /// Unix time in seconds.
+    pub from: i64
+    pub units: u64
+    pub lamports: u64
+}
+
+pub struct ProfitOptions {
+    pub method: CostMethod = .Fifo
+    /// Tokens that count as money beside SOL.
+    pub stablecoins: Vec<Pubkey> = [ids.USDC, ids.USDT]
+    /// Without a price, trades for a stablecoin are kept apart from those for SOL. With one, its
+    /// amounts are turned into SOL at the newest price that is not after the trade, rounded down.
+    pub prices: Vec<SolPrice> = []
+}
+
+/// A token's trades for one kind of money.
+@derive(Copy, Eq)
+pub struct MoneyResult {
+    /// `solana.ids.WRAPPED_SOL` for SOL, or a stablecoin.
+    pub money: Pubkey
+    /// All that was paid for the token, and all that was got for it, whatever became of the rest.
+    pub paid: u64
+    pub got: u64
+    /// Of what was bought with this money and sold for it: how many units, what they had cost, and
+    /// what they brought.
+    pub sold: u64
+    pub cost: u64
+    pub proceeds: u64
+    /// Of what was bought with this money and is still there: how many units, and what they had cost.
+    pub held: u64
+    pub held_cost: u64
+}
+
+/// The profit on what was sold, or the loss as a negative number. It stops at what an `i64` holds,
+/// which is far more lamports than there are.
+pub fn MoneyResult.realised(r: MoneyResult) -> i64 {
+    let most = std.i64.MAX.to_u64()
+    if r.proceeds >= r.cost { std.num.min(r.proceeds - r.cost, most).to_i64() } else { -std.num.min(r.cost - r.proceeds, most).to_i64() }
+}
+
+/// Units whose cost or price is not known in the money of the trade. They are in no `MoneyResult`,
+/// because a profit on them would be a guess.
+@derive(Eq)
+pub enum ProfitFlag {
+    /// They came without a trade that could be read. Their cost is not known.
+    Arrived { signature: Signature, units: u64 }
+    /// They left without a trade that could be read. If they had a known cost, it left with them.
+    Left { signature: Signature, units: u64, cost: Vec<MoneyAmount> }
+    /// They were bought with another token, `for`, so their cost is not known in money.
+    BoughtWithToken { signature: Signature, units: u64, other: Pubkey }
+    /// They were sold for another token. What they had cost left with them.
+    SoldForToken { signature: Signature, units: u64, other: Pubkey, cost: Vec<MoneyAmount> }
+    /// These units were sold for money, but their own cost is not known.
+    SoldWithoutCost { signature: Signature, units: u64, got: MoneyAmount }
+    /// These units were bought with one kind of money and sold for another.
+    SoldForOtherMoney { signature: Signature, units: u64, cost: MoneyAmount, got: MoneyAmount }
+    /// One transaction traded several tokens at once in a way that does not tell what each of them
+    /// cost or brought.
+    Mixed { signature: Signature, units: u64, came: bool }
+    /// More units went than the history has, so it is not complete.
+    NotInHistory { signature: Signature, units: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct MoneyAmount { pub money: Pubkey, pub amount: u64 }
+
+@derive(Eq)
+pub struct TokenProfit {
+    pub mint: Pubkey
+    /// One for each kind of money it was traded for, SOL first.
+    pub results: Vec<MoneyResult>
+    /// All that the wallet has of it in the end, with a known cost or without.
+    pub held: u64
+    /// What is not in `results`, oldest first.
+    pub flags: Vec<ProfitFlag>
+}
+
+/// SOL changed for a stablecoin or the other way, or one stablecoin for another. It is not a profit
+/// or a loss here.
+@derive(Copy, Eq)
+pub struct MoneyExchange { pub signature: Signature, pub gave: MoneyAmount, pub got: MoneyAmount }
+
+@derive(Eq)
+pub struct ProfitReport {
+    /// In the order they first came up.
+    pub tokens: Vec<TokenProfit>
+    pub exchanges: Vec<MoneyExchange>
+    /// Trades through several tokens that ended in the money they started with, in one transaction:
+    /// what went in and what came out.
+    pub round_trips: Vec<MoneyExchange>
+    /// What the wallet paid the network for these transactions, in lamports. It is not in any cost.
+    pub network_fees: u64
+}
+
+/// Works out profits from a wallet's transactions, oldest first, such as
+/// `solana.rpc.WalletHistory.activity` gives. `.None` if amounts are too large to add up, which no real
+/// ones are.
+pub fn profit(history: [WalletActivity], options: ProfitOptions) -> Option<ProfitReport> {
+    let b = Books { options: ProfitOptions { method: options.method, stablecoins: options.stablecoins.clone(), prices: options.prices.clone() }, books: [], book_of: .new(), exchanges: [], round_trips: [], network_fees: 0 }
+    for a in history { b.add(a)? }
+    let tokens: Vec<TokenProfit> = []
+    for k in b.books { tokens.push(k.result()?) }
+    .Some(ProfitReport { tokens, exchanges: b.exchanges.clone(), round_trips: b.round_trips.clone(), network_fees: b.network_fees })
+}
+
+/// Units that came together. Without a cost, it is not known.
+@derive(Copy)
+priv struct Lot { units: u64, cost: Option<MoneyAmount> }
+
+priv struct Book {
+    mint: Pubkey
+    /// The ones before `first` are used up.
+    lots: Vec<Lot>
+    first: u64
+    results: Vec<MoneyResult>
+    flags: Vec<ProfitFlag>
+}
+
+priv struct Books {
+    options: ProfitOptions
+    books: Vec<Book>
+    book_of: Map<Pubkey, u64>
+    exchanges: Vec<MoneyExchange>
+    round_trips: Vec<MoneyExchange>
+    network_fees: u64
+}
+
+priv fn Books.is_money(b: Books, mint: Pubkey) -> bool { mint == ids.WRAPPED_SOL || (b.options.stablecoins.any { s => s == mint }) }
+
+/// The place of a token's book, which is opened if there is none.
+priv fn Books.book(mut b: Books, mint: Pubkey) -> u64 {
+    if b.book_of.lookup(mint) is .Some(i) { return i }
+    b.book_of.insert(mint, b.books.len())
+    b.books.push(Book { mint, lots: [], first: 0, results: [], flags: [] })
+    b.books.len() - 1
+}
+
+/// An amount as it counts: a stablecoin's in SOL, if there is a price for that time.
+priv fn Books.counted(b: Books, mint: Pubkey, amount: u64, time: Option<i64>) -> Option<MoneyAmount> {
+    let as_is = MoneyAmount { money: mint, amount }
+    let now = time ?? return .Some(as_is)
+    let best: Option<SolPrice> = .None
+    for p in b.options.prices {
+        if p.mint != mint || p.from > now || p.units == 0 { continue }
+        if best is .Some(x) && x.from > p.from { continue }
+        best = .Some(p)
+    }
+    let p = best ?? return .Some(as_is)
+    .Some(MoneyAmount { money: ids.WRAPPED_SOL, amount: share(amount, p.lamports, p.units)? })
+}
+
+/// `amount * part / whole`, rounded down. `.None` if it does not fit.
+priv fn share(amount: u64, part: u64, whole: u64) -> Option<u64> {
+    let (n, _) = std.u64.div_rem_wide(amount.mul_wide(part), whole) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn Books.add(mut b: Books, a: WalletActivity) -> Option<()> {
+    b.network_fees = sum(b.network_fees, a.network_fee)?
+    let moves = a.other_moves()
+    // what came is there before the trades, which can have sold it
+    for m in moves {
+        if !m.came || b.is_money(m.mint) { continue }
+        let i = b.book(m.mint)
+        b.books[i].lots.push(Lot { units: m.amount, cost: .None })
+        b.books[i].flags.push(.Arrived { signature: a.signature, units: m.amount })
+    }
+    b.add_trades(a)?
+    for m in moves {
+        if m.came || b.is_money(m.mint) { continue }
+        let i = b.book(m.mint)
+        let lots = b.books[i].take(m.amount, a.signature)?
+        b.books[i].flags.push(.Left { signature: a.signature, units: m.amount, cost: costs_of(lots)? })
+    }
+    .Some(())
+}
+
+/// What a transaction's trades come to: first as a whole, because a route through several tokens is
+/// one purchase or sale, and one by one if that does not tell.
+priv fn Books.add_trades(mut b: Books, a: WalletActivity) -> Option<()> {
+    if a.trades.is_empty() { return .Some(()) }
+    let all = sums_of(a.trades)
+    if whole_of(all) is .Some((gave, got)) { return b.one_trade(a.signature, a.time, gave, got) }
+    // every trade has money on at least one side
+    if (a.trades.all { t => b.is_money(t.token_in) || b.is_money(t.token_out) }) {
+        for t in a.trades {
+            if t.token_in == t.token_out {
+                b.round_trip(a.signature, t.token_in, t.amount_in, t.amount_out)
+                continue
+            }
+            b.one_trade(a.signature, a.time, Moved { mint: t.token_in, amount: t.amount_in, came: false }, Moved { mint: t.token_out, amount: t.amount_out, came: true })?
+        }
+        return .Some(())
+    }
+    let tokens: u64 = 0
+    let monies: u64 = 0
+    for m in all.sums { if m.amount > 0 { if b.is_money(m.mint) { monies += 1 } else { tokens += 1 } } }
+    if tokens == 0 && monies <= 1 {
+        // all of it went round: what the first trades took and the last ones gave
+        let money = a.trades[0].token_in
+        let paid: u64 = 0
+        let back: u64 = 0
+        for t in a.trades {
+            if t.token_in == money { paid = sum(paid, t.amount_in)? }
+            if t.token_out == money { back = sum(back, t.amount_out)? }
+        }
+        if b.is_money(money) {
+            b.round_trip(a.signature, money, paid, back)
+            return .Some(())
+        }
+    }
+    for m in all.sums {
+        if m.amount == 0 || b.is_money(m.mint) { continue }
+        let i = b.book(m.mint)
+        if m.came { b.books[i].lots.push(Lot { units: m.amount, cost: .None }) } else { let _ = b.books[i].take(m.amount, a.signature)? }
+        b.books[i].flags.push(.Mixed { signature: a.signature, units: m.amount, came: m.came })
+    }
+    .Some(())
+}
+
+priv fn Books.round_trip(mut b: Books, signature: Signature, money: Pubkey, paid: u64, back: u64) {
+    b.round_trips.push(MoneyExchange { signature, gave: MoneyAmount { money, amount: paid }, got: MoneyAmount { money, amount: back } })
+}
+
+/// One purchase, sale or exchange.
+priv fn Books.one_trade(mut b: Books, signature: Signature, time: Option<i64>, gave: Moved, got: Moved) -> Option<()> {
+    let pays_money = b.is_money(gave.mint)
+    let gets_money = b.is_money(got.mint)
+    if pays_money && gets_money {
+        b.exchanges.push(MoneyExchange { signature, gave: MoneyAmount { money: gave.mint, amount: gave.amount }, got: MoneyAmount { money: got.mint, amount: got.amount } })
+        return .Some(())
+    }
+    if pays_money {
+        let cost = b.counted(gave.mint, gave.amount, time)?
+        let i = b.book(got.mint)
+        return b.books[i].buy(got.amount, cost, b.options.method)
+    }
+    if gets_money {
+        let price = b.counted(got.mint, got.amount, time)?
+        let i = b.book(gave.mint)
+        return b.books[i].sell(gave.amount, price, signature)
+    }
+    let from = b.book(gave.mint)
+    let lots = b.books[from].take(gave.amount, signature)?
+    b.books[from].flags.push(.SoldForToken { signature, units: gave.amount, other: got.mint, cost: costs_of(lots)? })
+    let to = b.book(got.mint)
+    b.books[to].lots.push(Lot { units: got.amount, cost: .None })
+    b.books[to].flags.push(.BoughtWithToken { signature, units: got.amount, other: gave.mint })
+    .Some(())
+}
+
+/// The place of the results for this money.
+priv fn Book.result_for(mut k: Book, money: Pubkey) -> u64 {
+    if (k.results.find_index { r => r.money == money }) is .Some(i) { return i }
+    k.results.push(MoneyResult { money, paid: 0, got: 0, sold: 0, cost: 0, proceeds: 0, held: 0, held_cost: 0 })
+    k.results.len() - 1
+}
+
+priv fn Book.buy(mut k: Book, units: u64, cost: MoneyAmount, method: CostMethod) -> Option<()> {
+    let i = k.result_for(cost.money)
+    k.results[i].paid = sum(k.results[i].paid, cost.amount)?
+    if method is .AverageCost {
+        // one lot for each kind of money, and its cost is shared by all of it
+        for n in k.first..k.lots.len() {
+            if k.lots[n].cost is .Some(c) && c.money == cost.money {
+                k.lots[n] = Lot { units: sum(k.lots[n].units, units)?, cost: .Some(MoneyAmount { money: c.money, amount: sum(c.amount, cost.amount)? }) }
+                return .Some(())
+            }
+        }
+    }
+    k.lots.push(Lot { units, cost: .Some(cost) })
+    .Some(())
+}
+
+/// Takes units out, the first ones first. What the history does not have is flagged, and is not in
+/// the answer.
+priv fn Book.take(mut k: Book, units: u64, signature: Signature) -> Option<Vec<Lot>> {
+    let out: Vec<Lot> = []
+    let left = units
+    while left > 0 && k.first < k.lots.len() {
+        let lot = k.lots[k.first]
+        if lot.units <= left {
+            left -= lot.units
+            if lot.units > 0 { out.push(lot) }
+            k.first += 1
+            continue
+        }
+        let part: Option<MoneyAmount> = .None
+        let rest: Option<MoneyAmount> = .None
+        if lot.cost is .Some(c) {
+            let taken = share(c.amount, left, lot.units)?
+            part = .Some(MoneyAmount { money: c.money, amount: taken })
+            rest = .Some(MoneyAmount { money: c.money, amount: c.amount - taken })
+        }
+        out.push(Lot { units: left, cost: part })
+        k.lots[k.first] = Lot { units: lot.units - left, cost: rest }
+        left = 0
+    }
+    if left > 0 { k.flags.push(.NotInHistory { signature, units: left }) }
+    .Some(out)
+}
+
+priv fn Book.sell(mut k: Book, units: u64, price: MoneyAmount, signature: Signature) -> Option<()> {
+    let i = k.result_for(price.money)
+    k.results[i].got = sum(k.results[i].got, price.amount)?
+    let left_units = units
+    let left_price = price.amount
+    for lot in k.take(units, signature)? {
+        // each part gets its share of the price, and the last one what is left of it
+        let brought = share(left_price, lot.units, left_units)?
+        left_price -= brought
+        left_units -= lot.units
+        let got = MoneyAmount { money: price.money, amount: brought }
+        let cost = lot.cost ?? {
+            k.flags.push(.SoldWithoutCost { signature, units: lot.units, got })
+            continue
+        }
+        if cost.money != price.money {
+            k.flags.push(.SoldForOtherMoney { signature, units: lot.units, cost, got })
+            continue
+        }
+        k.results[i].sold = sum(k.results[i].sold, lot.units)?
+        k.results[i].cost = sum(k.results[i].cost, cost.amount)?
+        k.results[i].proceeds = sum(k.results[i].proceeds, brought)?
+    }
+    if left_units > 0 { k.flags.push(.SoldWithoutCost { signature, units: left_units, got: MoneyAmount { money: price.money, amount: left_price } }) }
+    .Some(())
+}
+
+/// What these units had cost, for each kind of money.
+priv fn costs_of(lots: [Lot]) -> Option<Vec<MoneyAmount>> {
+    let out: Vec<MoneyAmount> = []
+    for lot in lots {
+        let c = lot.cost ?? continue
+        if (out.find_index { x => x.money == c.money }) is .Some(i) { out[i].amount = sum(out[i].amount, c.amount)? } else { out.push(c) }
+    }
+    .Some(out)
+}
+
+priv fn Book.result(k: Book) -> Option<TokenProfit> {
+    let results: Vec<MoneyResult> = []
+    // SOL first
+    for r in k.results { if r.money == ids.WRAPPED_SOL { results.push(r) } }
+    for r in k.results { if r.money != ids.WRAPPED_SOL { results.push(r) } }
+    let held: u64 = 0
+    for n in k.first..k.lots.len() {
+        let lot = k.lots[n]
+        held = sum(held, lot.units)?
+        let c = lot.cost ?? continue
+        for r in mut results {
+            if r.money != c.money { continue }
+            r.held = sum(r.held, lot.units)?
+            r.held_cost = sum(r.held_cost, c.amount)?
+        }
+    }
+    .Some(TokenProfit { mint: k.mint, results, held, flags: k.flags.clone() })
+}

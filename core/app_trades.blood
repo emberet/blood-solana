@@ -33,13 +33,8 @@ priv fn wallet_trades(r: Receipt, wallet: Pubkey) -> Vec<Trade> {
 /// The trades of one instruction as `wallet` made them, if an app made them for it.
 priv fn made_for(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey, trades: [Trade]) -> Option<Vec<Trade>> {
     // what all the trades together used and made: one token each
-    let of_trades = Balance { sums: [] }
-    for t in trades {
-        if t.token_in == t.token_out { return .None }
-        of_trades.add(t.token_in, t.amount_in, false)
-        of_trades.add(t.token_out, t.amount_out, true)
-    }
-    let (used, made) = of_trades.exchange()?
+    if (trades.any { t => t.token_in == t.token_out }) { return .None }
+    let (used, made) = whole_of(sums_of(trades))?
     // and what the wallet gave and got: the same two
     let (gave, got) = wallet_flows(r, steps, at, end, wallet)?.exchange()?
     if gave.mint != used.mint || got.mint != made.mint || gave.amount < used.amount || got.amount > made.amount { return .None }
@@ -93,6 +88,19 @@ priv fn Balance.exchange(b: Balance) -> Option<(Moved, Moved)> {
     }
     .Some((gave?, got?))
 }
+
+/// What trades took and gave together.
+priv fn sums_of(trades: [Trade]) -> Balance {
+    let out = Balance { sums: [] }
+    for t in trades {
+        out.add(t.token_in, t.amount_in, false)
+        out.add(t.token_out, t.amount_out, true)
+    }
+    out
+}
+
+/// `Balance.exchange` for other files.
+priv fn whole_of(b: Balance) -> Option<(Moved, Moved)> { b.exchange() }
 
 /// The tokens that passed between the wallet and others during these steps, as the instructions say.
 /// Plain SOL counts if it was wrapped on the way in, or came as such on the way out. `.None` if an

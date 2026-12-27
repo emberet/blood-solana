@@ -44,6 +44,12 @@ pub const USDC: solana.Pubkey = solana.Pubkey { bytes: [
     177, 187, 228, 194, 210, 246, 224, 228, 124, 166, 2, 3, 69, 47, 93, 97,
 ] }
 
+/// Tether's USDT mint on mainnet. `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB`
+pub const USDT: solana.Pubkey = solana.Pubkey { bytes: [
+    206, 1, 14, 96, 175, 237, 178, 39, 23, 189, 99, 25, 47, 84, 20, 90,
+    63, 150, 90, 51, 187, 130, 210, 199, 2, 158, 178, 206, 30, 32, 130, 100,
+] }
+
 /// The pump.fun bonding curve program. `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`
 pub const PUMP_FUN: solana.Pubkey = solana.Pubkey { bytes: [
     1, 86, 224, 246, 147, 102, 90, 207, 68, 219, 21, 104, 191, 23, 91, 170,

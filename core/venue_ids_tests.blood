@@ -16,3 +16,6 @@ test "ids: every venue matches its base58 text" {
     assert METEORA_DAMM_V1.to_base58() == "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB"
     assert METEORA_DBC.to_base58() == "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"
 }
+
+// as tether.to publishes it
+test "ids: USDT matches its base58 text" { assert USDT.to_base58() == "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" }
