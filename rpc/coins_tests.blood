@@ -1,0 +1,227 @@
+/// `CoinFeed` on real transactions, and against the pretend server of the stream tests.
+namespace solana.rpc
+
+/// Real mainnet launches, moves to PumpSwap, and moves that found the coin moved already.
+priv fn coin_data() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/coins.jsonl"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+}
+
+priv fn coin_receipts() -> Vec<solana.Receipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let text = coin_data()?
+    let out: Vec<solana.Receipt> = []
+    for line in std.text.split_views(text, "\n") {
+        if line.is_empty() { continue }
+        if read_receipt(std.bytes.of_str(line))? is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn logs_of(r: solana.Receipt) -> TransactionLogs {
+    TransactionLogs { signature: r.transaction.id() ?? sig(0), failed: r.failed, lines: r.logs.clone() }
+}
+
+test "coins: what the programs logged is what their instructions did, in real transactions" {
+    provide { std.sys.Host } {
+        let launches: u64 = 0
+        let moves: u64 = 0
+        let idle: u64 = 0
+        let shared: u64 = 0
+        for r in coin_receipts()? {
+            let t = logs_of(r)
+            assert !t.is_cut()
+            let made = r.new_coins()
+            let news = news_in(.Launches, t, r.slot, false)
+            assert news.len() == made.len()
+            for i in 0..made.len() {
+                let .Launched { coin, .. } = news[i] else { fail NotFound {} }
+                assert coin.timestamp.is_some()
+                // the instruction has neither of these, and names a wallet even if the fee goes to the holders
+                assert solana.pump.NewCoin { timestamp: .None, quote_mint: .None, creator: made[i].creator, ..coin.clone() } == made[i]
+                if coin.creator != made[i].creator { shared += 1 }
+                assert !coin.name.is_empty() && !coin.symbol.is_empty()
+                launches += 1
+            }
+            let moved = r.graduations()
+            let other = news_in(.Graduations, t, r.slot, false)
+            assert other.len() == moved.len()
+            for i in 0..moved.len() {
+                let (coin, creator) = moved[i]
+                let .Graduated { coin: told, creator: told_creator, .. } = other[i] else { fail NotFound {} }
+                assert solana.pump.Graduation { timestamp: .None, ..told.clone() } == coin && told_creator == creator && creator.is_some()
+                moves += 1
+            }
+            if made.is_empty() && moved.is_empty() { idle += 1 }
+        }
+        assert launches >= 20 && moves >= 10 && idle >= 2 && shared < launches / 4
+    }
+}
+
+test "coins: the addresses to follow are derived as pump.fun derives them" {
+    let authority = solana.find_program_address([std.bytes.of_str("mint-authority")], solana.ids.PUMP_FUN)?
+    let settings = solana.find_program_address([std.bytes.of_str("global")], solana.ids.PUMP_FUN)?
+    assert authority.address == solana.pump.MINT_AUTHORITY && settings.address == solana.pump.SETTINGS
+}
+
+priv fn put_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+/// A made-up record of a launch of coin `n`.
+priv fn launch_record(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(solana.pump.CREATE_TAG)
+    put_text(mut out, "Coin $n")
+    put_text(mut out, "C$n")
+    put_text(mut out, "https://example.org/$n")
+    for k in 0u64..4 { out.push_bytes(sig(n * 10 + k).bytes[..32]) }
+    out.push_u64_le(1_700_000_000)
+    out
+}
+
+/// A live event about a transaction in which `program` logged this record. `cut` ends the logs early.
+priv fn coin_event(id: u64, n: u64, program: solana.Pubkey, record: [u8], cut: bool) -> str {
+    let lines = "\"Program $program invoke [1]\",\"Program data: ${std.enc.base64_str(record, .Standard)}\",\"Program $program success\""
+    let shown = if cut { "\"Program $program invoke [1]\",\"Log truncated\"" } else { lines }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"logsNotification\",\"params\":{\"result\":{\"context\":{\"slot\":${100 + n}},\"value\":{\"signature\":\"${sig(n)}\",\"err\":null,\"logs\":[$shown]}},\"subscription\":$id}}"
+}
+
+/// pump.fun's settings, with `authority` as the one that moves coins.
+priv fn settings_reply(authority: solana.Pubkey, owner: solana.Pubkey) -> str {
+    let data: Vec<u8> = []
+    data.push_bytes(solana.pump.SETTINGS_TAG)
+    for _ in 0..105 { data.push(0) }
+    data.push_bytes(authority.bytes)
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":1},\"value\":{\"lamports\":1,\"owner\":\"$owner\",\"executable\":false,\"data\":[\"${std.enc.base64_str(data, .Standard)}\",\"base64\"]}}}"
+}
+
+priv fn open_coins(graduations: bool) -> CoinFeed needs { Healers, std.sys.DnsTable } fails { StreamError, Error } {
+    std.sys.DnsTable.set("solana.test", ["198.13.130.58"])
+    CoinFeed.open(Endpoint.new(FAKE_URL), CoinFeedOptions { graduations, stream: StreamOptions { local: true } })?
+}
+
+priv fn news_text(x: CoinNews) -> str {
+    match x {
+        .Launched { coin, slot, fetched, .. } => "${coin.symbol}@$slot${if fetched { "*" } else { "" }}"
+        .Graduated { coin, creator, fetched, .. } => "moved ${coin.tokens}${if creator.is_some() { "+creator" } else { "" }}${if fetched { "*" } else { "" }}"
+        .Reconnected { tries } => "back($tries)"
+        .Gap { of: .Launches, .. } => "gap:launches"
+        .Gap { of: .Graduations, .. } => "gap:moves"
+        .Unread { of, .. } => if of is .Launches { "unread:launches" } else { "unread:moves" }
+    }
+}
+
+priv fn news_for(mut f: CoinFeed, ms: u64) -> str needs { Healers } fails { HealingError } {
+    let out: Vec<str> = []
+    while f.next(in_ms(ms))? is .Some(x) { out.push(news_text(x)) }
+    std.text.join(out, ",")
+}
+
+test "coins: only what pump.fun's own program logged is news" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        plan([
+            answer(1, 7), coin_event(7, 1, solana.ids.PUMP_FUN, launch_record(1), false)
+            // the same bytes from another program, and pump.fun logging something else
+            coin_event(7, 2, solana.ids.PUMP_SWAP, launch_record(2), false), coin_event(7, 3, solana.ids.PUMP_FUN, [1, 2, 3], false)
+        ])
+        let f = open_coins(false)?
+        defer f.close()
+        assert news_for(mut f, 100)? == "C1@101"
+    }
+}
+
+test "coins: a launch missed during a drop is fetched, and a gap says which half it is in" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), coin_event(7, 2, solana.ids.PUMP_FUN, launch_record(2), false)])
+        let f = open_coins(false)?
+        defer f.close()
+        assert news_for(mut f, 100)? == "C2@102"
+        drop_in(50)
+        plan([answer(1, 8)])
+        // 3 has no news in it, and the server has lost 4
+        Turns.add(history([(4, 104), (3, 103), (2, 102)]))
+        Turns.add(landed(3, 103)?)
+        for _ in 0..4 { Turns.add(NOTHING) }
+        assert news_for(mut f, 20_000)? == "back(1),gap:launches"
+    }
+}
+
+test "coins: logs that Solana cut are read from the whole transaction, or reported" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        plan([answer(1, 7), coin_event(7, 5, solana.ids.PUMP_FUN, [], true)])
+        let f = open_coins(false)?
+        defer f.close()
+        // the server does not have it, however often it is asked
+        for _ in 0..4 { Turns.add(NOTHING) }
+        assert news_for(mut f, 5_000)? == "unread:launches"
+        assert all_asked().len() == 5
+    }
+}
+
+/// Why a feed cannot be opened. Empty if it can.
+priv fn feed_problem() -> str needs { Healers, std.sys.DnsTable } {
+    try {
+        let f = open_coins(true)?
+        f.close()
+        ""
+    } catch {
+        Error.BadReply { detail } => detail
+        _ => "something else"
+    }
+}
+
+test "coins: a launch whose logs were cut has its creator from the coin's own account" {
+    let line = provide { std.sys.Host } { std.text.split_views(coin_data()?, "\n")[0].to_owned() }
+    let .Some(r) = read_receipt(std.bytes.of_str(line))? else { fail NotFound {} }
+    let made = r.new_coins()
+    assert made.len() == 1
+    let .Some(id) = r.transaction.id() else { fail NotFound {} }
+    let state: Vec<u8> = []
+    state.push_bytes(solana.pump.CURVE_TAG)
+    for _ in 0..41 { state.push(0) }
+    state.push_bytes(solana.ids.USDT.bytes)
+    state.push(0)
+    state.push(0)
+    state.push_bytes(solana.ids.USDC.bytes)
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        let pump = solana.ids.PUMP_FUN
+        plan([answer(1, 7), "{\"jsonrpc\":\"2.0\",\"method\":\"logsNotification\",\"params\":{\"result\":{\"context\":{\"slot\":9},\"value\":{\"signature\":\"$id\",\"err\":null,\"logs\":[\"Program $pump invoke [1]\",\"Log truncated\"]}},\"subscription\":7}}"])
+        let f = open_coins(false)?
+        defer f.close()
+        Turns.add(line)
+        Turns.add("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":1},\"value\":{\"lamports\":1,\"owner\":\"$pump\",\"executable\":false,\"data\":[\"${std.enc.base64_str(state, .Standard)}\",\"base64\"]}}}")
+        let .Some(.Launched { coin, slot: 9, .. }) = f.next(in_ms(5_000))? else { fail NotFound {} }
+        assert coin == solana.pump.NewCoin { creator: solana.ids.USDT, quote_mint: .Some(solana.ids.USDC), ..made[0].clone() }
+    }
+}
+
+test "coins: settings that are not pump.fun's are refused" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(settings_reply(solana.ids.USDC, solana.ids.PUMP_SWAP))
+        assert feed_problem() == "pump.fun's settings belong to another program"
+        Turns.add(r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":null}}"#)
+        assert feed_problem() == "the server does not have pump.fun's settings"
+    }
+    assert solana.pump.withdraw_authority([]).is_none() && solana.pump.withdraw_authority(sig(1).bytes).is_none()
+}
+
+test "coins: damaged records never crash the readers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let whole = launch_record(3)
+    assert solana.pump.NewCoin.parse(whole).is_some()
+    for _ in 0..3_000 {
+        let data = whole.clone()
+        for _ in 0..rng.below(4) + 1 { data[rng.below(data.len())] = rng.below(256).to_u8() }
+        if rng.below(3) == 0 { data.truncate(rng.below(data.len())) }
+        let _ = solana.pump.NewCoin.parse(data)
+        for i in 0..8 { if i < data.len() { data[i] = solana.pump.GRADUATION_TAG[i] } }
+        let _ = solana.pump.Graduation.parse(data)
+        for i in 0..8 { if i < data.len() { data[i] = solana.pumpswap.NEW_POOL_TAG[i] } }
+        let _ = solana.pumpswap.NewPool.parse(data)
+    }
+}

@@ -373,6 +373,7 @@ priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: His
 
 /// Which transactions ran before which, for the slots that have several that matter. In one
 /// address's list the order is right within a slot too.
+@derive(Copy)
 priv struct Pair { slot: u64, first: u64, second: u64 }
 
 priv fn WalletHistory.matters(h: WalletHistory, k: u64) -> bool {

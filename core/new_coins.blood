@@ -1,0 +1,86 @@
+/// New pump.fun coins and moves to PumpSwap in a transaction that landed, from its instructions. The
+/// programs also log them, but Solana cuts long logs, and these are always whole.
+namespace solana
+
+/// `create` and `create_v2`.
+const CREATE_COIN: [u8; 8] = [24, 30, 200, 40, 5, 28, 7, 119]
+const CREATE_COIN_2: [u8; 8] = [214, 144, 76, 236, 95, 139, 49, 180]
+/// `migrate` and `migrate_v2`.
+const MIGRATE: [u8; 8] = [155, 234, 231, 146, 236, 158, 162, 30]
+const MIGRATE_2: [u8; 8] = [187, 203, 18, 31, 206, 237, 254, 41]
+/// PumpSwap's `create_pool`.
+const CREATE_POOL: [u8; 8] = [233, 146, 209, 142, 207, 104, 64, 188]
+
+/// The coins that pump.fun made in this transaction. The instruction does not say when it ran or what
+/// the coin is priced in, so `timestamp` and `quote_mint` are always `.None`. `creator` is the wallet
+/// that it names. That is not whom pump.fun counts as the creator, if the coin shares its creator fee
+/// among its holders: `pump.CurveOwner` tells.
+pub fn Receipt.new_coins(r: Receipt) -> Vec<pump.NewCoin> {
+    let out: Vec<pump.NewCoin> = []
+    if r.failed { return out }
+    for step in steps_of(r) ?? return out {
+        if step.program != ids.PUMP_FUN { continue }
+        if new_coin(r, step) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn new_coin(r: Receipt, step: Step) -> Option<pump.NewCoin> {
+    let user: u64 = if is_call(step.data, CREATE_COIN) { 7 } else if is_call(step.data, CREATE_COIN_2) { 5 } else { return .None }
+    let args = std.bytes.Reader.new(step.data)
+    args.skip(8)?
+    let name = text_arg(mut args)?
+    let symbol = text_arg(mut args)?
+    let uri = text_arg(mut args)?
+    let creator = Pubkey.from_slice(args.take(32)?)?
+    .Some(pump.NewCoin {
+        mint: r.key(account_at(step, 0)?)?, creator, user: r.key(account_at(step, user)?)?, curve: r.key(account_at(step, 2)?)?
+        name, symbol, uri, quote_mint: .None, timestamp: .None
+    })
+}
+
+priv fn text_arg(mut args: std.bytes.Reader) -> Option<str> {
+    let length = args.u32_le()?
+    let text = std.text.from_utf8(args.take(length.to_u64())?.to_vec()) catch { _ => return .None }
+    .Some(text)
+}
+
+/// The coins that moved to a PumpSwap pool in this transaction, each with its creator if the
+/// instruction names one. An instruction that found the coin moved already is left out.
+pub fn Receipt.graduations(r: Receipt) -> Vec<(pump.Graduation, Option<Pubkey>)> {
+    let out: Vec<(pump.Graduation, Option<Pubkey>)> = []
+    if r.failed { return out }
+    let steps = steps_of(r) ?? return out
+    for at in 0..steps.len() {
+        if steps[at].program != ids.PUMP_FUN { continue }
+        if graduation(r, steps, at) is .Some(g) { out.push(g) }
+    }
+    out
+}
+
+priv fn graduation(r: Receipt, steps: [Step], at: u64) -> Option<(pump.Graduation, Option<Pubkey>)> {
+    let step = steps[at]
+    let second = is_call(step.data, MIGRATE_2)
+    if !second && !is_call(step.data, MIGRATE) { return .None }
+    // where the two keep the curve, the pool and the wallet
+    let (curve, pool, user): (u64, u64, u64) = if second { (4, 10, 7) } else { (3, 9, 5) }
+    let mint = r.key(account_at(step, 2)?)?
+    let quote = if second { r.key(account_at(step, 3)?)? } else { ids.WRAPPED_SOL }
+    let to = r.key(account_at(step, pool)?)?
+    for i in at + 1..end_of(steps, at) {
+        let inner = steps[i]
+        if inner.program != ids.PUMP_SWAP || !is_call(inner.data, CREATE_POOL) { continue }
+        if r.key(account_at(inner, 0)?)? != to || r.key(account_at(inner, 3)?)? != mint { continue }
+        let args = std.bytes.Reader.new(inner.data)
+        args.skip(8 + 2)?
+        let tokens = args.u64_le()?
+        let quote_amount = args.u64_le()?
+        let creator: Option<Pubkey> = if args.take(32) is .Some(b) { Pubkey.from_slice(b) } else { .None }
+        if creator == .Some(ids.SYSTEM) { creator = .None }
+        return .Some((pump.Graduation {
+            mint, pool: to, curve: r.key(account_at(step, curve)?)?, user: r.key(account_at(step, user)?)?, tokens, quote_amount
+            quote_mint: if quote == ids.WRAPPED_SOL { .None } else { .Some(quote) }, timestamp: .None
+        }, creator))
+    }
+    .None
+}

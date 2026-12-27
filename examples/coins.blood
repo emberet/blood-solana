@@ -1,0 +1,70 @@
+/// Prints new pump.fun coins, and coins that move to PumpSwap, as it happens. It only reads.
+///
+///     blood run examples.coins.main -- SECONDS [STREAM_URL]
+///
+/// One line for each: what it is, the slot, the mint, the creator, the pool, the transaction, and for a
+/// new coin the symbol. STREAM_URL is for a server that takes streams at another address, such as
+/// `ws://127.0.0.1:8900`.
+namespace examples.coins
+
+/// Text that a stranger chose, without characters that can steer a terminal, and not too long.
+pub fn plain(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        if out.len() == 32 { break }
+        out.push(if b >= 32 && b < 127 { b } else { 63 })
+    }
+    std.text.from_utf8(out) catch { _ => "?" }
+}
+
+test "coins: control characters are taken out of names" { assert plain("a\n\u{1b}[2J") == "a??[2J" && plain("").is_empty() }
+
+priv fn kind(k: solana.rpc.CoinKind) -> str { if k is .Launches { "launches" } else { "graduations" } }
+
+priv fn line(x: solana.rpc.CoinNews) -> str {
+    match x {
+        .Launched { coin, slot, signature, fetched } => "new\t$slot\t${coin.mint}\t${coin.creator}\t-\t$signature\t${plain(coin.symbol)}${if fetched { "\tfetched" } else { "" }}"
+        .Graduated { coin, creator, slot, signature, fetched } => "moved\t$slot\t${coin.mint}\t${if creator is .Some(c) { "$c" } else { "-" }}\t${coin.pool}\t$signature\t-${if fetched { "\tfetched" } else { "" }}"
+        .Reconnected { tries } => "-- back after a drop, on try $tries"
+        .Gap { of, why: .TooMany } => "-- more ${kind(of)} were missed than it may fetch"
+        .Gap { of, why: .Missing { signature } } => "-- $signature was missed, and the server does not have it. It can have had ${kind(of)}"
+        .Gap { of, why: .Unavailable { reason } } => "-- some ${kind(of)} may be missing: $reason"
+        .Gap { of, .. } => "-- some ${kind(of)} may be missing"
+        .Unread { of, signature, why, .. } => "-- $signature can have had ${kind(of)}, but could not be read: $why"
+    }
+}
+
+priv fn watch(seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, solana.rpc.Error, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+    let local = if stream_url is .Some(u) { u.starts_with("ws://") } else { false }
+    let options = solana.rpc.CoinFeedOptions { stream: solana.rpc.StreamOptions { local } }
+    let f = if stream_url is .Some(u) { solana.rpc.CoinFeed.open_apart(server, solana.rpc.Endpoint.new(u), options)? } else { solana.rpc.CoinFeed.open(server, options)? }
+    defer f.close()
+    let until = http.read_deadline(std.sys.Clock.now(), seconds.saturating_mul(1_000))
+    while std.sys.Clock.now() < until {
+        if f.next(until)? is .Some(x) { std.sys.Stdio.write_out("${line(x)}\n")? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let seconds: Option<u64> = if args.len() > 0 { try std.num.parse_u64(args[0]) } else { .None }
+    let .Some(s) = seconds else {
+        std.sys.Stdio.eprintln("usage: coins SECONDS [STREAM_URL]")
+        return 2
+    }
+    let problem = try {
+        provide { solana.rpc.Host } { watch(s, args.get_cloned(1))? }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "cannot write: ${std.sys.IoError { path, kind }}"
+        solana.rpc.HealingError.Stream { error } => "$error"
+        solana.rpc.HealingError.GaveUp { tries, last } => "gave up after $tries tries: $last"
+        solana.rpc.Error.Refused { message, .. } => "the server refused: $message"
+        solana.rpc.Error.BadReply { detail } => detail
+        _ => "the feed could not be opened"
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(problem)
+    1
+}

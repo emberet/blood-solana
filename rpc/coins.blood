@@ -1,0 +1,176 @@
+/// A live feed of new pump.fun coins, and of coins that move from their curve to a PumpSwap pool.
+///
+/// It is a `HealingStream` on two quiet addresses, one that is in every launch and one that is in
+/// every move, so it does not have to follow the hundreds of trades a second.
+namespace solana.rpc
+
+pub struct CoinFeedOptions {
+    pub launches: bool = true
+    pub graduations: bool = true
+    pub stream: StreamOptions = StreamOptions {}
+    /// It compares what came with the server's list twice a minute, because servers leave some out.
+    pub healing: Healing = Healing { check_every_ms: 30_000 }
+}
+
+/// Which half of a feed something is about.
+@derive(Copy, Eq)
+pub enum CoinKind { Launches, Graduations }
+
+@derive(Eq)
+pub enum CoinNews {
+    /// A coin was made. `fetched` says that it did not come live and was asked for afterwards, so it can
+    /// be older than the news before it.
+    Launched { coin: solana.pump.NewCoin, slot: u64, signature: solana.Signature, fetched: bool }
+    /// A coin moved to PumpSwap. `creator` is the coin's, if PumpSwap was told.
+    Graduated { coin: solana.pump.Graduation, creator: Option<solana.Pubkey>, slot: u64, signature: solana.Signature, fetched: bool }
+    /// The stream is back after a drop, on this try. What it missed comes next.
+    Reconnected { tries: u64 }
+    /// Some were missed, or may have been, and cannot be told.
+    Gap { of: CoinKind, why: GapReason }
+    /// Solana cut the logs of this transaction, and the whole of it could not be had. There may have been
+    /// a launch or a move in it.
+    Unread { of: CoinKind, slot: u64, signature: solana.Signature, why: str }
+}
+
+/// An open feed. End it with `close`.
+pub struct CoinFeed {
+    /// For calls.
+    priv endpoint: Endpoint
+    priv stream: HealingStream
+    priv launches: Option<Watch>
+    priv graduations: Option<Watch>
+    priv ready: std.VecDeque<CoinNews>
+}
+
+/// Connects to a server. It asks for pump.fun's settings first, because pump.fun can change the
+/// address that moves its coins. If it does that while the feed is open, moves stop coming: open a
+/// feed anew from time to time.
+///
+/// The commitment is the endpoint's. With `.Processed` the news comes soonest, but a fork can undo it.
+pub fn CoinFeed.open(e: Endpoint, options: CoinFeedOptions) -> CoinFeed needs { Healers } fails { StreamError, Error } {
+    CoinFeed.open_apart(Endpoint { url: call_address(e.url), commitment: e.commitment }, e, options)?
+}
+
+/// `open` for a server that takes calls and streams at two addresses, as `HealingStream.open_apart`.
+pub fn CoinFeed.open_apart(calls: Endpoint, streams: Endpoint, options: CoinFeedOptions) -> CoinFeed needs { Healers } fails { StreamError, Error } {
+    let mover: Option<solana.Pubkey> = if options.graduations {
+        let settings = calls.account(solana.pump.SETTINGS)? ?? fail Error.BadReply("the server does not have pump.fun's settings")
+        if settings.owner != solana.ids.PUMP_FUN { fail Error.BadReply("pump.fun's settings belong to another program") }
+        .Some(solana.pump.withdraw_authority(settings.data) ?? fail Error.BadReply("pump.fun's settings are not as documented"))
+    } else { .None }
+    let stream = HealingStream.open_apart(calls, streams, options.stream, options.healing)?
+    let launches: Option<Watch> = .None
+    let graduations: Option<Watch> = .None
+    let failure: Option<StreamError> = .None
+    if options.launches {
+        match try stream.subscribe_logs(solana.pump.MINT_AUTHORITY) {
+            .Ok(w) => launches = .Some(w)
+            .Err(e) => failure = .Some(e)
+        }
+    }
+    if mover is .Some(address) && failure.is_none() {
+        match try stream.subscribe_logs(address) {
+            .Ok(w) => graduations = .Some(w)
+            .Err(e) => failure = .Some(e)
+        }
+    }
+    if failure is .Some(e) {
+        stream.close()
+        fail e
+    }
+    CoinFeed { endpoint: Endpoint { url: calls.url.clone(), commitment: calls.commitment }, stream, launches, graduations, ready: std.VecDeque.new() }
+}
+
+/// The next piece of news, or `.None` when `deadline` comes first. The deadline is a moment of
+/// `std.sys.Clock.now()`, as for `HealingStream.next`, and like that it can take longer after a drop.
+pub fn CoinFeed.next(mut f: CoinFeed, deadline: u64) -> Option<CoinNews> needs { Healers } fails { HealingError } {
+    loop {
+        if f.ready.pop_front() is .Some(x) { return .Some(x) }
+        let x = f.stream.next(deadline)? ?? return .None
+        match move x {
+            .Event { watch, slot, what: .Logs(t), fetched } => f.take(watch, slot, t, fetched)
+            .Event { .. } => ()
+            .Reconnected { tries } => return .Some(.Reconnected { tries })
+            .Gap { watch, why } => return .Some(.Gap { of: f.kind(watch), why })
+        }
+    }
+}
+
+/// Whether the feed is connected. While it is not, `next` works on that.
+pub fn CoinFeed.is_connected(f: CoinFeed) -> bool { f.stream.is_connected() }
+
+/// Says goodbye and closes the connection. Takes up to a second.
+pub fn CoinFeed.close(move f: CoinFeed) needs { Sockets } {
+    let CoinFeed { stream, .. } = move f
+    stream.close()
+}
+
+priv fn CoinFeed.kind(f: CoinFeed, watch: Watch) -> CoinKind { if f.graduations == .Some(watch) { .Graduations } else { .Launches } }
+
+/// Finds the news in a transaction. Other ones mention these addresses too, and have none.
+priv fn CoinFeed.take(mut f: CoinFeed, watch: Watch, slot: u64, t: TransactionLogs, fetched: bool) needs { Healers } {
+    if t.failed { return }
+    let of = f.kind(watch)
+    let signature = t.signature
+    if !t.is_cut() {
+        for n in move news_in(of, t, slot, fetched) { f.ready.push_back(n) }
+        return
+    }
+    // the instructions are always whole
+    let why = ""
+    for n in 0u64..4 {
+        if n > 0 { std.sys.Clock.sleep(std.time.nanos(500_000_000)) }
+        match try f.endpoint.receipt(signature) {
+            .Ok(.Some(r)) => {
+                match of {
+                    .Launches => for coin in move r.new_coins() {
+                        // the coin's own account tells what the instruction does not
+                        match try f.curve_owner(coin.curve) {
+                            .Ok(c) => {
+                                coin.creator = c.creator
+                                coin.quote_mint = c.quote_mint
+                                f.ready.push_back(.Launched { coin, slot, signature, fetched })
+                            }
+                            .Err(e) => f.ready.push_back(.Unread { of, slot, signature, why: "$e" })
+                        }
+                    }
+                    .Graduations => for g in move r.graduations() {
+                        let (coin, creator) = g
+                        f.ready.push_back(.Graduated { coin, creator, slot, signature, fetched })
+                    }
+                }
+                return
+            }
+            .Ok(.None) => why = "the server does not have it"
+            .Err(e) => why = "$e"
+        }
+    }
+    f.ready.push_back(.Unread { of, slot, signature, why })
+}
+
+priv fn CoinFeed.curve_owner(f: CoinFeed, curve: solana.Pubkey) -> solana.pump.CurveOwner needs { http.Client } fails { Error } {
+    let a = f.endpoint.account(curve)? ?? fail Error.BadReply("the coin's curve does not exist")
+    if a.owner != solana.ids.PUMP_FUN { fail Error.BadReply("the coin's curve belongs to another program") }
+    solana.pump.CurveOwner.parse(a.data) ?? fail Error.BadReply("the coin's curve is not as documented")
+}
+
+/// The news in logs that are whole.
+priv fn news_in(of: CoinKind, t: TransactionLogs, slot: u64, fetched: bool) -> Vec<CoinNews> {
+    let out: Vec<CoinNews> = []
+    let signature = t.signature
+    let pools: Vec<solana.pumpswap.NewPool> = []
+    if of is .Graduations {
+        for data in logged_by(t, solana.ids.PUMP_SWAP) { if solana.pumpswap.NewPool.parse(data) is .Some(p) { pools.push(p) } }
+    }
+    for data in logged_by(t, solana.ids.PUMP_FUN) {
+        match of {
+            .Launches => if solana.pump.NewCoin.parse(data) is .Some(coin) { out.push(.Launched { coin, slot, signature, fetched }) }
+            .Graduations => if solana.pump.Graduation.parse(data) is .Some(coin) {
+                let creator: Option<solana.Pubkey> = .None
+                for p in pools { if p.pool == coin.pool { creator = p.coin_creator } }
+                out.push(.Graduated { coin, creator, slot, signature, fetched })
+            }
+        }
+    }
+    out
+}

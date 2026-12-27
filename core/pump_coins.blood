@@ -1,0 +1,154 @@
+/// pump.fun coins being made, and moving to a PumpSwap pool.
+///
+/// The layouts are from `idl/pump.json` and `idl/pump_amm.json` in github.com/pump-fun/pump-public-docs.
+/// Only trust a record that the program itself wrote: any program can log these bytes.
+/// `solana.rpc.CoinFeed` checks that.
+namespace solana.pump
+
+/// The address that pump.fun signs with when it makes a coin, and only then. It is derived from its
+/// program and "mint-authority". `TSLvdd1pWpHVjahSpsvCXUbgwsL3JAcvokwaKt1eokM`
+pub const MINT_AUTHORITY: solana.Pubkey = solana.Pubkey { bytes: [
+    6, 197, 193, 206, 99, 141, 37, 103, 210, 100, 104, 176, 94, 185, 81, 209,
+    162, 141, 204, 110, 18, 52, 130, 181, 198, 117, 20, 151, 112, 230, 43, 242,
+] }
+
+/// The account that holds pump.fun's settings, derived from its program and "global".
+/// `4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf`
+pub const SETTINGS: solana.Pubkey = solana.Pubkey { bytes: [
+    58, 134, 94, 105, 238, 15, 84, 128, 202, 188, 246, 99, 87, 228, 220, 47,
+    24, 213, 141, 69, 193, 234, 116, 137, 251, 55, 35, 217, 121, 60, 114, 166,
+] }
+
+/// The first 8 bytes of SHA-256("account:Global"), "event:CreateEvent" and
+/// "event:CompletePumpAmmMigrationEvent".
+pub const SETTINGS_TAG: [u8; 8] = [167, 232, 232, 177, 200, 108, 114, 127]
+pub const CREATE_TAG: [u8; 8] = [27, 114, 169, 77, 222, 235, 99, 118]
+pub const GRADUATION_TAG: [u8; 8] = [189, 233, 93, 185, 92, 148, 234, 148]
+
+/// The address that is in every move of a coin to PumpSwap, from the data of `SETTINGS`. pump.fun can
+/// change it.
+pub fn withdraw_authority(settings: [u8]) -> Option<solana.Pubkey> {
+    let r = std.bytes.Reader.new(settings)
+    if !std.slice.eq(r.take(8)?, SETTINGS_TAG) { return .None }
+    r.skip(1 + 32 + 32 + 8 * 5)?
+    solana.Pubkey.from_slice(r.take(32)?)
+}
+
+/// A coin that was just made.
+@derive(Eq)
+pub struct NewCoin {
+    pub mint: solana.Pubkey
+    /// Whom pump.fun counts as the coin's creator, who gets its creator fee. For a coin that shares
+    /// this fee among its holders, it is an address of pump.fun's own.
+    pub creator: solana.Pubkey
+    /// The wallet that made it.
+    pub user: solana.Pubkey
+    pub curve: solana.Pubkey
+    /// What the creator wrote. It can be anything, a name that belongs to someone else included, so
+    /// do not trust it, and take out control characters before you print it.
+    pub name: str
+    pub symbol: str
+    /// Where the creator says the picture and the description are. Opening it tells that server your
+    /// address.
+    pub uri: str
+    /// What the coin is priced in. `.None` is SOL.
+    pub quote_mint: Option<solana.Pubkey>
+    /// Unix time in seconds.
+    pub timestamp: Option<i64>
+}
+
+/// Reads the record from log data or from instruction data. Fields after the token that the coin is
+/// priced in are ignored, because pump.fun adds to them.
+pub fn NewCoin.parse(data: [u8]) -> Option<NewCoin> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, CREATE_TAG) { return .None }
+    let name = read_text(mut r)?
+    let symbol = read_text(mut r)?
+    let uri = read_text(mut r)?
+    let mint = read_key(mut r)?
+    let curve = read_key(mut r)?
+    let user = read_key(mut r)?
+    let creator = read_key(mut r)?
+    let timestamp = r.i64_le()?
+    let coin = NewCoin { mint, creator, user, curve, name, symbol, uri, quote_mint: .None, timestamp: .Some(timestamp) }
+    // records from before a coin could be priced in anything but SOL end somewhere in this
+    if r.skip(8 * 4 + 32 + 1 + 1).is_none() || r.is_empty() { return .Some(coin) }
+    let quote = read_key(mut r)?
+    if quote != solana.ids.SYSTEM && quote != solana.ids.WRAPPED_SOL { coin.quote_mint = .Some(quote) }
+    .Some(coin)
+}
+
+/// The first 8 bytes of SHA-256("account:BondingCurve").
+pub const CURVE_TAG: [u8; 8] = [23, 183, 248, 55, 96, 216, 172, 96]
+
+/// What a coin's curve says about it, from the data of the account `NewCoin.curve`.
+@derive(Copy, Eq)
+pub struct CurveOwner {
+    /// As `NewCoin.creator`.
+    pub creator: solana.Pubkey
+    /// What the coin is priced in. `.None` is SOL.
+    pub quote_mint: Option<solana.Pubkey>
+    /// Whether the curve has sold all its coins, and takes no more trades.
+    pub is_complete: bool
+}
+
+pub fn CurveOwner.parse(data: [u8]) -> Option<CurveOwner> {
+    let r = std.bytes.Reader.new(data)
+    if !std.slice.eq(r.take(8)?, CURVE_TAG) { return .None }
+    r.skip(8 * 5)?
+    let is_complete = r.u8()? != 0
+    let creator = read_key(mut r)?
+    r.skip(1 + 1)?
+    let quote = read_key(mut r)?
+    .Some(CurveOwner { creator, quote_mint: if quote == solana.ids.SYSTEM || quote == solana.ids.WRAPPED_SOL { .None } else { .Some(quote) }, is_complete })
+}
+
+/// A coin that moved from its curve to a PumpSwap pool.
+@derive(Eq)
+pub struct Graduation {
+    pub mint: solana.Pubkey
+    pub pool: solana.Pubkey
+    pub curve: solana.Pubkey
+    /// The wallet that ran the move, which anyone can.
+    pub user: solana.Pubkey
+    /// What went into the pool.
+    pub tokens: u64
+    pub quote_amount: u64
+    /// What the coin is priced in. `.None` is SOL.
+    pub quote_mint: Option<solana.Pubkey>
+    /// Unix time in seconds.
+    pub timestamp: Option<i64>
+}
+
+/// Reads the record from log data or from instruction data.
+pub fn Graduation.parse(data: [u8]) -> Option<Graduation> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, GRADUATION_TAG) { return .None }
+    let user = read_key(mut r)?
+    let mint = read_key(mut r)?
+    let tokens = r.u64_le()?
+    let quote_amount = r.u64_le()?
+    r.skip(8)? // what the move cost
+    let curve = read_key(mut r)?
+    let timestamp = r.i64_le()?
+    let pool = read_key(mut r)?
+    let quote_mint: Option<solana.Pubkey> = .None
+    if !r.is_empty() {
+        let quote = read_key(mut r)?
+        if quote != solana.ids.SYSTEM && quote != solana.ids.WRAPPED_SOL { quote_mint = .Some(quote) }
+    }
+    .Some(Graduation { mint, pool, curve, user, tokens, quote_amount, quote_mint, timestamp: .Some(timestamp) })
+}
+
+priv fn read_key(mut r: std.bytes.Reader) -> Option<solana.Pubkey> { solana.Pubkey.from_slice(r.take(32)?) }
+
+/// A length of four bytes and the text.
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let length = r.u32_le()?
+    let text = std.text.from_utf8(r.take(length.to_u64())?.to_vec()) catch { _ => return .None }
+    .Some(text)
+}

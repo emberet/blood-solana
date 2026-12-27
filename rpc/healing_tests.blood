@@ -90,6 +90,18 @@ test "healing: what was missed is fetched in order, and nothing comes twice" {
     }
 }
 
+test "healing: a transaction that somebody only tried out is no news" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        let blank = solana.Signature { bytes: [0; 64] }
+        plan([answer(1, 7), std.text.replace(live(7, 2, 100), "${sig(2)}", "$blank"), live(7, 3, 101)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "3"
+    }
+}
+
 test "healing: a drop before the first event is mended from the newest transaction before it" {
     provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
         Turns.add(history([(1, 90)]))
@@ -529,64 +541,69 @@ priv fn chain_reply(request: str) -> str needs { Chain, std.sys.Clock } fails { 
     history(list)
 }
 
+/// The second time, the server also forgets a tenth of its live news on a stream that looks fine, and the
+/// stream compares what came with the server's list.
 test "healing: whatever drops, every transaction comes exactly once" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let blocks: Vec<Block> = []
-    let feed: Vec<(u64, str)> = []
-    let at: u64 = 1_000
-    let slot: u64 = 1_000
-    for n in 1..201 {
-        // sometimes several in one slot, and sometimes a quiet time
-        let pause = if rng.below(12) == 0 { rng.below(40) } else { rng.below(3) }
-        slot += pause
-        at += pause * 400_000_000 + 1_000
-        blocks.push(Block { n, slot, at })
-        // live news comes up to three seconds late, so not in order
-        feed.push((at + rng.below(3_000_000_000), live(7, n, slot)))
-    }
-    feed.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
-    let end = at + 4_000_000_000
-    provide { FakeHost, http.Client.Stub(.empty()), ChainOf(blocks, seed), ChainServer } {
-        let lasts: Vec<u64> = []
-        for _ in 0..30 { lasts.push(rng.below(20_000_000_000)) }
-        Fake.change { s =>
-            s.feed = feed.clone()
-            s.lasts = lasts.clone()
-        }
-        for _ in 0..40 { plan([answer(1, 7)]) }
-        let h = open_healing(Healing { longest_wait_ms: 4_000 })?
-        defer h.close()
-        let _ = h.subscribe_logs(ADDRESS)?
-        let seen: Vec<u64> = []
-        for _ in 0..201 { seen.push(0) }
-        let drops: u64 = 0
-        let fetched: u64 = 0
-        while std.sys.Clock.now() < end + 60_000_000_000 {
-            if rng.below(300) == 0 { refuse(rng.below(4)) }
-            let .Some(x) = h.next(in_ms(rng.below(2_000)))? else { continue }
-            if x is .Reconnected { .. } { drops += 1 }
-            if x is .Gap { why, .. } {
-                // the one honest gap: the very first question failed, and it dropped before any news
-                let reason = if why is .Unavailable { reason: text } { text } else { "another gap" }
-                std.test.assert_eq("a gap", reason, "nothing had come before the drop to go on from")
-                assert !(seen.any { n => n > 0 })
-                continue
-            }
-            if x is .Event { what: .Logs(t), fetched: late, .. } {
-                let n = std.bytes.load_u64_le(t.signature.bytes, 0)
-                seen[n] += 1
-                if late { fetched += 1 }
-            }
-        }
-        // the first ones can be from before it looked, and then nobody asked for them
-        let missing: Vec<str> = []
-        let begun = false
+    for leaves_out in [false, true] {
+        let rng = std.rand.seeded(seed)
+        let blocks: Vec<Block> = []
+        let feed: Vec<(u64, str)> = []
+        let at: u64 = 1_000
+        let slot: u64 = 1_000
         for n in 1..201 {
-            if seen[n] > 0 { begun = true }
-            if seen[n] > 1 || (begun && seen[n] == 0) { missing.push("$n came ${seen[n]} times") }
+            // sometimes several in one slot, and sometimes a quiet time
+            let pause = if rng.below(12) == 0 { rng.below(40) } else { rng.below(3) }
+            slot += pause
+            at += pause * 400_000_000 + 1_000
+            blocks.push(Block { n, slot, at })
+            // live news comes up to three seconds late, so not in order
+            if leaves_out && rng.below(10) == 0 { continue }
+            feed.push((at + rng.below(3_000_000_000), live(7, n, slot)))
         }
-        let wrong = std.text.join(missing, ", ")
-        std.test.assert_eq("with $drops drops and $fetched fetched: $wrong", missing.len(), 0)
-        assert drops > 3 && fetched > 5
+        feed.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
+        let end = at + 4_000_000_000
+        provide { FakeHost, http.Client.Stub(.empty()), ChainOf(blocks, seed), ChainServer } {
+            let lasts: Vec<u64> = []
+            for _ in 0..30 { lasts.push(rng.below(20_000_000_000)) }
+            Fake.change { s =>
+                s.feed = feed.clone()
+                s.lasts = lasts.clone()
+            }
+            for _ in 0..40 { plan([answer(1, 7)]) }
+            let h = open_healing(Healing { longest_wait_ms: 4_000, check_every_ms: if leaves_out { 10_000 } else { 0 } })?
+            defer h.close()
+            let _ = h.subscribe_logs(ADDRESS)?
+            let seen: Vec<u64> = []
+            for _ in 0..201 { seen.push(0) }
+            let drops: u64 = 0
+            let fetched: u64 = 0
+            while std.sys.Clock.now() < end + 60_000_000_000 {
+                if rng.below(300) == 0 { refuse(rng.below(4)) }
+                let .Some(x) = h.next(in_ms(rng.below(2_000)))? else { continue }
+                if x is .Reconnected { .. } { drops += 1 }
+                if x is .Gap { why, .. } {
+                    // the one honest gap: the very first question failed, and it dropped before any news
+                    let reason = if why is .Unavailable { reason: text } { text } else { "another gap" }
+                    std.test.assert_eq("a gap", reason, "nothing had come before the drop to go on from")
+                    assert !(seen.any { n => n > 0 })
+                    continue
+                }
+                if x is .Event { what: .Logs(t), fetched: late, .. } {
+                    let n = std.bytes.load_u64_le(t.signature.bytes, 0)
+                    seen[n] += 1
+                    if late { fetched += 1 }
+                }
+            }
+            // the first ones can be from before it looked, and then nobody asked for them
+            let missing: Vec<str> = []
+            let begun = false
+            for n in 1..201 {
+                if seen[n] > 0 { begun = true }
+                if seen[n] > 1 || (begun && seen[n] == 0) { missing.push("$n came ${seen[n]} times") }
+            }
+            let wrong = std.text.join(missing, ", ")
+            std.test.assert_eq("with $drops drops and $fetched fetched: $wrong", missing.len(), 0)
+            assert drops > 3 && fetched > 5
+        }
     }
 }

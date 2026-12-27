@@ -72,3 +72,33 @@ pub fn PoolTrade.parse(data: [u8]) -> Option<PoolTrade> {
     trade.cashback = r.u64_le()?
     .Some(trade)
 }
+
+/// The first 8 bytes of SHA-256("event:CreatePoolEvent").
+pub const NEW_POOL_TAG: [u8; 8] = [177, 49, 12, 210, 160, 118, 167, 116]
+
+/// A pool that was just opened.
+@derive(Copy, Eq)
+pub struct NewPool {
+    pub pool: solana.Pubkey
+    pub base_mint: solana.Pubkey
+    pub quote_mint: solana.Pubkey
+    /// Whom PumpSwap counts as the coin's creator, if it is a pump.fun coin.
+    pub coin_creator: Option<solana.Pubkey>
+}
+
+/// Reads the record from log data or from instruction data. `.None` also for ones from before a coin's
+/// creator was in them.
+pub fn NewPool.parse(data: [u8]) -> Option<NewPool> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, solana.pump.EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, NEW_POOL_TAG) { return .None }
+    r.skip(8 + 2 + 32)? // the time, the pool's number and who opened it
+    let base_mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let quote_mint = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(1 + 1 + 8 * 7 + 1)?
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(32 * 3)? // the mint of the pool's shares, and where the tokens came from
+    let creator = solana.Pubkey.from_slice(r.take(32)?)?
+    .Some(NewPool { pool, base_mint, quote_mint, coin_creator: if creator == solana.ids.SYSTEM { .None } else { .Some(creator) } })
+}

@@ -146,6 +146,8 @@ pub enum Update {
 
 @derive(Eq)
 pub struct TransactionLogs {
+    /// All zeros if somebody only tried the transaction out on this server, which some servers tell too.
+    /// None that landed can have that. A `HealingStream` leaves those out.
     pub signature: solana.Signature
     /// It landed and paid its fee, but its instructions were undone.
     pub failed: bool
@@ -165,20 +167,30 @@ pub fn TransactionLogs.is_cut(t: TransactionLogs) -> bool { t.lines.contains(CUT
 pub fn TransactionLogs.pump_trades(t: TransactionLogs) -> Vec<solana.pump.TradeEvent> {
     let out: Vec<solana.pump.TradeEvent> = []
     if t.failed { return out }
-    let pump = "${solana.ids.PUMP_FUN}"
-    // for each program that is running, outermost first: is it pump.fun?
+    for data in logged_by(t, solana.ids.PUMP_FUN) {
+        if solana.pump.TradeEvent.parse(data) is .Some(trade) { out.push(trade) }
+    }
+    out
+}
+
+/// The records, `Program data: ...`, that this program itself logged, in order.
+priv fn logged_by(t: TransactionLogs, program: solana.Pubkey) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let name = "$program"
+    let mark = "Program data: "
+    // for each program that is running, outermost first: is it this one?
     let running: Vec<bool> = []
     for line in t.lines {
         // short lines can still follow a cut, but the start or end of a program may be missing
         if line == CUT { break }
-        if running.len() > 0 && running[running.len() - 1] {
-            if solana.pump.TradeEvent.from_log(line) is .Some(trade) {
-                out.push(trade)
-                continue
-            }
+        if line.starts_with(mark) {
+            if running.is_empty() || !running[running.len() - 1] { continue }
+            let text: view str = line[mark.len()..]
+            if (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)) is .Ok(data) { out.push(data) }
+            continue
         }
         match read_step(line) {
-            .Starts(program) => running.push(program == pump)
+            .Starts(started) => running.push(started == name)
             .Ends => running.truncate(running.len().saturating_sub(1))
             .Neither => ()
         }
