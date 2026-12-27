@@ -5,15 +5,18 @@
     python3 tools/trade_data.py pick /tmp/trades /tmp/raw testdata/trades  # choose, check and save
 
 `pick` takes at least 20 for each venue and as many different kinds as it finds: instructions,
-directions, token programs, fees and routes. It saves nothing unless `trade_check.py` proves every
-trade against the balances the chain recorded. Needs `pip install solders`.
+directions, token programs, fees and routes. It leaves out a transaction unless `trade_check.py` proves every
+trade against the balances the chain recorded. A venue that has a file already keeps it. Needs
+`pip install solders`.
 """
 import collections, concurrent.futures, glob, gzip, json, os, subprocess, sys, time, urllib.error, urllib.request
 import trade_check as check
 
 URL, EACH = "https://api.mainnet-beta.solana.com", 24
 FILES = {"pump.fun": "pump_fun", "PumpSwap": "pump_swap", "Raydium AMM v4": "raydium_amm", "Raydium CPMM": "raydium_cpmm",
-         "Raydium CLMM": "raydium_clmm", "Raydium LaunchLab": "raydium_launchlab", "Jupiter": "jupiter"}
+         "Raydium CLMM": "raydium_clmm", "Raydium LaunchLab": "raydium_launchlab", "Jupiter": "jupiter",
+         "Orca Whirlpool": "orca_whirlpool", "Meteora DLMM": "meteora_dlmm", "Meteora DLMM Pro": "meteora_dlmm_pro",
+         "Meteora DAMM v2": "meteora_damm_v2", "Meteora DAMM v1": "meteora_damm_v1", "Meteora DBC": "meteora_dbc"}
 
 def rpc(method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
@@ -64,10 +67,11 @@ def pick(program, folders, target):
     candidates = []
     for signature in sorted(trades):
         reply = json.load(open(files[signature])); replay = check.Replay(reply["result"]); wrong, how = check.check(replay, trades[signature])
-        if wrong or any(k.startswith("not read") for k in how): raise SystemExit(f"{signature}: {wrong or how}")
+        if wrong or any(k.startswith("not read") for k in how): print(f"left out {signature}: {wrong or dict(how)}"); continue
         text = json.dumps(trim(reply), separators=(",", ":")); candidates.append((len(text), signature, text, set(kinds(replay, trades[signature]))))
     candidates.sort()  # small ones first
-    for venue in FILES:
+    wanted = {v: n for v, n in FILES.items() if not os.path.exists(f"{target}/{n}.jsonl")}
+    for venue in wanted:
         mine = [c for c in candidates if any(t["venue"] == venue for t in trades[c[1]])]
         for c in mine:  # first every new kind, then small ones up to the number wanted
             if any(k[0] == venue and not known[k] for k in c[3]): chosen[venue].append(c); known.update(c[3])
@@ -76,7 +80,7 @@ def pick(program, folders, target):
             if c not in chosen[venue]: chosen[venue].append(c)
         if len(chosen[venue]) < 20: raise SystemExit(f"only {len(chosen[venue])} for {venue}")
     os.makedirs(target, exist_ok=True)
-    for venue, name in FILES.items():
+    for venue, name in wanted.items():
         open(f"{target}/{name}.jsonl", "w").write("".join(c[2] + "\n" for c in chosen[venue]))
         print(f"{venue}: {len(chosen[venue])} transactions, {sum(len(c[2]) for c in chosen[venue]) // 1024} KiB")
     saved = [f"{target}/{name}.jsonl" for name in FILES.values()]

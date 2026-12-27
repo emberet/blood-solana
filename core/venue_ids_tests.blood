@@ -1,7 +1,7 @@
 namespace solana.ids
 
 // Each address is as the project publishes it: pump-fun/pump-public-docs, raydium-io/raydium-idl,
-// raydium-io/raydium-amm and jup-ag/instruction-parser on GitHub.
+// raydium-io/raydium-amm and jup-ag/instruction-parser on GitHub, docs.orca.so and docs.meteora.ag.
 test "ids: every venue matches its base58 text" {
     assert PUMP_SWAP.to_base58() == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
     assert RAYDIUM_AMM.to_base58() == "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
@@ -9,4 +9,10 @@ test "ids: every venue matches its base58 text" {
     assert RAYDIUM_CLMM.to_base58() == "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
     assert RAYDIUM_LAUNCHLAB.to_base58() == "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
     assert JUPITER.to_base58() == "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    assert ORCA_WHIRLPOOL.to_base58() == "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"
+    assert METEORA_DLMM.to_base58() == "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    assert METEORA_DLMM_PRO.to_base58() == "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n"
+    assert METEORA_DAMM_V2.to_base58() == "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG"
+    assert METEORA_DAMM_V1.to_base58() == "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB"
+    assert METEORA_DBC.to_base58() == "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"
 }

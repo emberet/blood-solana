@@ -1,0 +1,184 @@
+/// Made-up swaps for what the saved mainnet ones cannot be relied on to have.
+namespace solana
+
+/// The plain swap of `trades_tests.blood`, 100 of A for 40 of B, run by another program: `accounts`
+/// and `data` are its instruction, and `record` what it sent to itself.
+priv fn swapped(program: Pubkey, accounts: [u8], data: [u8], record: [u8]) -> Receipt {
+    let r = plain_swap()
+    r.transaction.message.keys[CPMM] = program
+    r.transaction.message.instructions = [ran(CPMM, accounts, data)]
+    if record.len() > 0 { r.inner.push(inner(2, CPMM, [OTHER], record)) }
+    r
+}
+
+/// Two tags, the pool, and then these numbers of these widths.
+priv fn record_of(tag: [u8; 8], pool: u8, fields: [(u8, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(EVENT)
+    out.push_bytes(tag)
+    out.push_bytes(addr(pool).bytes)
+    for f in fields {
+        let (width, value) = f
+        for i in 0..width.to_u64() { out.push(if i < 8 { ((value >> (8 * i)) & 255).to_u8() } else { 0 }) }
+    }
+    out
+}
+
+const DLMM_ACCOUNTS: [u8; 13] = [POOL, OTHER, POOL_A, POOL_B, TRADER_A, TRADER_B, MINT_A, MINT_B, OTHER, OTHER, TRADER, TOKEN_1, TOKEN_1]
+
+/// `Swap3Evt` with fees of 5 for the pool, 2 for orders, 3 for Meteora and 4 for the referrer.
+priv fn dlmm_record(pool: u8, on_input: u64) -> Vec<u8> {
+    record_of(meteora.SWAP_3_TAG, pool, [(32, 0), (4, 0), (4, 0), (1, 1), (16, 9), (8, 100), (8, 100), (8, 40), (8, 40), (8, 0), (8, 5), (8, 3), (8, 2), (8, 4), (1, on_input), (1, 1)])
+}
+
+test "meteora: a DLMM swap has its fees, in the token they were taken in" {
+    for on_input in [0u64, 1] {
+        let got = swapped(ids.METEORA_DLMM, DLMM_ACCOUNTS, CALL_SWAP, dlmm_record(POOL, on_input)).trades()
+        assert got.len() == 1
+        let t = got[0]
+        assert t.venue == .MeteoraDlmm && t.pool == .Some(addr(POOL)) && t.trader == addr(TRADER) && t.amount_in == 100 && t.amount_out == 40
+        let mint = addr(if on_input == 1 { MINT_A } else { MINT_B })
+        assert t.fees == [TradeFee { kind: .Pool, mint, amount: 7 }, TradeFee { kind: .Protocol, mint, amount: 3 }, TradeFee { kind: .Platform, mint, amount: 4 }]
+    }
+}
+
+test "meteora: a referral fee to the trader's own account is not a fee" {
+    let accounts = DLMM_ACCOUNTS
+    accounts[9] = TRADER_A
+    let t = swapped(ids.METEORA_DLMM, accounts, CALL_SWAP, dlmm_record(POOL, 1)).trades()[0]
+    assert t.fees.len() == 2 && !(t.fees.any { f => f.kind is .Platform })
+}
+
+test "meteora: a swap keeps its amounts without a record, or with one of another pool" {
+    let none: Vec<u8> = []
+    for record in [none, dlmm_record(OTHER, 1), dlmm_record(POOL, 2)] {
+        let t = swapped(ids.METEORA_DLMM, DLMM_ACCOUNTS, CALL_SWAP2, record).trades()[0]
+        assert t.amount_in == 100 && t.amount_out == 40 && t.fees.is_empty()
+    }
+}
+
+test "meteora: an instruction of another program, or for other tokens, is not a swap" {
+    // only DBC has this one
+    assert swapped(ids.METEORA_DLMM, DLMM_ACCOUNTS, CALL_SWAP2_HOOK, []).trades().is_empty()
+    let accounts = DLMM_ACCOUNTS
+    accounts[7] = OTHER
+    assert swapped(ids.METEORA_DLMM, accounts, CALL_SWAP, []).trades().is_empty()
+}
+
+test "meteora: the newest record is used, and older ones still work" {
+    let pool = addr(POOL)
+    // DLMM's oldest: 9 in all, of which 3 for Meteora and 1 for the referrer
+    let oldest = record_of(meteora.SWAP_TAG, POOL, [(32, 0), (4, 0), (4, 0), (8, 100), (8, 40), (1, 1), (8, 9), (8, 3), (16, 7), (8, 1)])
+    let .Some(old) = meteora.Swap.parse_dlmm(oldest) else { fail NotFound {} }
+    assert old.pool == .Some(pool) && old.pool_fee == 5 && old.protocol_fee == 3 && old.referral_fee == 1 && old.fee_on_input
+    let r = swapped(ids.METEORA_DLMM, DLMM_ACCOUNTS, CALL_SWAP, oldest)
+    r.inner.push(inner(2, CPMM, [OTHER], dlmm_record(POOL, 0)))
+    assert r.trades()[0].fees[0] == TradeFee { kind: .Pool, mint: addr(MINT_B), amount: 7 }
+    // DBC's second, for a buy of 100 of which 90 was swapped
+    let .Some(second) = meteora.Swap.parse_dbc(record_of(meteora.EVT_SWAP_2_TAG, POOL, [(32, 0), (1, 1), (1, 0), (8, 0), (8, 0), (1, 0), (8, 100), (8, 90), (8, 0), (8, 40), (16, 0), (8, 8), (8, 2), (8, 0)])) else { fail NotFound {} }
+    assert second.fee_on_input && second.amount_in == 100 && second.amount_out == 40 && second.pool_fee == 8 && second.protocol_fee == 2
+    // and its first
+    let .Some(first) = meteora.Swap.parse_dbc(record_of(meteora.EVT_SWAP_TAG, POOL, [(32, 0), (1, 1), (1, 0), (8, 0), (8, 0), (8, 100), (8, 40), (16, 0), (8, 8), (8, 2), (8, 0), (8, 100), (8, 0)])) else { fail NotFound {} }
+    assert !first.fee_on_input && first.amount_in == 100 && first.pool_fee == 8
+}
+
+test "meteora: fees that are more than they can be are refused" {
+    // more for Meteora than in all
+    assert meteora.Swap.parse_dlmm(record_of(meteora.SWAP_TAG, POOL, [(32, 0), (4, 0), (4, 0), (8, 100), (8, 40), (1, 1), (8, 2), (8, 3), (16, 7), (8, 0)])).is_none()
+    // DAMM v1's record is DLMM's tag with less after it, and the other way round
+    let short = record_of(meteora.SWAP_TAG, POOL, [])
+    short.truncate(16)
+    for n in [100u64, 40, 5, 3, 1] { short.push_u64_le(n) }
+    assert meteora.Swap.parse_damm_v1(short) is .Some(s) && s.pool.is_none() && s.pool_fee == 5 && s.referral_fee == 1
+    assert meteora.Swap.parse_dlmm(short).is_none()
+    short.push(0)
+    assert meteora.Swap.parse_damm_v1(short).is_none()
+}
+
+// ---- Orca ----
+
+/// `Traded`, as a line of the log.
+priv fn traded(pool: u8, fee: u64) -> str {
+    let data: Vec<u8> = []
+    data.push_bytes(orca.TRADED_TAG)
+    data.push_bytes(addr(pool).bytes)
+    data.push(1)
+    for _ in 0..4 { data.push_u64_le(0) }
+    for n in [100u64, 40, 0, 0, fee, 1] { data.push_u64_le(n) }
+    "Program data: ${std.enc.base64_str(data, .Standard)}"
+}
+
+/// The log of an instruction that ran two transfers and wrote these lines.
+priv fn orca_log(lines: [str]) -> Vec<str> {
+    let me = ids.ORCA_WHIRLPOOL
+    let token = ids.TOKEN
+    let out: Vec<str> = ["Program $me invoke [1]"]
+    for _ in 0..2 {
+        out.push("Program $token invoke [2]")
+        out.push("Program $token success")
+    }
+    for l in lines { out.push(l.clone()) }
+    out.push("Program $me success")
+    out
+}
+
+/// `swap`, with this byte for its direction.
+priv fn orca_swap(direction: u8) -> Receipt {
+    let data: Vec<u8> = []
+    data.push_bytes(CALL_SWAP)
+    for _ in 0..33 { data.push(0) }
+    data.push(direction)
+    let r = swapped(ids.ORCA_WHIRLPOOL, [TOKEN_1, TRADER, POOL, TRADER_A, POOL_A, TRADER_B, POOL_B], data, [])
+    r.logs = orca_log([traded(POOL, 6)])
+    r
+}
+
+test "orca: a swap has its fees, in the token that went in" {
+    let got = orca_swap(1).trades()
+    assert got.len() == 1 && got[0].venue == .OrcaWhirlpool && got[0].pool == .Some(addr(POOL)) && got[0].trader == addr(TRADER)
+    assert got[0].fees == [TradeFee { kind: .Pool, mint: addr(MINT_A), amount: 6 }, TradeFee { kind: .Protocol, mint: addr(MINT_A), amount: 1 }]
+    // the tokens went the other way than the instruction says, or it says neither
+    assert orca_swap(0).trades().is_empty() && orca_swap(2).trades().is_empty()
+}
+
+/// `two_hop_swap_v2` from A to B, through an account of the first pool that holds another token.
+priv fn two_hops(lines: [str]) -> Receipt {
+    let accounts: [u8; 15] = [POOL, OTHER, MINT_A, STRANGER, MINT_B, TOKEN_1, TOKEN_1, TOKEN_1, TRADER_A, POOL_A, JUP, PUMP, POOL_B, TRADER_B, TRADER]
+    let r = swapped(ids.ORCA_WHIRLPOOL, accounts, CALL_TWO_HOPS_V2, [])
+    r.tokens_before.push(holds(JUP, STRANGER, 50))
+    r.logs = orca_log(lines)
+    r
+}
+
+test "orca: a swap through two pools counts once, with the fees of both" {
+    let got = two_hops([traded(POOL, 6), traded(OTHER, 8)]).trades()
+    assert got.len() == 1 && got[0].pool.is_none() && got[0].amount_in == 100 && got[0].amount_out == 40
+    assert got[0].fees[0] == TradeFee { kind: .Pool, mint: addr(MINT_A), amount: 6 } && got[0].fees[2] == TradeFee { kind: .Pool, mint: addr(STRANGER), amount: 8 }
+    // records of other pools, or of one hop only, are not used
+    assert two_hops([traded(OTHER, 6), traded(POOL, 8)]).trades()[0].fees.is_empty()
+    assert two_hops([traded(POOL, 6)]).trades()[0].fees.is_empty()
+}
+
+test "orca and meteora: random records never crash the readers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let tags = [
+        orca.TRADED_TAG, meteora.SWAP_TAG, meteora.SWAP_2_TAG, meteora.SWAP_3_TAG, meteora.EVT_SWAP_TAG
+        meteora.EVT_SWAP_2_TAG, meteora.EVT_SWAP_3_TAG, meteora.EVT_SWAP_2_HOOK_TAG, meteora.EVT_SWAP_3_HOOK_TAG
+    ]
+    let read: u64 = 0
+    for _ in 0..3_000 {
+        let data: Vec<u8> = []
+        if rng.below(2) == 0 { data.push_bytes(EVENT) }
+        data.push_bytes(tags[rng.below(tags.len())])
+        let small = rng.below(3) > 0
+        for _ in 0..rng.below(300) { data.push(if small { rng.below(3).to_u8() } else { rng.below(256).to_u8() }) }
+        if orca.Swap.parse(data).is_some() { read += 1 }
+        if meteora.Swap.parse_dlmm(data).is_some() { read += 1 }
+        if meteora.Swap.parse_dlmm_pro(data).is_some() { read += 1 }
+        if meteora.Swap.parse_damm_v2(data).is_some() { read += 1 }
+        if meteora.Swap.parse_damm_v1(data).is_some() { read += 1 }
+        if meteora.Swap.parse_dbc(data).is_some() { read += 1 }
+    }
+    // some of them are whole
+    assert read > 0
+}

@@ -5,7 +5,10 @@
 namespace solana
 
 @derive(Copy, Eq)
-pub enum Venue { PumpFun, PumpSwap, RaydiumAmm, RaydiumCpmm, RaydiumClmm, RaydiumLaunchLab, Jupiter }
+pub enum Venue {
+    PumpFun, PumpSwap, RaydiumAmm, RaydiumCpmm, RaydiumClmm, RaydiumLaunchLab, Jupiter
+    OrcaWhirlpool, MeteoraDlmm, MeteoraDlmmPro, MeteoraDammV2, MeteoraDammV1, MeteoraDbc
+}
 
 impl std.Show for Venue {
     fn show(v: Venue, mut s: str) {
@@ -17,6 +20,12 @@ impl std.Show for Venue {
             .RaydiumClmm => "Raydium CLMM"
             .RaydiumLaunchLab => "Raydium LaunchLab"
             .Jupiter => "Jupiter"
+            .OrcaWhirlpool => "Orca Whirlpool"
+            .MeteoraDlmm => "Meteora DLMM"
+            .MeteoraDlmmPro => "Meteora DLMM Pro"
+            .MeteoraDammV2 => "Meteora DAMM v2"
+            .MeteoraDammV1 => "Meteora DAMM v1"
+            .MeteoraDbc => "Meteora DBC"
         })
     }
 }
@@ -24,7 +33,9 @@ impl std.Show for Venue {
 /// Who a fee is for.
 @derive(Copy, Eq)
 pub enum FeeKind {
-    /// The pool, and so whoever put tokens in it. Raydium's own part of a CPMM fee is in this too.
+    /// The pool, and so whoever put tokens in it. Raydium's own part of a CPMM fee is in this too. On
+    /// Meteora's DBC there is nobody like that yet, and it is for the app that launched the coin and
+    /// perhaps its creator.
     Pool
     /// The venue.
     Protocol
@@ -32,7 +43,7 @@ pub enum FeeKind {
     Creator
     /// Back to the trader later, on some pump.fun coins.
     Cashback
-    /// The app that the trade or the coin came from.
+    /// The app that the trade, the coin or the pool came from.
     Platform
     /// Kept by the token itself, out of what the trader sent or of what was sent to the trader. It is
     /// not listed if the balances cannot tell how much that was, or for a token in the middle of a
@@ -51,8 +62,8 @@ pub struct Trade {
     pub pool: Option<Pubkey>
     /// Whose tokens were spent. For a trade that a program made for itself, that program's account.
     pub trader: Pubkey
-    /// SOL counts as wrapped SOL here, `solana.ids.WRAPPED_SOL`. A Jupiter route can end in the token
-    /// it started with, to gain from a difference in prices, and then both are the same.
+    /// SOL counts as wrapped SOL here, `solana.ids.WRAPPED_SOL`. A route can end in the token it started
+    /// with, to gain from a difference in prices, and then both are the same.
     pub token_in: Pubkey
     pub token_out: Pubkey
     /// What the trader paid, fees included, in the token's smallest unit.
@@ -71,7 +82,7 @@ pub struct Trade {
 /// happened.
 ///
 /// A route counts once, from its first token to its last. That holds for Jupiter and for
-/// PumpSwap's `multi_hop_swap`, and what a route did inside a pool is not listed again. Other
+/// PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`, and what a route did inside a pool is not listed again. Other
 /// apps' routes are listed as the separate trades they make.
 pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
     if r.failed { return [] }
@@ -197,6 +208,12 @@ priv fn Receipt.pool_trade(r: Receipt, steps: [Step], at: u64, end: u64, records
     if program == ids.RAYDIUM_CPMM { return r.cpmm_trade(steps, at, end, records) }
     if program == ids.RAYDIUM_CLMM { return r.clmm_trade(steps, at, end, records) }
     if program == ids.RAYDIUM_LAUNCHLAB { return r.launch_trade(steps, at, end) }
+    if program == ids.ORCA_WHIRLPOOL { return orca_trade(r, steps, at, end, records) }
+    if program == ids.METEORA_DLMM { return meteora_trade(r, steps, at, end, records, .MeteoraDlmm) }
+    if program == ids.METEORA_DLMM_PRO { return meteora_trade(r, steps, at, end, records, .MeteoraDlmmPro) }
+    if program == ids.METEORA_DAMM_V2 { return meteora_trade(r, steps, at, end, records, .MeteoraDammV2) }
+    if program == ids.METEORA_DAMM_V1 { return meteora_trade(r, steps, at, end, records, .MeteoraDammV1) }
+    if program == ids.METEORA_DBC { return meteora_trade(r, steps, at, end, records, .MeteoraDbc) }
     .None
 }
 

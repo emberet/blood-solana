@@ -139,6 +139,9 @@ priv fn Receipt.mint_of(r: Receipt, account: u64) -> Option<Pubkey> {
     found
 }
 
+/// `Receipt.mint_of` for other files.
+priv fn mint_held_by(r: Receipt, account: u64) -> Option<Pubkey> { r.mint_of(account) }
+
 /// What a token account held, which is nothing if it is not listed.
 priv fn held(balances: [TokenBalance], account: u64) -> u64 {
     for b in balances {
@@ -225,6 +228,8 @@ priv fn paid_from(r: Receipt, all: [Step], steps: [Step], source: u64, round_tri
     let mint = r.mint_of(source)
     for i in 0..steps.len() {
         let .Some(m) = move_in(steps, i) else { continue }
+        // an account that pays itself, such as a referral fee to a trader's own account
+        if m.source == m.dest { continue }
         if m.source == .Some(source) {
             out = sum(out, m.amount?)?
             if mint.is_none() { mint = r.mint_of_move(m) }
@@ -247,6 +252,7 @@ priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bo
     let mint = r.mint_of(dest)
     for i in 0..steps.len() {
         let .Some(m) = move_in(steps, i) else { continue }
+        if m.source == m.dest { continue }
         if m.source == .Some(dest) && !round_trip { out = sum(out, m.amount?)? }
         if m.dest != .Some(dest) { continue }
         amount = sum(amount, m.amount?)?

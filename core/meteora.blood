@@ -1,0 +1,230 @@
+/// Meteora's own records of a trade, from its five trading programs.
+///
+/// The layouts are from the programs' published IDLs, in dlmm-sdk, dlmm-pro-sdk, damm-v2-sdk,
+/// damm-v1-sdk and dynamic-bonding-curve-sdk at github.com/MeteoraAg. Two programs can use one tag for
+/// different contents, so each has its own function here. Only trust a record that the program
+/// itself wrote: `solana.Receipt.trades` checks that.
+namespace solana.meteora
+
+/// What each program records about a swap. The fees do not overlap: together they are all of it.
+@derive(Copy, Eq)
+pub struct Swap {
+    /// `.None` from DAMM v1, which does not say.
+    pub pool: Option<solana.Pubkey>
+    /// What the trader sent, before the input token's own transfer fee.
+    pub amount_in: u64
+    /// What the trader got, after the output token's own transfer fee. A record from before Meteora
+    /// told the two apart has it before that fee.
+    pub amount_out: u64
+    pub input_transfer_fee: u64
+    pub output_transfer_fee: u64
+    /// Whether the fees below are in the input token.
+    pub fee_on_input: bool
+    /// For whoever put tokens in the pool, limit orders included. On DBC it is for the app that
+    /// launched the coin, which can share it with the coin's creator.
+    pub pool_fee: u64
+    pub protocol_fee: u64
+    /// For whoever sent the trade.
+    pub referral_fee: u64
+    /// For the app that the pool came from.
+    pub partner_fee: u64
+}
+
+/// The first 8 bytes of SHA-256("event:Swap"), a name that DLMM and DAMM v1 share.
+pub const SWAP_TAG: [u8; 8] = [81, 108, 227, 190, 205, 208, 10, 196]
+/// Of "event:Swap2Evt" and "event:Swap3Evt", DLMM's newer records. It writes all three for a swap.
+pub const SWAP_2_TAG: [u8; 8] = [46, 116, 82, 215, 148, 27, 84, 77]
+pub const SWAP_3_TAG: [u8; 8] = [243, 37, 128, 57, 200, 30, 159, 216]
+/// Of "event:EvtSwap", a name that DLMM Pro and DBC share.
+pub const EVT_SWAP_TAG: [u8; 8] = [27, 60, 21, 213, 138, 170, 187, 147]
+/// Of "event:EvtSwap2", a name that DAMM v2 and DBC share.
+pub const EVT_SWAP_2_TAG: [u8; 8] = [189, 66, 51, 168, 38, 80, 117, 153]
+/// Of "event:EvtSwap3", DBC's newest record. It writes all three for a swap.
+pub const EVT_SWAP_3_TAG: [u8; 8] = [187, 119, 248, 13, 175, 255, 64, 63]
+/// Of "event:EvtSwap2WithTransferHook" and "event:EvtSwap3WithTransferHook", which DBC writes instead
+/// for coins with a transfer hook.
+pub const EVT_SWAP_2_HOOK_TAG: [u8; 8] = [134, 59, 168, 120, 94, 51, 114, 231]
+pub const EVT_SWAP_3_HOOK_TAG: [u8; 8] = [156, 88, 188, 49, 227, 146, 165, 93]
+
+/// A record from its tag on. A program can write a record to the log, or send it to itself with
+/// another tag in front.
+priv fn unwrapped(data: [u8]) -> Option<[u8]> {
+    let from: u64 = if data.len() >= 8 && std.slice.eq(data[..8], solana.pump.EVENT_CALL_TAG) { 8 } else { 0 }
+    if data.len() < from + 8 { .None } else { .Some(data[from..]) }
+}
+
+/// Reads DLMM's record, any of the three. The oldest gives the fees of the pool and of limit orders
+/// only together with the rest, and is from when all fees were in the input token.
+pub fn Swap.parse_dlmm(data: [u8]) -> Option<Swap> {
+    let body = unwrapped(data)?
+    let tag = body[..8]
+    let r = std.bytes.Reader.new(body[8..])
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(32 + 4 + 4)? // the user, and the bins it went from and to
+    if std.slice.eq(tag, SWAP_TAG) {
+        let amount_in = r.u64_le()?
+        let amount_out = r.u64_le()?
+        r.skip(1)?
+        let all = r.u64_le()?
+        let protocol_fee = r.u64_le()?
+        r.skip(16)?
+        let referral_fee = r.u64_le()?
+        let pool_fee = less(less(all, protocol_fee)?, referral_fee)?
+        return .Some(Swap { pool: .Some(pool), amount_in, amount_out, input_transfer_fee: 0, output_transfer_fee: 0, fee_on_input: true, pool_fee, protocol_fee, referral_fee, partner_fee: 0 })
+    }
+    let newest = std.slice.eq(tag, SWAP_3_TAG)
+    if !newest && !std.slice.eq(tag, SWAP_2_TAG) { return .None }
+    r.skip(1 + 16)? // the direction and the rate
+    let amount_in = r.u64_le()?
+    let reached_pool = if newest { r.u64_le()? } else { amount_in }
+    let left_pool: u64 = 0
+    if newest { left_pool = r.u64_le()? } else { r.skip(8)? }
+    let amount_out = r.u64_le()?
+    if newest { r.skip(8)? } else { left_pool = amount_out }
+    let market_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let order_fee = r.u64_le()?
+    let referral_fee = r.u64_le()?
+    let fee_on_input = flag(r.u8()?)?
+    .Some(Swap {
+        pool: .Some(pool), amount_in, amount_out
+        input_transfer_fee: less(amount_in, reached_pool)?, output_transfer_fee: less(left_pool, amount_out)?
+        fee_on_input, pool_fee: more(market_fee, order_fee)?, protocol_fee, referral_fee, partner_fee: 0
+    })
+}
+
+/// Reads DLMM Pro's record.
+pub fn Swap.parse_dlmm_pro(data: [u8]) -> Option<Swap> {
+    let body = unwrapped(data)?
+    let tag = body[..8]
+    let r = std.bytes.Reader.new(body[8..])
+    if !std.slice.eq(tag, EVT_SWAP_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(4 + 4 + 16 + 16 + 1)? // the tick and the price before and after, and the direction
+    let amount_in = r.u64_le()?
+    r.skip(8)?
+    let amount_out = r.u64_le()?
+    let input_transfer_fee = r.u64_le()?
+    let output_transfer_fee = r.u64_le()?
+    let market_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let order_fee = r.u64_le()?
+    let referral_fee = r.u64_le()?
+    let partner_fee = r.u64_le()?
+    let fee_on_input = flag(r.u8()?)?
+    r.skip(1)?
+    .Some(Swap { pool: .Some(pool), amount_in, amount_out, input_transfer_fee, output_transfer_fee, fee_on_input, pool_fee: more(market_fee, order_fee)?, protocol_fee, referral_fee, partner_fee })
+}
+
+/// Reads DAMM v2's record.
+pub fn Swap.parse_damm_v2(data: [u8]) -> Option<Swap> {
+    let body = unwrapped(data)?
+    let tag = body[..8]
+    let r = std.bytes.Reader.new(body[8..])
+    if !std.slice.eq(tag, EVT_SWAP_2_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    let a_to_b = match r.u8()? {
+        0 => true
+        1 => false
+        _ => return .None
+    }
+    // 0 takes fees from what comes out, and 1 and 2 always from token B
+    let fee_on_input = match r.u8()? {
+        0 => false
+        1 | 2 => !a_to_b
+        _ => return .None
+    }
+    r.skip(1 + 8 + 8 + 1)? // whether there is a referral, and what was asked for
+    let reached_pool = r.u64_le()?
+    r.skip(8 + 8 + 8 + 16)?
+    let claimed_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let kept_fee = r.u64_le()?
+    let referral_fee = r.u64_le()?
+    let amount_in = r.u64_le()?
+    let left_pool = r.u64_le()?
+    let amount_out = r.u64_le()?
+    r.skip(8 * 3)?
+    .Some(Swap {
+        pool: .Some(pool), amount_in, amount_out
+        input_transfer_fee: less(amount_in, reached_pool)?, output_transfer_fee: less(left_pool, amount_out)?
+        fee_on_input, pool_fee: more(claimed_fee, kept_fee)?, protocol_fee, referral_fee, partner_fee: 0
+    })
+}
+
+/// Reads DAMM v1's record. Its fees are in the input token.
+pub fn Swap.parse_damm_v1(data: [u8]) -> Option<Swap> {
+    let body = unwrapped(data)?
+    let tag = body[..8]
+    let r = std.bytes.Reader.new(body[8..])
+    if !std.slice.eq(tag, SWAP_TAG) { return .None }
+    let amount_in = r.u64_le()?
+    let amount_out = r.u64_le()?
+    let pool_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let referral_fee = r.u64_le()?
+    // DLMM's record has the same tag and is longer
+    if !r.is_empty() { return .None }
+    .Some(Swap { pool: .None, amount_in, amount_out, input_transfer_fee: 0, output_transfer_fee: 0, fee_on_input: true, pool_fee, protocol_fee, referral_fee, partner_fee: 0 })
+}
+
+/// Reads DBC's record, any of the three, for coins with or without a transfer hook.
+pub fn Swap.parse_dbc(data: [u8]) -> Option<Swap> {
+    let body = unwrapped(data)?
+    let tag = body[..8]
+    let r = std.bytes.Reader.new(body[8..])
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(32)?
+    // 0 sells the coin and 1 buys it
+    let is_sell = match r.u8()? {
+        0 => true
+        1 => false
+        _ => return .None
+    }
+    if std.slice.eq(tag, EVT_SWAP_3_TAG) || std.slice.eq(tag, EVT_SWAP_3_HOOK_TAG) {
+        r.skip(1 + 1)?
+        let fee_in_coin = flag(r.u8()?)?
+        let amount_in = r.u64_le()?
+        let reached_pool = r.u64_le()?
+        let left_pool = r.u64_le()?
+        let amount_out = r.u64_le()?
+        let pool_fee = r.u64_le()?
+        let protocol_fee = r.u64_le()?
+        let referral_fee = r.u64_le()?
+        r.skip(16 + 8 + 8)?
+        return .Some(Swap {
+            pool: .Some(pool), amount_in, amount_out
+            input_transfer_fee: less(amount_in, reached_pool)?, output_transfer_fee: less(left_pool, amount_out)?
+            fee_on_input: fee_in_coin == is_sell, pool_fee, protocol_fee, referral_fee, partner_fee: 0
+        })
+    }
+    let second = std.slice.eq(tag, EVT_SWAP_2_TAG) || std.slice.eq(tag, EVT_SWAP_2_HOOK_TAG)
+    if !second && !std.slice.eq(tag, EVT_SWAP_TAG) { return .None }
+    r.skip(1 + 8 + 8)? // whether there is a referral, and what was asked for
+    if second { r.skip(1)? }
+    // the older records do not say which side the fees are on, but how much of the input was swapped
+    let first = r.u64_le()?
+    let swapped = if second { r.u64_le()? } else { first }
+    if second { r.skip(8)? }
+    let amount_out = r.u64_le()?
+    r.skip(16)?
+    let pool_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let referral_fee = r.u64_le()?
+    let amount_in = if second { first } else { r.u64_le()? }
+    if swapped > amount_in { return .None }
+    .Some(Swap { pool: .Some(pool), amount_in, amount_out, input_transfer_fee: 0, output_transfer_fee: 0, fee_on_input: swapped < amount_in, pool_fee, protocol_fee, referral_fee, partner_fee: 0 })
+}
+
+priv fn less(a: u64, b: u64) -> Option<u64> { if b > a { .None } else { .Some(a - b) } }
+
+priv fn more(a: u64, b: u64) -> Option<u64> { if a > std.u64.MAX - b { .None } else { .Some(a + b) } }
+
+/// A byte that must be 0 or 1.
+priv fn flag(b: u8) -> Option<bool> {
+    match b {
+        0 => .Some(false)
+        1 => .Some(true)
+        _ => .None
+    }
+}

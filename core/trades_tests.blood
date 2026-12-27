@@ -208,6 +208,13 @@ test "trades: change that comes back is not counted as paid" {
     assert r.trades()[0].amount_in == 70
 }
 
+test "trades: what an account pays itself is neither paid nor received" {
+    let r = plain_swap()
+    r.inner.push(inner(2, TOKEN_1, [TRADER_A, TRADER_A, TRADER], sends(7)))
+    r.inner.push(inner(2, TOKEN_1, [TRADER_B, TRADER_B, TRADER], sends(9)))
+    assert r.trades() == plain_swap().trades()
+}
+
 // ---- Jupiter ----
 
 const EVENT: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d]

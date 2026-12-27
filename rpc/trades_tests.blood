@@ -2,7 +2,10 @@
 /// proved each expected trade against the balances the chain recorded.
 namespace solana.rpc
 
-priv const VENUES: [str; 7] = ["pump_fun", "pump_swap", "raydium_amm", "raydium_cpmm", "raydium_clmm", "raydium_launchlab", "jupiter"]
+priv const VENUES: [str; 13] = [
+    "pump_fun", "pump_swap", "raydium_amm", "raydium_cpmm", "raydium_clmm", "raydium_launchlab", "jupiter"
+    "orca_whirlpool", "meteora_dlmm", "meteora_dlmm_pro", "meteora_damm_v2", "meteora_damm_v1", "meteora_dbc"
+]
 
 /// Tests run from the top of the repository or from this package's folder.
 priv fn trade_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {

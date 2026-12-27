@@ -85,3 +85,39 @@ pub const JUPITER: solana.Pubkey = solana.Pubkey { bytes: [
     4, 121, 213, 91, 242, 49, 192, 110, 238, 116, 197, 110, 206, 104, 21, 7,
     253, 177, 178, 222, 163, 244, 142, 81, 2, 177, 205, 162, 86, 188, 19, 143,
 ] }
+
+/// Orca's Whirlpools, its concentrated pools. `whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc`
+pub const ORCA_WHIRLPOOL: solana.Pubkey = solana.Pubkey { bytes: [
+    14, 3, 104, 95, 142, 144, 144, 83, 228, 88, 18, 28, 102, 245, 167, 106,
+    237, 199, 112, 106, 161, 28, 130, 248, 170, 149, 42, 143, 43, 120, 121, 169,
+] }
+
+/// Meteora's DLMM pools. `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo`
+pub const METEORA_DLMM: solana.Pubkey = solana.Pubkey { bytes: [
+    4, 233, 225, 47, 188, 132, 232, 38, 201, 50, 204, 233, 226, 100, 12, 206,
+    21, 89, 12, 28, 98, 115, 176, 146, 87, 8, 186, 59, 133, 32, 176, 188,
+] }
+
+/// Meteora's DLMM Pro pools. `dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n`
+pub const METEORA_DLMM_PRO: solana.Pubkey = solana.Pubkey { bytes: [
+    9, 82, 193, 92, 137, 215, 229, 123, 78, 186, 119, 81, 151, 77, 54, 244,
+    233, 210, 132, 104, 162, 104, 45, 253, 253, 46, 79, 140, 86, 126, 14, 111,
+] }
+
+/// Meteora's standard pools, DAMM v2. `cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG`
+pub const METEORA_DAMM_V2: solana.Pubkey = solana.Pubkey { bytes: [
+    9, 45, 33, 53, 101, 122, 21, 156, 43, 135, 212, 182, 106, 112, 219, 142,
+    151, 82, 56, 159, 247, 106, 175, 32, 108, 237, 6, 58, 56, 249, 90, 237,
+] }
+
+/// Meteora's older standard pools, DAMM v1. `Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB`
+pub const METEORA_DAMM_V1: solana.Pubkey = solana.Pubkey { bytes: [
+    204, 248, 2, 212, 204, 204, 132, 215, 251, 33, 181, 247, 59, 73, 216, 26,
+    22, 197, 180, 200, 142, 227, 35, 148, 225, 201, 29, 53, 136, 204, 64, 128,
+] }
+
+/// Meteora's Dynamic Bonding Curve, where new coins trade before they get a pool. `dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN`
+pub const METEORA_DBC: solana.Pubkey = solana.Pubkey { bytes: [
+    9, 96, 12, 165, 36, 247, 177, 183, 214, 204, 177, 195, 151, 58, 160, 51,
+    13, 25, 3, 218, 96, 28, 201, 181, 222, 227, 198, 98, 180, 202, 209, 73,
+] }

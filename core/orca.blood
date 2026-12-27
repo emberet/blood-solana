@@ -1,0 +1,45 @@
+/// Orca's own record of a trade in a Whirlpool.
+///
+/// The layout is from `programs/whirlpool/src/events.rs` in github.com/orca-so/whirlpools. Only trust a
+/// record that Orca's program wrote: `solana.Receipt.trades` checks that.
+namespace solana.orca
+
+/// The first 8 bytes of SHA-256("event:Traded").
+pub const TRADED_TAG: [u8; 8] = [225, 202, 73, 175, 147, 43, 160, 150]
+
+/// A swap in one pool. A swap through two pools has two of these.
+@derive(Copy, Eq)
+pub struct Swap {
+    pub pool: solana.Pubkey
+    /// Whether the pool's token A went in.
+    pub a_to_b: bool
+    /// What the trader sent, before the input token's own transfer fee.
+    pub amount_in: u64
+    /// What left the pool, before the output token's own transfer fee.
+    pub amount_out: u64
+    pub input_transfer_fee: u64
+    pub output_transfer_fee: u64
+    /// Both fees are in the input token.
+    pub pool_fee: u64
+    pub protocol_fee: u64
+}
+
+/// Reads the record from log data.
+pub fn Swap.parse(data: [u8]) -> Option<Swap> {
+    let r = std.bytes.Reader.new(data)
+    if !std.slice.eq(r.take(8)?, TRADED_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    let a_to_b = match r.u8()? {
+        0 => false
+        1 => true
+        _ => return .None
+    }
+    r.skip(16 + 16)? // the price before and after
+    let amount_in = r.u64_le()?
+    let amount_out = r.u64_le()?
+    let input_transfer_fee = r.u64_le()?
+    let output_transfer_fee = r.u64_le()?
+    let pool_fee = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    .Some(Swap { pool, a_to_b, amount_in, amount_out, input_transfer_fee, output_transfer_fee, pool_fee, protocol_fee })
+}

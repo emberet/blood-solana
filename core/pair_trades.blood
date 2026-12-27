@@ -1,0 +1,179 @@
+/// Swaps in the pools of Orca and Meteora, for `Receipt.trades`.
+namespace solana
+
+/// Where an instruction keeps the accounts that matter, from 0.
+@derive(Copy)
+priv struct PairPlaces {
+    /// `.None` for a swap through two pools.
+    pool: Option<u64>
+    trader: u64
+    source: u64
+    dest: u64
+    /// The mints of the pool's two tokens, in either order, or of the input and the output. Not
+    /// every instruction names them.
+    mints: Option<(u64, u64)>
+    /// The account that gets the referral fee, if the venue has one.
+    referral: Option<u64> = .None
+}
+
+// the first 8 bytes of SHA-256("global:<name>"), for names that several programs share
+const CALL_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200]
+const CALL_SWAP2: [u8; 8] = [65, 75, 63, 76, 235, 91, 91, 136]
+const CALL_SWAP_V2: [u8; 8] = [43, 4, 237, 11, 26, 201, 30, 98]
+
+/// A swap between two token accounts, without its fees.
+priv fn pair_swap(r: Receipt, steps: [Step], at: u64, end: u64, venue: Venue, place: PairPlaces) -> Option<Found> {
+    let step = steps[at]
+    let (paid, got) = both_sides(r, steps, at, end, account_at(step, place.source)?, account_at(step, place.dest)?)?
+    // only a route can end in the token it started with
+    if paid.mint == got.mint && place.pool.is_some() { return .None }
+    if place.mints is .Some((a, b)) {
+        let first = r.key(account_at(step, a)?)?
+        let second = r.key(account_at(step, b)?)?
+        let same_way = first == paid.mint && second == got.mint
+        let other_way = place.pool.is_some() && first == got.mint && second == paid.mint
+        if !same_way && !other_way { return .None }
+    }
+    let pool: Option<Pubkey> = if place.pool is .Some(i) { .Some(r.key(account_at(step, i)?)?) } else { .None }
+    .Some(Found { venue, pool, trader: r.key(account_at(step, place.trader)?)?, paid, got, fees: [] })
+}
+
+priv fn bool_at(data: [u8], i: u64) -> Option<bool> {
+    if i >= data.len() || data[i] > 1 { .None } else { .Some(data[i] == 1) }
+}
+
+// ---- Orca ----
+
+const CALL_TWO_HOPS: [u8; 8] = [195, 96, 237, 108, 68, 162, 219, 230]
+const CALL_TWO_HOPS_V2: [u8; 8] = [186, 143, 209, 29, 254, 2, 194, 117]
+
+/// A swap in one Whirlpool, or through two of them in one instruction, which counts once.
+priv fn orca_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let step = steps[at]
+    let data = step.data
+    // the pools in order, and the account that holds the token in the middle
+    let pools: Vec<u64> = []
+    let middle: Option<u64> = .None
+    let place = if is_call(data, CALL_SWAP) {
+        let a_to_b = bool_at(data, 41)?
+        pools.push(2)
+        PairPlaces { pool: .Some(2), trader: 1, source: if a_to_b { 3 } else { 5 }, dest: if a_to_b { 5 } else { 3 }, mints: .None }
+    } else if is_call(data, CALL_SWAP_V2) {
+        let a_to_b = bool_at(data, 41)?
+        pools.push(4)
+        PairPlaces { pool: .Some(4), trader: 3, source: if a_to_b { 7 } else { 9 }, dest: if a_to_b { 9 } else { 7 }, mints: .Some((5, 6)) }
+    } else if is_call(data, CALL_TWO_HOPS) {
+        let first = bool_at(data, 25)?
+        let second = bool_at(data, 26)?
+        pools.push(2)
+        pools.push(3)
+        middle = .Some(if first { 6 } else { 4 })
+        PairPlaces { pool: .None, trader: 1, source: if first { 4 } else { 6 }, dest: if second { 10 } else { 8 }, mints: .None }
+    } else if is_call(data, CALL_TWO_HOPS_V2) {
+        pools.push(0)
+        pools.push(1)
+        middle = .Some(10)
+        PairPlaces { pool: .None, trader: 14, source: 8, dest: 13, mints: .Some((2, 4)) }
+    } else {
+        return .None
+    }
+    let found = pair_swap(r, steps, at, end, .OrcaWhirlpool, place)?
+    let hops: Vec<orca.Swap> = []
+    if at < records.logged.len() {
+        for line in records.logged[at] {
+            if orca.Swap.parse(line) is .Some(e) { hops.push(e) }
+        }
+    }
+    // the records must be of the pools that the instruction names, or the fees stay unknown
+    if hops.len() != pools.len() { return .Some(found) }
+    let fees: Vec<TradeFee> = []
+    for i in 0..hops.len() {
+        if r.key(account_at(step, pools[i])?) != .Some(hops[i].pool) { return .Some(found) }
+        let mint = if i == 0 { found.paid.mint } else { mint_held_by(r, account_at(step, middle?)?) ?? return .Some(found) }
+        add_fee(mut fees, .Pool, mint, hops[i].pool_fee)
+        add_fee(mut fees, .Protocol, mint, hops[i].protocol_fee)
+    }
+    add_fee(mut fees, .Token, found.paid.mint, hops[0].input_transfer_fee)
+    add_fee(mut fees, .Token, found.got.mint, hops[hops.len() - 1].output_transfer_fee)
+    .Some(Found { fees, ..found })
+}
+
+// ---- Meteora ----
+
+const DLMM_SWAPS: [[u8; 8]; 4] = [
+    [250, 73, 101, 33, 38, 207, 75, 184], [43, 215, 247, 132, 137, 60, 243, 81]
+    [56, 173, 230, 208, 173, 228, 156, 205], [74, 98, 192, 214, 177, 51, 75, 51]
+]
+const CALL_PARTIAL_FILL: [u8; 8] = [139, 73, 134, 66, 95, 129, 56, 200]
+const CALL_SWAP2_HOOK: [u8; 8] = [183, 93, 153, 40, 24, 230, 194, 151]
+
+priv fn meteora_place(venue: Venue, data: [u8]) -> Option<PairPlaces> {
+    let second = is_call(data, CALL_SWAP2)
+    let (is_other_swap, place) = match venue {
+        .MeteoraDlmm => (second || is_any(data, DLMM_SWAPS), PairPlaces { pool: .Some(0), trader: 10, source: 4, dest: 5, mints: .Some((6, 7)), referral: .Some(9) })
+        .MeteoraDlmmPro => (is_call(data, CALL_PARTIAL_FILL), PairPlaces { pool: .Some(0), trader: 11, source: 5, dest: 6, mints: .Some((8, 9)), referral: .Some(7) })
+        .MeteoraDammV2 => (second, PairPlaces { pool: .Some(1), trader: 8, source: 2, dest: 3, mints: .Some((6, 7)), referral: .Some(11) })
+        .MeteoraDammV1 => (false, PairPlaces { pool: .Some(0), trader: 12, source: 1, dest: 2, mints: .None, referral: .Some(15) })
+        .MeteoraDbc => (second || is_call(data, CALL_SWAP2_HOOK), PairPlaces { pool: .Some(2), trader: 9, source: 3, dest: 4, mints: .Some((7, 8)), referral: .Some(12) })
+        _ => return .None
+    }
+    if is_call(data, CALL_SWAP) || is_other_swap { .Some(place) } else { .None }
+}
+
+/// A swap in one of Meteora's five programs.
+priv fn meteora_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records, venue: Venue) -> Option<Found> {
+    let step = steps[at]
+    let place = meteora_place(venue, step.data)?
+    let found = pair_swap(r, steps, at, end, venue, place)?
+    let .Some(e) = meteora_record(steps, at, end, records, venue) else { return .Some(found) }
+    if e.pool is .Some(pool) && found.pool != .Some(pool) { return .Some(found) }
+    let mint = if e.fee_on_input { found.paid.mint } else { found.got.mint }
+    let fees: Vec<TradeFee> = []
+    add_fee(mut fees, .Pool, mint, e.pool_fee)
+    add_fee(mut fees, .Protocol, mint, e.protocol_fee)
+    // a trader who is their own referrer gets this straight back, and it is off the amounts already
+    let referrer: Option<u64> = if place.referral is .Some(i) { account_at(step, i) } else { .None }
+    let is_own = referrer.is_some() && (referrer == account_at(step, place.source) || referrer == account_at(step, place.dest))
+    if !is_own { add_fee(mut fees, .Platform, mint, e.referral_fee) }
+    add_fee(mut fees, .Platform, mint, e.partner_fee)
+    add_fee(mut fees, .Token, found.paid.mint, e.input_transfer_fee)
+    add_fee(mut fees, .Token, found.got.mint, e.output_transfer_fee)
+    .Some(Found { fees, ..found })
+}
+
+/// The newest kind of record that the program wrote about this swap.
+priv fn meteora_record(steps: [Step], at: u64, end: u64, records: Records, venue: Venue) -> Option<meteora.Swap> {
+    if venue is .MeteoraDammV1 {
+        // the only one that writes it to the log
+        if at >= records.logged.len() { return .None }
+        for line in records.logged[at] {
+            if meteora.Swap.parse_damm_v1(line) is .Some(e) { return .Some(e) }
+        }
+        return .None
+    }
+    let sent = sent_to_itself(steps, at, end)
+    let newest: [[u8; 8]; 6] = [
+        meteora.SWAP_3_TAG, meteora.EVT_SWAP_3_TAG, meteora.EVT_SWAP_3_HOOK_TAG
+        meteora.SWAP_2_TAG, meteora.EVT_SWAP_2_TAG, meteora.EVT_SWAP_2_HOOK_TAG
+    ]
+    for tag in newest {
+        for i in sent {
+            if steps[i].data.len() < 16 || !std.slice.eq(steps[i].data[8..16], tag) { continue }
+            if meteora_parse(venue, steps[i].data) is .Some(e) { return .Some(e) }
+        }
+    }
+    for i in sent {
+        if meteora_parse(venue, steps[i].data) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+priv fn meteora_parse(venue: Venue, data: [u8]) -> Option<meteora.Swap> {
+    match venue {
+        .MeteoraDlmm => meteora.Swap.parse_dlmm(data)
+        .MeteoraDlmmPro => meteora.Swap.parse_dlmm_pro(data)
+        .MeteoraDammV2 => meteora.Swap.parse_damm_v2(data)
+        .MeteoraDbc => meteora.Swap.parse_dbc(data)
+        _ => .None
+    }
+}
