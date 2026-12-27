@@ -1,0 +1,17 @@
+namespace solana
+
+test "writable: the payer and what an instruction writes to, from the message and its tables" {
+    let payer = ids.USDC
+    let pool = ids.PUMP_FUN
+    let other = ids.WRAPPED_SOL
+    let ix = Instruction { program: ids.TOKEN, accounts: [AccountMeta.writable(pool), AccountMeta.readonly(other)], data: [1] }
+    let table = LookupTable { key: ids.JUPITER, addresses: [other, pool] }
+    let plain = Message.build(payer, [ix.clone()], ids.SYSTEM)?
+    assert plain.writable_keys([]) == .Some([payer, pool])
+    let short = Message.build_with_tables(payer, [ix], ids.SYSTEM, [table.clone()])?
+    assert short.lookups.len() == 1 && short.writable_keys([table.clone()]) == .Some([payer, pool])
+    // the table is missing, or shorter than the message thinks
+    assert short.writable_keys([]).is_none()
+    table.addresses = [other]
+    assert short.writable_keys([table]).is_none()
+}

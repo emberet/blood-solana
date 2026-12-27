@@ -1,0 +1,112 @@
+/// Trying a transaction before anyone signs it, and what to pay for it. Nothing here signs or sends.
+namespace solana.rpc
+
+/// What a server says would happen.
+@derive(Eq)
+pub struct Simulation {
+    /// The slot whose state it was tried on.
+    pub slot: u64
+    /// Why it would fail, such as `instruction 0: Custom 1`. `.None` if it would succeed. The number
+    /// of a custom error is the program's own, and `logs` often says more.
+    pub error: Option<str>
+    pub logs: Vec<str>
+    pub units_used: u64
+}
+
+/// The most compute units a transaction can have.
+pub const MAX_COMPUTE_UNITS: u32 = 1_400_000
+
+/// Runs a transaction on a server without sending it to the chain. Signatures are not checked and a
+/// recent blockhash is put in, so one from `solana.Transaction.unsigned` works as it is.
+///
+/// It shows what would happen now. By the time a signed one lands, prices and balances can differ.
+/// And it is only the server's word: it does not make a transaction from someone else safe to sign.
+pub fn Endpoint.simulate(e: Endpoint, transaction: solana.Transaction) -> Simulation needs { http.Client } fails { Error } {
+    let body = call_server(e, "simulateTransaction", "[\"${transaction.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
+    read_simulation(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_simulation(body: [u8]) -> Simulation fails { Error, std.json.Bad } {
+    let result = result_of(body)?
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let value = result.field("value")?
+    let logs: Vec<str> = []
+    if present(value, "logs")? is .Some(found) {
+        let lines = found
+        while lines.next_elem()? is .Some(line) { logs.push(line.as_str()?) }
+    }
+    let found = value.field("err")?
+    let error: Option<str> = if found.kind()? is .Null { .None } else { .Some(error_text(found)?) }
+    let units_used = if present(value, "unitsConsumed")? is .Some(n) { n.as_u64()? } else { 0 }
+    Simulation { slot, error, logs, units_used }
+}
+
+/// `"BlockhashNotFound"`, `{"InstructionError":[0,{"Custom":1}]}` and so on, in words.
+priv fn error_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return c.as_str()? }
+    let .Some(found) = c.opt_field("InstructionError")? else { return as_text(c)? }
+    let at = found.index(0)?.as_u64()?
+    let why = found.index(1)?
+    let reason = if why.kind()? is .Str { why.as_str()? } else if why.opt_u64("Custom")? is .Some(n) { "Custom $n" } else { as_text(why)? }
+    "instruction $at: $reason"
+}
+
+/// JSON as it came.
+priv fn as_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "" }
+
+/// A compute limit for `solana.instructions.compute_unit_limit`: a tenth more than was used, and 300
+/// for adding the instructions that set a limit and a price. `.None` if it would fail, because it
+/// may have stopped early.
+///
+/// How much a transaction uses can change with what it finds. A limit that is too low makes it fail
+/// and still costs the fee.
+pub fn Simulation.suggested_limit(s: Simulation) -> Option<u32> {
+    if s.error.is_some() { return .None }
+    let most = MAX_COMPUTE_UNITS.to_u64()
+    if s.units_used >= most { return .Some(MAX_COMPUTE_UNITS) }
+    .Some(std.num.min(s.units_used + s.units_used / 10 + 300, most).to_u32())
+}
+
+/// Recent priority fees, in millionths of a lamport for each compute unit, as
+/// `solana.instructions.compute_unit_price` takes them.
+@derive(Copy, Eq)
+pub struct PriorityFees {
+    /// A quarter of recent blocks took less than this, or as much.
+    pub low: u64
+    /// Half of them did.
+    pub middle: u64
+    /// Nine in ten did.
+    pub high: u64
+    /// How many blocks these come from, usually 150, which is about a minute. With 0 the server knew
+    /// of none, and the fees mean nothing.
+    pub blocks: u64
+}
+
+/// What it took lately to change these accounts, up to 128 of them, such as the ones from
+/// `solana.Message.writable_keys`. Transactions that change the same accounts compete, so a busy
+/// pool costs more than a quiet wallet.
+///
+/// For each block a server knows only the lowest fee that got in, which is often 0. So this is a
+/// place to start, not what others pay, and it promises nothing.
+pub fn Endpoint.priority_fees(e: Endpoint, writable: [solana.Pubkey]) -> PriorityFees needs { http.Client } fails { Error } {
+    let quoted: Vec<str> = []
+    for k in writable { quoted.push("\"$k\"") }
+    let body = call_server(e, "getRecentPrioritizationFees", "[[${std.text.join(quoted, ",")}]]")?
+    read_fees(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_fees(body: [u8]) -> PriorityFees fails { Error, std.json.Bad } {
+    let fees: Vec<u64> = []
+    let list = result_of(body)?
+    while list.next_elem()? is .Some(c) { fees.push(c.field("prioritizationFee")?.as_u64()?) }
+    if fees.is_empty() { return PriorityFees { low: 0, middle: 0, high: 0, blocks: 0 } }
+    fees.sort()
+    let last = fees.len() - 1
+    PriorityFees { low: fees[last / 4], middle: fees[last / 2], high: fees[last - last / 10], blocks: fees.len() }
+}

@@ -1,0 +1,38 @@
+/// Tries a transfer of SOL without signing or sending it, and says what to pay for it.
+///
+///     blood run examples.simulate.main -- FROM TO LAMPORTS
+namespace examples.simulate
+
+/// What the server says about the transfer, in a few lines.
+priv fn report(server: solana.rpc.Endpoint, from: solana.Pubkey, to: solana.Pubkey, lamports: u64) -> str needs { http.Client } fails { solana.rpc.Error, solana.BuildError } {
+    // the server puts a real blockhash in, so any will do here
+    let message = solana.Message.build(from, [solana.instructions.transfer(from, to, lamports)], solana.ids.SYSTEM)?
+    let written = message.writable_keys([]) ?? []
+    let result = server.simulate(solana.Transaction.unsigned(move message)?)?
+    if result.error is .Some(why) { return "It would fail: $why\n${std.text.join(result.logs, "\n")}\n" }
+    let fees = server.priority_fees(written)?
+    "It would work, with ${result.units_used} compute units.\nLimit to set: ${result.suggested_limit() ?? 0}\nPriority fees lately: ${fees.low} low, ${fees.middle} middle, ${fees.high} high, in ${fees.blocks} blocks\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: simulate FROM TO LAMPORTS")
+        return 2
+    }
+    let sender: Option<solana.Pubkey> = try solana.Pubkey.parse(args[0])
+    let receiver: Option<solana.Pubkey> = try solana.Pubkey.parse(args[1])
+    let amount: Option<u64> = try std.num.parse_u64(args[2])
+    let (.Some(from), .Some(to), .Some(lamports)) = (sender, receiver, amount) else {
+        std.sys.Stdio.eprintln("that is not two addresses and a whole number")
+        return 2
+    }
+    let text = try { provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(solana.rpc.MAINNET), from, to, lamports)? } } catch {
+        solana.rpc.Error.Http { error } => error.describe()
+        solana.rpc.Error.Refused { message, .. } => message
+        solana.rpc.Error.BadReply { detail } => detail
+        _ => "the transfer does not fit a transaction"
+    }
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

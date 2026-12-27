@@ -116,3 +116,18 @@ priv fn move_to_tables(
     }
     renumber(mut m.instructions, index)
 }
+
+/// Every account that a message can change, with those from lookup tables. `.None` if it uses a
+/// table that is not in `tables`, or an address that the table does not have.
+pub fn Message.writable_keys(m: Message, tables: [LookupTable]) -> Option<Vec<Pubkey>> {
+    let out: Vec<Pubkey> = []
+    for i in 0..m.keys.len() {
+        if m.is_writable(i) { out.push(m.keys[i]) }
+    }
+    for l in m.lookups {
+        if l.writable.is_empty() { continue }
+        let at = tables.find_index { t => t.key == l.table }?
+        for i in l.writable { out.push(tables[at].addresses.get_cloned(i.to_u64())?) }
+    }
+    .Some(out)
+}

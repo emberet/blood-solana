@@ -1,0 +1,104 @@
+// The replies are ones Solana's public server really sent, on 2026-12-27, with unused fields cut.
+namespace solana.rpc
+
+priv const WORKS: str = r#"{"jsonrpc":"2.0","result":{"context":{"apiVersion":"4.5.1","slot":486631445},"value":{"accounts":null,"err":null,"fee":5000,"innerInstructions":null,"loadedAccountsDataSize":568,"logs":["Program 11111111111111111111111111111111 invoke [1]","Program 11111111111111111111111111111111 success"],"replacementBlockhash":{"blockhash":"48Y4o69rQaR5GBUS8yDAnrQYwfXZAjA26JKvzJW7hyEJ","lastValidBlockHeight":464630885},"returnData":null,"unitsConsumed":150}},"id":1}"#
+
+priv const TOO_MUCH: str = r#"{"jsonrpc":"2.0","result":{"context":{"apiVersion":"4.5.1","slot":486631448},"value":{"accounts":null,"err":{"InstructionError":[0,{"Custom":1}]},"fee":5000,"innerInstructions":null,"logs":["Program 11111111111111111111111111111111 invoke [1]","Transfer: insufficient lamports 179714333, need 100000000000000000","Program 11111111111111111111111111111111 failed: custom program error: 0x1"],"returnData":null,"unitsConsumed":150}},"id":1}"#
+
+priv const NO_PAYER: str = r#"{"jsonrpc":"2.0","result":{"context":{"apiVersion":"4.5.1","slot":486631449},"value":{"accounts":null,"err":"InvalidAccountForFee","fee":null,"innerInstructions":null,"logs":[],"returnData":null,"unitsConsumed":0}},"id":1}"#
+
+priv fn unsigned_transfer() -> solana.Transaction fails { solana.BuildError } {
+    let message = solana.Message.build(solana.ids.USDC, [solana.instructions.transfer(solana.ids.USDC, solana.ids.TOKEN, 1_000)], solana.ids.SYSTEM)?
+    solana.Transaction.unsigned(move message)?
+}
+
+priv fn simulated(reply: str) -> Result<Simulation, Error> fails { solana.BuildError } {
+    let t = unsigned_transfer()?
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, reply)
+        try Endpoint.new(MAINNET).simulate(t)
+    }
+}
+
+test "simulate: an unsigned transaction that would work" {
+    let .Ok(s) = simulated(WORKS)? else { fail NotFound {} }
+    assert s.error.is_none() && s.units_used == 150 && s.slot == 486_631_445 && s.logs.len() == 2
+    assert s.suggested_limit() == .Some(465)
+}
+
+test "simulate: it asks for no signature check and a fresh blockhash" {
+    let t = unsigned_transfer()?
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, WORKS)
+        let _ = Endpoint.new(MAINNET).simulate(t)?
+        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"simulateTransaction\",\"params\":[\"${t.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"confirmed\"}]}"
+    }
+}
+
+test "simulate: why it would fail" {
+    let .Ok(a) = simulated(TOO_MUCH)? else { fail NotFound {} }
+    assert a.error == .Some("instruction 0: Custom 1") && a.logs[1].contains("insufficient lamports")
+    assert a.suggested_limit().is_none()
+    let .Ok(b) = simulated(NO_PAYER)? else { fail NotFound {} }
+    assert b.error == .Some("InvalidAccountForFee") && b.units_used == 0
+    let named = std.text.replace(TOO_MUCH, "{\"Custom\":1}", "\"MissingRequiredSignature\"")
+    let .Ok(c) = simulated(named)? else { fail NotFound {} }
+    assert c.error == .Some("instruction 0: MissingRequiredSignature")
+    let other = std.text.replace(NO_PAYER, "\"InvalidAccountForFee\"", "{\"InsufficientFundsForRent\":{\"account_index\":1}}")
+    let .Ok(d) = simulated(other)? else { fail NotFound {} }
+    assert d.error == .Some("{\"InsufficientFundsForRent\":{\"account_index\":1}}")
+}
+
+test "simulate: a refusal and strange replies are errors" {
+    assert simulated(r#"{"error":{"code":-32602,"message":"base64 encoded too large"}}"#)? is .Err(.Refused { .. })
+    for bad in [r#"{"result":{"context":{"slot":1},"value":null}}"#, r#"{"result":{"context":{"slot":1},"value":{"logs":[],"unitsConsumed":1}}}"#, r#"{"result":{"context":{"slot":1},"value":{"err":{"InstructionError":[]},"logs":[]}}}"#, r#"{"result":{"context":{"slot":1},"value":{"err":null,"logs":[],"unitsConsumed":-1}}}"#] {
+        assert simulated(bad)? is .Err(.BadReply(_))
+    }
+}
+
+test "simulate: a suggested limit stays within what a transaction can have" {
+    for x in [(0u64, 300u32), (1_000, 1_400), (1_272_000, 1_399_500), (1_300_000, 1_400_000), (1_400_000, 1_400_000), (std.u64.MAX, 1_400_000)] {
+        let (used, limit) = x
+        assert Simulation { slot: 1, error: .None, logs: [], units_used: used }.suggested_limit() == .Some(limit)
+    }
+}
+
+priv fn fees_reply(fees: [u64]) -> str {
+    let out: Vec<str> = []
+    for i in 0..fees.len() { out.push("{\"slot\":${100 + i},\"prioritizationFee\":${fees[i]}}") }
+    "{\"jsonrpc\":\"2.0\",\"result\":[${std.text.join(out, ",")}],\"id\":1}"
+}
+
+priv fn fees_from(reply: str) -> PriorityFees fails { Error } {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, reply)
+        Endpoint.new(MAINNET).priority_fees([solana.ids.USDC, solana.ids.TOKEN])?
+    }
+}
+
+test "fees: a quarter, half and nine in ten of recent blocks" {
+    let fees: Vec<u64> = []
+    // the highest first
+    for i in 0..150 { fees.push(150 - i) }
+    assert fees_from(fees_reply(fees))? == PriorityFees { low: 38, middle: 75, high: 136, blocks: 150 }
+    assert fees_from(fees_reply([7]))? == PriorityFees { low: 7, middle: 7, high: 7, blocks: 1 }
+    assert fees_from(fees_reply([]))? == PriorityFees { low: 0, middle: 0, high: 0, blocks: 0 }
+}
+
+test "fees: it asks about the accounts" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, fees_reply([0]))
+        let _ = Endpoint.new(MAINNET).priority_fees([solana.ids.USDC, solana.ids.TOKEN])?
+        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getRecentPrioritizationFees","params":[["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]]}"#
+    }
+}
+
+test "simulate: damaged replies never crash it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..300 {
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(std.bytes.of_str(if rng.below(2) == 0 { WORKS } else { TOO_MUCH }))
+        for _ in 0..rng.below(4) + 1 { bytes[rng.below(bytes.len())] = (32 + rng.below(95)).to_u8() }
+        let _ = simulated(std.bytes.to_str(bytes) ?? "")?
+    }
+}
