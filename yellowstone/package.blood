@@ -1,0 +1,12 @@
+Package {
+    name: "solana.yellowstone"
+    version: "0.4.0"
+    deps: [
+        Dep { name: "solana", caps: [] }
+        Dep { name: "solana.rpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

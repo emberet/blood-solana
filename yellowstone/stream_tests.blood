@@ -1,0 +1,116 @@
+/// What a stream makes of the messages it gets, without a network. `tools/yellowstone_check.py` runs it
+/// against a server.
+namespace solana.yellowstone
+
+priv fn slot_message(slot: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let update = w.begin_message(3)
+    w.uint64(1, slot)
+    w.present_uint64(2, slot - 1)
+    w.end_message(3, update)
+    w.finish()
+}
+
+/// Version `version` of an account in a slot.
+priv fn change_message(version: u64, slot: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, "a0")
+    let update = w.begin_message(2)
+    let info = w.begin_message(1)
+    w.present_bytes(1, who(1).bytes)
+    w.present_bytes(3, solana.ids.TOKEN.bytes)
+    w.uint64(7, version)
+    w.end_message(1, info)
+    w.uint64(2, slot)
+    w.end_message(2, update)
+    w.finish()
+}
+
+priv fn told(mut g: GrpcStream, messages: [Vec<u8>]) -> str needs { Wires } fails { YellowstoneError } {
+    let out: Vec<str> = []
+    for m in messages {
+        let next = take_message(mut g, m)?
+        while next is .Some(x) {
+            out.push(match x {
+                .Slot { slot, .. } => "s$slot"
+                .Account { change, .. } => "v${change.version}"
+                .Gap { after, before } => "gap $after-$before"
+                _ => "?"
+            })
+            next = g.ready.pop_front()
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn quiet_stream(slots: bool) -> GrpcStream { unconnected(GrpcServer { url: "https://solana.test", token: "SECRET" }, Filters { slots }, GrpcOptions {}) }
+
+test "yellowstone: what comes again after a drop is told once" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        assert told(mut g, [change_message(7, 100), slot_message(100), change_message(8, 101), slot_message(101)])? == "v7 s100 v8 s101"
+        go_down(mut g)
+        // the server starts from a little before, and the account changed twice meanwhile
+        assert told(mut g, [slot_message(100), change_message(8, 101), slot_message(101), change_message(9, 102), change_message(10, 102), slot_message(102)])? == "v9 v10 s102"
+    }
+}
+
+test "yellowstone: a server that starts later than it was asked to leaves a gap" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        assert told(mut g, [slot_message(100), slot_message(101)])? == "s100 s101"
+        go_down(mut g)
+        assert told(mut g, [slot_message(140), slot_message(141)])? == "gap 101-140 s140 s141"
+        // the next slot need not be one more, because some have no block. That alone is no gap.
+        assert told(mut g, [slot_message(145)])? == "s145"
+        // and slots that nobody asked for still tell it
+        let silent = quiet_stream(false)
+        defer silent.close()
+        assert told(mut silent, [slot_message(100)])?.is_empty()
+        go_down(mut silent)
+        assert told(mut silent, [slot_message(105)])? == "gap 100-105"
+    }
+}
+
+test "yellowstone: old things are forgotten, so memory does not grow" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(false)
+        defer g.close()
+        for n in 1u64..3_000 { let _ = told(mut g, [change_message(n, 1_000 + n), slot_message(1_000 + n)])? }
+        assert g.given.len() < 300 && g.given_order.len() == g.given.len()
+    }
+}
+
+test "yellowstone: waits grow, and a server that refuses a slot is asked for less" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let g = quiet_stream(false)
+            defer g.close()
+            let waits: Vec<u64> = []
+            for _ in 0..8 {
+                go_down(mut g)
+                waits.push((g.connect_at - std.sys.Clock.now()) / 1_000_000)
+            }
+            assert waits == [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+        }
+    }
+    assert is_about_caller(.Unauthenticated) && is_about_caller(.Unavailable) && !is_about_caller(.InvalidArgument) && !is_about_caller(.OutOfRange)
+}
+
+test "yellowstone: an address that cannot be used says why, and never tells the token" {
+    provide { std.sys.Host, http.DnsLookup } {
+        for url in ["solana.test:443", "http://solana.test", "ftp://solana.test"] {
+            let s = GrpcServer { url: url.clone(), token: "SECRET" }
+            let found = try GrpcStream.open(s, Filters {}, GrpcOptions {})
+            match move found {
+                .Ok(g) => {
+                    g.close()
+                    fail NotFound {}
+                }
+                .Err(e) => assert e is .BadAddress { .. } && !"$e".contains("SECRET") && !"$e".contains("solana.test")
+            }
+        }
+    }
+}

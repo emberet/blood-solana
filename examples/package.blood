@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "solana", caps: [] }
         Dep { name: "solana.rpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "solana.yellowstone", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

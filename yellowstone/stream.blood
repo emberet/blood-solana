@@ -1,0 +1,319 @@
+/// Solana as it happens over Yellowstone gRPC, from a provider's server.
+///
+/// One stream carries whole transactions, accounts and slots. After a drop it connects again and asks
+/// for everything from a little before where it was, so nothing is missed as long as the server still
+/// has it. It only reads. Provide `solana.rpc.Host` in a program.
+namespace solana.yellowstone
+
+pub struct GrpcOptions {
+    /// The wait before the first try after a drop. Each one after that waits twice as long, up to
+    /// `longest_wait_ms`.
+    pub first_wait_ms: u64 = 500
+    pub longest_wait_ms: u64 = 30_000
+    /// How many tries in a row may fail before `next` fails with `.GaveUp`.
+    pub most_tries: u64 = 10
+    /// A stream without a word for this long is taken for dead. There is a slot several times a second.
+    pub silent_ms: u64 = 30_000
+    pub connect_timeout_ms: u64 = 10_000
+    /// The longest message to take. The largest account is 10 MiB.
+    pub most_message_bytes: u64 = 16_777_216
+    /// Allows `http://` and private addresses, for a server of your own.
+    pub local: bool = false
+}
+
+@derive(Eq)
+pub enum GrpcEvent {
+    /// A transaction with everything the chain recorded about it, so `receipt.trades()` works. `index` is
+    /// its place in its block, and `filters` are the places of the filters that it fits.
+    Transaction { receipt: solana.Receipt, index: u64, filters: Vec<u64> }
+    Account { change: AccountUpdate, filters: Vec<u64> }
+    /// This slot reached the commitment. `parent` is the one it builds on.
+    Slot { slot: u64, parent: Option<u64> }
+    /// The stream is back after a drop, on this try. What it missed comes next.
+    Reconnected { tries: u64 }
+    /// The server no longer had everything. What happened after the slot `after` and before the slot
+    /// `before` may be missing.
+    Gap { after: u64, before: u64 }
+}
+
+/// Where to go on from.
+@derive(Copy, Eq)
+priv enum Resume {
+    /// From a little before the newest slot that was heard of.
+    Behind
+    /// The server refused that. From the oldest slot that it has.
+    Oldest
+    /// It refused that too. From now on.
+    Now
+}
+
+/// Something that was given already: a transaction, a version of an account, or a slot.
+@derive(Copy, Eq, Hash)
+priv struct Given { bytes: [u8; 32], number: u64 }
+
+pub struct GrpcStream {
+    priv server: GrpcServer
+    priv filters: Filters
+    priv options: GrpcOptions
+    /// The connection, or nothing while it is down.
+    priv line: Vec<Line>
+    /// To give out next.
+    priv ready: std.VecDeque<GrpcEvent>
+    /// The first slot that was heard of, and the newest.
+    priv start: u64
+    priv newest: u64
+    priv resume: Resume
+    /// After a drop, the newest slot before it, until something comes that tells whether there is a gap.
+    priv was_at: Option<u64>
+    priv given: Set<Given>
+    priv given_order: std.VecDeque<(Given, u64)>
+    priv heard_at: u64
+    /// Failed tries to connect in a row, and why the last one did.
+    priv tries: u64
+    priv connect_at: u64
+    priv waits: u64
+    priv up_since: u64
+    priv pings: i32
+}
+
+/// How many slots before the newest one to start again from. Things of one slot can come after
+/// the word that the next one is done.
+priv const LOOK_BACK: u64 = 32
+
+/// Connects to a server. If this first try fails, so does the call: the address or the token may be
+/// wrong.
+pub fn GrpcStream.open(server: GrpcServer, filters: Filters, options: GrpcOptions) -> GrpcStream needs { Callers } fails { YellowstoneError } {
+    let g = unconnected(server, filters, options)
+    if (try g.connect()) is .Err(e) {
+        g.close()
+        fail e
+    }
+    g
+}
+
+priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) -> GrpcStream {
+    GrpcStream {
+        server: GrpcServer { url: server.url.clone(), token: server.token.clone() }
+        filters: Filters { transactions: filters.transactions.clone(), accounts: filters.accounts.clone(), slots: filters.slots, commitment: filters.commitment }
+        options: GrpcOptions { ..options }
+        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, was_at: .None, given: .new(), given_order: std.VecDeque.new()
+        heard_at: 0, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
+    }
+}
+
+/// The next thing that happened, or `.None` when `deadline` comes first. The deadline is a moment of
+/// `std.sys.Clock.now()`, such as `http.read_deadline(std.sys.Clock.now(), 5_000)` for five seconds from
+/// now.
+///
+/// While the stream is down this waits and tries to connect, which can take `connect_timeout_ms` longer
+/// than the deadline. Call it often: nothing mends between calls, and servers drop a reader that
+/// falls behind.
+pub fn GrpcStream.next(mut g: GrpcStream, deadline: u64) -> Option<GrpcEvent> needs { Callers } fails { YellowstoneError } {
+    let first = true
+    loop {
+        if g.ready.pop_front() is .Some(x) { return .Some(x) }
+        let now = std.sys.Clock.now()
+        if now >= deadline && !first { return .None }
+        first = false
+        if g.is_down() {
+            if now < g.connect_at {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(g.connect_at, std.num.max(deadline, now)) - now))
+                continue
+            }
+            if g.reconnect()? is .Some(x) { return .Some(x) }
+            continue
+        }
+        // what waits already is taken even by a caller that is late
+        let dead_at = g.heard_at.saturating_add(g.options.silent_ms.saturating_mul(1_000_000))
+        let until = std.num.max(std.num.min(deadline, dead_at), now + 1_000_000)
+        match try line_hear(mut g.line[0], until) {
+            .Ok(.Message { bytes }) => {
+                g.heard_at = std.sys.Clock.now()
+                if take_message(mut g, bytes)? is .Some(x) { return .Some(x) }
+            }
+            .Ok(.Nothing) => if std.sys.Clock.now() >= dead_at { go_down(mut g) }
+            .Ok(.Ended { .. }) | .Err(_) => go_down(mut g)
+        }
+    }
+}
+
+/// Whether the stream is connected. While it is not, `next` works on that.
+pub fn GrpcStream.is_connected(g: GrpcStream) -> bool { !g.is_down() }
+
+pub fn GrpcStream.close(move g: GrpcStream) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let GrpcStream { line, .. } = move g
+    for l in move line { line_close(move l) }
+}
+
+// ---- the connection ----
+
+priv fn GrpcStream.is_down(g: GrpcStream) -> bool { g.line.is_empty() }
+
+/// Lets go of a connection that ended, and sets the time of the next try.
+priv fn go_down(mut g: GrpcStream) needs { Wires } {
+    for l in move std.mem.take(mut g.line) { line_close(move l) }
+    if g.was_at.is_none() && g.newest > 0 { g.was_at = .Some(g.newest) }
+    let now = std.sys.Clock.now()
+    // a server that drops each new connection must not be asked again and again without a pause
+    if now.saturating_sub(g.up_since) > g.options.longest_wait_ms.saturating_mul(1_000_000) { g.waits = 0 }
+    let ms = g.options.first_wait_ms
+    for _ in 0..std.num.min(g.waits, 40) { ms = std.num.min(ms.saturating_mul(2), g.options.longest_wait_ms) }
+    g.waits = g.waits.saturating_add(1)
+    g.connect_at = now.saturating_add(std.num.min(ms, g.options.longest_wait_ms).saturating_mul(1_000_000))
+}
+
+/// One try to connect after a drop. `.None` if it failed and there will be another.
+priv fn GrpcStream.reconnect(mut g: GrpcStream) -> Option<GrpcEvent> needs { Callers } fails { YellowstoneError } {
+    let why = match try g.connect() {
+        .Ok(_) => {
+            let tries = g.tries + 1
+            g.tries = 0
+            return .Some(.Reconnected { tries })
+        }
+        .Err(e) => {
+            // a server that will not start from that slot is asked for less the next time
+            if e is .Refused { code, .. } && g.newest > 0 && !is_about_caller(code) {
+                g.resume = if g.resume is .Behind { .Oldest } else { .Now }
+            }
+            "$e"
+        }
+    }
+    g.tries += 1
+    g.up_since = std.sys.Clock.now()
+    go_down(mut g)
+    if g.tries >= g.options.most_tries {
+        let tries = g.tries
+        g.tries = 0
+        fail .GaveUp { tries, why }
+    }
+    .None
+}
+
+/// Whether a refusal is about the caller or the server's state, and not about what was asked.
+priv fn is_about_caller(code: grpc.Code) -> bool {
+    match code {
+        .Unauthenticated | .PermissionDenied | .ResourceExhausted | .Unavailable | .Cancelled | .DeadlineExceeded => true
+        _ => false
+    }
+}
+
+/// Connects, asks, and waits for the first message.
+priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { YellowstoneError } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), g.options.connect_timeout_ms)
+    let line = line_dial(g.server, g.options.local, g.options.most_message_bytes, deadline)?
+    let problem: Option<YellowstoneError> = .None
+    match try g.ask(mut line, deadline) {
+        .Ok(p) => problem = p
+        .Err(Lost { why }) => problem = .Some(.Connection { why })
+    }
+    if problem is .Some(e) {
+        line_close(move line)
+        fail e
+    }
+    g.line.push(move line)
+    g.resume = .Behind
+    let now = std.sys.Clock.now()
+    g.heard_at = now
+    g.up_since = now
+}
+
+/// What is wrong, if the server will not send.
+priv fn GrpcStream.ask(g: GrpcStream, mut line: Line, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
+    let from: Option<u64> = .None
+    if g.newest > 0 {
+        match g.resume {
+            .Behind => from = .Some(std.num.max(g.start, g.newest.saturating_sub(LOOK_BACK)))
+            .Oldest => from = oldest_slot(mut line, deadline)?
+            .Now => ()
+        }
+    }
+    line_start(mut line, "/geyser.Geyser/Subscribe", request_bytes(g.filters, from), false)?
+    match line_hear(mut line, deadline)? {
+        .Message { bytes } => {
+            line.ready.push_front(bytes)
+            .None
+        }
+        .Nothing => .Some(.Connection { why: "the server does not answer" })
+        .Ended { code, message } => .Some(.Refused { code, message })
+    }
+}
+
+/// The oldest slot that the server can start from, if it says.
+priv fn oldest_slot(mut line: Line, deadline: u64) -> Option<u64> needs { Wires } fails { Lost } {
+    line_start(mut line, "/geyser.Geyser/SubscribeReplayInfo", [], true)?
+    match line_hear(mut line, deadline)? {
+        .Message { bytes } => first_number(bytes)
+        _ => .None
+    }
+}
+
+/// The number in a message's first field.
+priv fn first_number(data: [u8]) -> Option<u64> {
+    try {
+        let r = proto.Reader.new(data, proto.Options {})?
+        while r.next(data)? is .Some(f) { if f.number() == 1 { return .Some(r.uint64(data, f)?) } }
+        .None
+    } catch { _ => .None }
+}
+
+// ---- what comes ----
+
+/// The event in a message, unless there is none or it was given before.
+priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs { Wires } fails { YellowstoneError } {
+    let update = read_update(bytes, g.options.most_message_bytes) catch { BadMessage { detail } => fail YellowstoneError.BadReply { detail } }
+    let slot = match update {
+        .Transaction { receipt, .. } => receipt.slot
+        .Account { change, .. } => change.slot
+        .Slot { slot, .. } => slot
+        .Ping => {
+            g.pings = g.pings.wrapping_add(1)
+            // if it cannot be sent, the connection is gone, and the next read says so
+            if !g.is_down() { let _ = try line_send(mut g.line[0], ping_bytes(g.pings), false) }
+            return .None
+        }
+        .Other => return .None
+    }
+    if g.start == 0 { g.start = slot }
+    // a server that started from where it was asked to sends something of an older slot first
+    let gap: Option<GrpcEvent> = if g.was_at is .Some(at) && slot > at { .Some(.Gap { after: at, before: slot }) } else { .None }
+    g.was_at = .None
+    g.note(slot)
+    let event = g.new_event(move update, slot)
+    if gap.is_none() { return event }
+    if event is .Some(x) { g.ready.push_back(x) }
+    gap
+}
+
+/// The event of an update, unless it was given before or nobody asked for it.
+priv fn GrpcStream.new_event(mut g: GrpcStream, move update: Update, slot: u64) -> Option<GrpcEvent> {
+    match move update {
+        .Transaction { receipt, index, filters } => {
+            let id = receipt.transaction.id() ?? return .None
+            if g.is_new(id.bytes[..32], std.bytes.load_u64_le(id.bytes, 32), slot) { .Some(.Transaction { receipt, index, filters }) } else { .None }
+        }
+        .Account { change, filters } => if g.is_new(change.address.bytes, change.version, slot) { .Some(.Account { change, filters }) } else { .None }
+        .Slot { parent, .. } => if g.is_new(solana.ids.SYSTEM.bytes, slot, slot) && g.filters.slots { .Some(.Slot { slot, parent }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Moves on to a slot, and forgets what cannot come again.
+priv fn GrpcStream.note(mut g: GrpcStream, slot: u64) {
+    if slot <= g.newest { return }
+    g.newest = slot
+    while g.given_order.pop_front() is .Some((x, at)) {
+        if at.saturating_add(2 * LOOK_BACK) >= slot {
+            g.given_order.push_front((x, at))
+            break
+        }
+        let _ = g.given.remove(x)
+    }
+}
+
+priv fn GrpcStream.is_new(mut g: GrpcStream, bytes: [u8], number: u64, slot: u64) -> bool {
+    let x = Given { bytes: [0; 32], number }
+    let _ = std.slice.copy_bytes(mut x.bytes, bytes)
+    if !g.given.insert(x) { return false }
+    g.given_order.push_back((x, slot))
+    true
+}

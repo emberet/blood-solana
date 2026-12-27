@@ -1,0 +1,129 @@
+/// The messages by hand. `tools/yellowstone_check.py` runs them against the project's own library, with
+/// real transactions.
+namespace solana.yellowstone
+
+priv fn who(n: u8) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n]) } }
+
+/// All fields of a message, as `number:value`, with text and nested messages in brackets.
+priv fn shown(data: [u8], nested: [u32]) -> str {
+    let out: Vec<str> = []
+    try {
+        let r = proto.Reader.new(data, proto.Options {})?
+        while r.next(data)? is .Some(f) {
+            let n = f.number()
+            let value = if f.wire() is .Varint { "${r.uint64(data, f)?}" } else if (nested.any { x => x == n }) { "{${shown(r.bytes_view(data, f)?, nested)}}" } else {
+                std.text.from_utf8(r.bytes(data, f)?) catch { _ => "?" }
+            }
+            out.push("$n:$value")
+        }
+    } catch { _ => return "broken" }
+    std.text.join(out, " ")
+}
+
+/// The entries of a map in a request, as `name=value`.
+priv fn entries(data: [u8], number: u32) -> str {
+    let out: Vec<str> = []
+    try {
+        let r = proto.Reader.new(data, proto.Options {})?
+        while r.next(data)? is .Some(f) {
+            if f.number() != number { continue }
+            let e = r.child(data, f)?
+            let line = ""
+            while e.next(data)? is .Some(g) { if g.number() == 1 { line.push("${e.string(data, g)?}=") } else { line.push(shown(e.bytes_view(data, g)?, [])) } }
+            out.push(line)
+        }
+    } catch { _ => return "broken" }
+    std.text.join(out, " | ")
+}
+
+test "yellowstone: a request has each filter under its own name" {
+    let a = who(1)
+    let b = who(2)
+    let f = Filters { transactions: [TransactionFilter { any_of: [a], all_of: [b] }, TransactionFilter { none_of: [a], with_failed: true, with_votes: true }], commitment: .Finalized }
+    let data = request_bytes(f, .Some(77))
+    // no votes and no failed ones, unless they are asked for
+    assert entries(data, 3) == "t0=1:0 2:0 3:$a 6:$b | t1=4:$a" && entries(data, 2) == "s=1:1" && entries(data, 1).is_empty()
+    // the commitment, and the slot to start from
+    assert shown(data, []).ends_with(" 6:2 11:77") && !shown(request_bytes(f, .None), []).contains("11:")
+    assert shown(ping_bytes(5), [9]) == "9:{1:5}"
+}
+
+test "yellowstone: an account filter has the size and the bytes to look for" {
+    let w = proto.Writer.new()
+    write_account_filter(mut w, AccountFilter { addresses: [who(1)], owners: [who(2)], size: .Some(165), has: [BytesAt { offset: 32, bytes: [65, 66] }] })
+    let bytes = w.finish()
+    assert shown(bytes, [4, 1]) == "2:${who(1)} 3:${who(2)} 4:{2:165} 4:{1:{1:32 2:AB}}"
+}
+
+/// A `SubscribeUpdate` of an account.
+priv fn account_message(address: [u8], name: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, name)
+    let update = w.begin_message(2)
+    let info = w.begin_message(1)
+    w.present_bytes(1, address)
+    w.uint64(2, 500)
+    w.present_bytes(3, solana.ids.TOKEN.bytes)
+    w.present_bytes(6, [1, 2, 3])
+    w.uint64(7, 9_000)
+    // the time of the last rent, and a field from the future
+    w.uint64(5, 1)
+    w.uint64(99, 1)
+    w.end_message(1, info)
+    w.uint64(2, 321)
+    w.end_message(2, update)
+    w.finish()
+}
+
+test "yellowstone: an account update is read, with the filters that it fits" {
+    let update = read_update(account_message(who(3).bytes, "a12"), 10_000)?
+    let .Account { change, filters } = update else { fail NotFound {} }
+    assert change.address == who(3) && change.slot == 321 && change.version == 9_000 && change.signature.is_none() && filters == [12]
+    assert change.account == solana.rpc.Account { lamports: 500, owner: solana.ids.TOKEN, data: [1, 2, 3], executable: false }
+    assert (try read_update(account_message([1, 2, 3], "a0"), 10_000)) is .Err(_)
+    // longer than the caller takes
+    assert (try read_update(account_message(who(3).bytes, "a0"), 20)) is .Err(_)
+}
+
+test "yellowstone: numbers in a list can come packed or one by one" {
+    for packed in [true, false] {
+        let w = proto.Writer.new()
+        if packed { w.packed_uint64(3, [1, 300, std.u64.MAX]) } else { for n in [1u64, 300, std.u64.MAX] { w.present_uint64(3, n) } }
+        let data = w.finish()
+        let r = proto.Reader.new(data, proto.Options {})?
+        assert read_meta(data, move r)?.lamports_before == [1, 300, std.u64.MAX]
+    }
+}
+
+test "yellowstone: a transaction whose signature is another one is refused" {
+    let w = proto.Writer.new()
+    let update = w.begin_message(4)
+    let info = w.begin_message(1)
+    let id: [u8; 64] = [7; 64]
+    let other: [u8; 64] = [8; 64]
+    w.present_bytes(1, id)
+    let signed = w.begin_message(3)
+    w.present_bytes(1, other)
+    let message = w.begin_message(2)
+    w.present_bytes(2, who(1).bytes)
+    w.end_message(2, message)
+    w.end_message(3, signed)
+    let meta = w.begin_message(4)
+    w.end_message(4, meta)
+    w.end_message(1, info)
+    w.end_message(4, update)
+    assert (try read_update(w.finish(), 10_000)) is .Err(_)
+}
+
+test "yellowstone: damaged messages never crash the reader" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let whole = account_message(who(3).bytes, "a1")
+    for _ in 0..2_000 {
+        let data = whole.clone()
+        for _ in 0..rng.below(4) + 1 { data[rng.below(data.len())] = rng.below(256).to_u8() }
+        // the same bytes as a transaction, with everything in the wrong place
+        if rng.below(2) == 0 { for i in 0..data.len() { if data[i] == 18 { data[i] = 34 } } }
+        if rng.below(3) == 0 { data.truncate(rng.below(data.len())) }
+        let _ = try read_update(data, 10_000)
+    }
+}

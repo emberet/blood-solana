@@ -1,0 +1,15 @@
+[package]
+name = "yellowstone-fake"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+yellowstone-grpc-proto = { version = "14", default-features = false, features = ["tonic"] }
+tonic = "0.14"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+serde_json = "1"
+hex = "0.4"
+
+[workspace]

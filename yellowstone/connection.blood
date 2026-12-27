@@ -1,0 +1,202 @@
+/// One gRPC connection with one call on it, over Blood's HTTP/2 socket.
+///
+/// Blood's own `grpc.Channel` can only wait for a message without an end. A connection that dies
+/// without a word would then stop a program for good, so this waits up to a moment that is given.
+/// Everything about how messages look on the wire is still Blood's.
+namespace solana.yellowstone
+
+/// A server and how to log in to it.
+pub struct GrpcServer {
+    /// `https://host:port`. The port is 443 if it is left out.
+    pub url: str
+    /// The provider's token, sent as `x-token`. Empty for none. It is in no error text.
+    pub token: str = ""
+}
+
+pub enum YellowstoneError {
+    /// The address is not one that this can use. It says why, without the address.
+    BadAddress { why: str }
+    /// The server could not be reached, or the connection ended.
+    Connection { why: str }
+    /// The server said no, for example because of a wrong token.
+    Refused { code: grpc.Code, message: str }
+    /// The server sent something that is not as Yellowstone documents it. The stream has gone on past it.
+    BadReply { detail: str }
+    /// `most_tries` tries to connect failed in a row, and this is why the last one did. Calling
+    /// `next` again starts over.
+    GaveUp { tries: u64, why: str }
+}
+
+impl std.Show for YellowstoneError {
+    fn show(x: YellowstoneError, mut s: str) {
+        match x {
+            .BadAddress { why } => s.push("the server's address cannot be used: $why")
+            .Connection { why } => s.push("no connection: $why")
+            .Refused { code, message } => s.push("the server refused: $message ($code)")
+            .BadReply { detail } => s.push("unexpected message: $detail")
+            .GaveUp { tries, why } => s.push("gave up after $tries tries: $why")
+        }
+    }
+}
+
+/// What a stream needs. `solana.rpc.Host` has all of it.
+pub bundle Callers = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+
+/// What a connection needs once it is there.
+priv bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv enum Heard {
+    Message { bytes: Vec<u8> }
+    /// The time was up first.
+    Nothing
+    /// The call is over. This one does not end well on its own, so there is always a reason.
+    Ended { code: grpc.Code, message: str }
+}
+
+/// The connection is gone.
+priv struct Lost { why: str }
+
+priv struct Line {
+    socket: http.H2Socket
+    scheme: str
+    authority: str
+    token: str
+    limits: grpc.EnvelopeLimits
+    /// The call's number on the connection, or 0 if there is none.
+    call: u32
+    head: Option<grpc.ResponseHead>
+    deframer: grpc.Deframer
+    ready: std.VecDeque<Vec<u8>>
+    ended: Option<(grpc.Code, str)>
+}
+
+priv fn line_dial(server: GrpcServer, local: bool, most_bytes: u64, deadline: u64) -> Line needs { Callers } fails { YellowstoneError } {
+    let url = http.parse_url(server.url) catch { _ => fail YellowstoneError.BadAddress { why: "it is not a web address" } }
+    let is_tls = url.scheme is .Https
+    if !is_tls && !local { fail YellowstoneError.BadAddress { why: "it does not start with https://. Set `local` for a server of your own" } }
+    if url.host.is_empty() { fail YellowstoneError.BadAddress { why: "it has no host" } }
+    let roots = if is_tls {
+        tls.TrustStore.system() catch { _ => fail YellowstoneError.Connection { why: "this computer's trusted certificates cannot be read" } }
+    } else {
+        tls.TrustStore.new()
+    }
+    let authority = url.host.clone()
+    if url.port != 0 && url.port != http.default_port(url.scheme) { authority.push(":${url.port}") }
+    let socket = http.H2Socket.connect(url, http.H2Policy { allow_http: local, allow_private_ips: local }, roots, http.H2Config.streaming(), deadline) catch {
+        e => fail YellowstoneError.Connection { why: fetch_text(e) }
+    }
+    let limits = grpc.EnvelopeLimits { max_recv_message_bytes: most_bytes }
+    Line {
+        socket, scheme: if is_tls { "https" } else { "http" }, authority, token: server.token.clone(), limits, call: 0
+        head: .None, deframer: grpc.Deframer.new(.Identity, limits), ready: std.VecDeque.new(), ended: .None
+    }
+}
+
+/// What went wrong, without the address, which can hold a key.
+priv fn fetch_text(e: http.FetchError) -> str {
+    match e {
+        .Timeout {} => "it took too long"
+        .NoAddress { .. } => "the host has no address"
+        .PrivateAddress { .. } => "the host's address is a private one"
+        .Tls { .. } => "the secure connection failed"
+        .Network { err } => "${err.kind}"
+        _ => "the connection failed"
+    }
+}
+
+/// Starts a call with its first message. `is_whole` says that no more will be sent.
+priv fn line_start(mut l: Line, path: str, first: [u8], is_whole: bool) fails { Lost } {
+    let metadata = grpc.Metadata.new()
+    if !l.token.is_empty() { metadata.append("x-token", l.token) catch { _ => fail Lost { why: "the token has characters that cannot be sent" } } }
+    let headers = grpc.request_headers(path, l.scheme, l.authority, grpc.CallOptions.default().with_metadata(metadata), 0) catch { _ => fail Lost { why: "the call cannot be made" } }
+    l.call = l.socket.open_stream(headers, false) catch { _ => fail Lost { why: "the server takes no more calls" } }
+    l.head = .None
+    l.deframer = grpc.Deframer.new(.Identity, l.limits)
+    l.ready = std.VecDeque.new()
+    l.ended = .None
+    line_send(mut l, first, is_whole)?
+}
+
+/// Queues a message. It leaves with the next `hear`.
+priv fn line_send(mut l: Line, message: [u8], is_last: bool) fails { Lost } {
+    let framed = grpc.frame_message(message, .Identity, l.limits) catch { _ => fail Lost { why: "the request is too long" } }
+    l.socket.send_data(l.call, framed, is_last) catch { _ => fail Lost { why: "the request could not be sent" } }
+}
+
+/// The call's next message, waiting for it up to `deadline`.
+priv fn line_hear(mut l: Line, deadline: u64) -> Heard needs { Wires } fails { Lost } {
+    loop {
+        if l.ready.pop_front() is .Some(bytes) { return .Message { bytes } }
+        if l.ended is .Some((code, message)) { return .Ended { code, message: message.clone() } }
+        let poll = l.socket.poll_stream(deadline) catch {
+            http.FetchError.Network { err } => fail Lost { why: "${err.kind}" }
+            _ => fail Lost { why: "the connection failed" }
+        }
+        match move poll {
+            .Timeout => return .Nothing
+            .Eof => fail Lost { why: "the server closed the connection" }
+            .Progress => if std.sys.Clock.now() >= deadline { return .Nothing }
+            .Event(e) => l.take(move e)
+        }
+    }
+}
+
+priv fn Line.finish(mut l: Line, s: grpc.Status) { l.ended = .Some((s.code, s.message.clone())) }
+
+priv fn Line.take(mut l: Line, move e: http.H2StreamEvent) {
+    match move e {
+        .Headers { stream, headers, end_stream } if stream == l.call => {
+            if end_stream {
+                l.finish(only_status(headers))
+                return
+            }
+            match try grpc.parse_response_headers(headers) {
+                .Ok(head) => {
+                    if head.http_status != 200 || !head.content_type.is_grpc() {
+                        l.finish(grpc.Status.http_fallback(head.http_status))
+                        return
+                    }
+                    l.deframer = grpc.Deframer.new(head.encoding, l.limits)
+                    l.head = .Some(head)
+                }
+                .Err(s) => l.finish(s)
+            }
+        }
+        .Data { stream, bytes, end_stream } => {
+            // room for more is given back at once: what has come is bounded by the longest message
+            l.socket.release_stream_capacity(stream, bytes.len()) catch { _ => () }
+            if stream != l.call || l.ended.is_some() { return }
+            let whole: Vec<Vec<u8>> = []
+            match try l.deframer.feed(bytes, mut whole) {
+                .Ok(_) => for m in move whole { l.ready.push_back(m) }
+                .Err(s) => {
+                    l.finish(s)
+                    return
+                }
+            }
+            if end_stream { l.finish(grpc.Status.unknown("the server ended the stream without a word")) }
+        }
+        .Trailers { stream, trailers } if stream == l.call => {
+            match try grpc.parse_trailers(trailers) {
+                .Ok(t) => l.finish(t.status_or_fallback(200))
+                .Err(s) => l.finish(s)
+            }
+        }
+        .Reset { stream, code } if stream == l.call => l.finish(grpc.Status.h2_reset(code))
+        // the server wants to close. What it still sends is taken, and then the end comes.
+        _ => ()
+    }
+}
+
+/// The status of an answer that is only that.
+priv fn only_status(headers: Vec<http.H2Field>) -> grpc.Status {
+    match try grpc.parse_trailers_only(headers) {
+        .Ok(t) => t.trailers.status_or_fallback(t.http_status)
+        .Err(s) => s
+    }
+}
+
+priv fn line_close(move l: Line) needs { Wires } {
+    let Line { socket, .. } = move l
+    socket.close()
+}

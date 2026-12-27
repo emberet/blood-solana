@@ -1,0 +1,62 @@
+/// Prints the trades of some programs or wallets as they happen, over a provider's Yellowstone gRPC
+/// server. It only reads.
+///
+///     YELLOWSTONE_TOKEN=... blood run examples.yellowstone.main -- SECONDS https://HOST[:PORT] ADDRESS...
+///
+/// The token is read from the environment, so that it is not in the list of running programs, and is
+/// never printed. Without an address it follows pump.fun and PumpSwap. `account:ADDRESS` follows an
+/// account and prints each change of it. An `http://` server of your own works too.
+namespace examples.yellowstone
+
+priv fn follow(seconds: u64, url: str, addresses: [solana.Pubkey], accounts: [solana.Pubkey]) needs { solana.yellowstone.Callers, std.sys.Stdio, std.sys.Env } fails { solana.yellowstone.YellowstoneError, std.sys.IoError } {
+    let server = solana.yellowstone.GrpcServer { url: url.clone(), token: std.sys.Env.var("YELLOWSTONE_TOKEN") ?? "" }
+    let filters = solana.yellowstone.Filters {}
+    if addresses.len() > 0 { filters.transactions.push(solana.yellowstone.TransactionFilter { any_of: addresses.to_vec() }) }
+    if accounts.len() > 0 { filters.accounts.push(solana.yellowstone.AccountFilter { addresses: accounts.to_vec() }) }
+    let g = solana.yellowstone.GrpcStream.open(server, filters, solana.yellowstone.GrpcOptions { local: url.starts_with("http://") })?
+    defer g.close()
+    let until = http.read_deadline(std.sys.Clock.now(), seconds.saturating_mul(1_000))
+    while std.sys.Clock.now() < until {
+        match g.next(until)? {
+            .Some(.Transaction { receipt, .. }) => for t in move receipt.trades() { std.sys.Stdio.write_out(examples.trades.line(t))? }
+            .Some(.Account { change: c, .. }) => std.sys.Stdio.write_out("account\t${c.slot}\t${c.address}\t${c.account.lamports}\t${c.account.data.len()}\n")?
+            .Some(.Reconnected { tries }) => std.sys.Stdio.eprintln("-- back after a drop, on try $tries")
+            .Some(.Gap { after, before }) => std.sys.Stdio.eprintln("-- some may be missing after slot $after and before slot $before")
+            _ => ()
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let seconds: Option<u64> = if args.len() > 1 { try std.num.parse_u64(args[0]) } else { .None }
+    let .Some(s) = seconds else {
+        std.sys.Stdio.eprintln("usage: yellowstone SECONDS https://HOST[:PORT] ADDRESS...")
+        return 2
+    }
+    let addresses: Vec<solana.Pubkey> = []
+    let accounts: Vec<solana.Pubkey> = []
+    let mark = "account:"
+    for i in 2..args.len() {
+        let is_account = args[i].starts_with(mark)
+        let text = if is_account { args[i][mark.len()..].clone() } else { args[i].clone() }
+        let address = solana.Pubkey.parse(text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("${args[i]}: not an address")
+                return 2
+            }
+        }
+        if is_account { accounts.push(address) } else { addresses.push(address) }
+    }
+    if addresses.is_empty() && accounts.is_empty() { addresses = [solana.ids.PUMP_FUN, solana.ids.PUMP_SWAP] }
+    let problem = try {
+        provide { solana.rpc.Host } { follow(s, args[1], addresses, accounts)? }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "cannot write: ${std.sys.IoError { path, kind }}"
+        e => "$e"
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(problem)
+    1
+}

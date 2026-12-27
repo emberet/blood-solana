@@ -1,0 +1,523 @@
+/// Yellowstone's messages: what to ask for, and what comes.
+///
+/// The layouts are from `geyser.proto` and `solana-storage.proto` in
+/// github.com/rpcpool/yellowstone-grpc, version 15. Fields that are not needed are passed over, and so are
+/// ones that are newer.
+namespace solana.yellowstone
+
+/// Which transactions to follow. With no address at all, that is every one on Solana.
+@derive(Eq)
+pub struct TransactionFilter {
+    /// It mentions at least one of these. For a program, that is every transaction that runs it.
+    pub any_of: Vec<solana.Pubkey> = []
+    /// It mentions all of these.
+    pub all_of: Vec<solana.Pubkey> = []
+    /// It mentions none of these.
+    pub none_of: Vec<solana.Pubkey> = []
+    /// Whether to send ones that failed too.
+    pub with_failed: bool = false
+    /// Whether to send the validators' votes too, which are most of all transactions.
+    pub with_votes: bool = false
+}
+
+/// Some bytes of an account's data, and where they start.
+@derive(Eq)
+pub struct BytesAt { pub offset: u64, pub bytes: Vec<u8> }
+
+/// Which accounts to follow. All parts that are given must fit.
+@derive(Eq)
+pub struct AccountFilter {
+    /// It is one of these.
+    pub addresses: Vec<solana.Pubkey> = []
+    /// One of these programs controls it.
+    pub owners: Vec<solana.Pubkey> = []
+    /// Its data has this length.
+    pub size: Option<u64> = .None
+    /// Its data has all of these.
+    pub has: Vec<BytesAt> = []
+}
+
+/// Everything to follow on one stream.
+pub struct Filters {
+    pub transactions: Vec<TransactionFilter> = []
+    pub accounts: Vec<AccountFilter> = []
+    /// Whether to tell each slot that reached the commitment.
+    pub slots: bool = false
+    /// How settled things must be before they are told.
+    pub commitment: solana.rpc.Commitment = .Confirmed
+}
+
+/// The most filters of one kind, which is far more than servers allow.
+priv const MOST_FILTERS: u64 = 1_000
+
+// ---- asking ----
+
+/// A `SubscribeRequest`. Slots are always asked for, because they tell how far the stream has come.
+priv fn request_bytes(f: Filters, from_slot: Option<u64>) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for i in 0..f.accounts.len() {
+        let entry = w.begin_message(1)
+        w.present_string(1, "a$i")
+        let value = w.begin_message(2)
+        write_account_filter(mut w, f.accounts[i])
+        w.end_message(2, value)
+        w.end_message(1, entry)
+    }
+    let entry = w.begin_message(2)
+    w.present_string(1, "s")
+    let value = w.begin_message(2)
+    // one for each slot, when it reaches the commitment
+    w.present_bool(1, true)
+    w.end_message(2, value)
+    w.end_message(2, entry)
+    for i in 0..f.transactions.len() {
+        let entry = w.begin_message(3)
+        w.present_string(1, "t$i")
+        let value = w.begin_message(2)
+        write_transaction_filter(mut w, f.transactions[i])
+        w.end_message(2, value)
+        w.end_message(3, entry)
+    }
+    w.present_enum_i32(6, match f.commitment {
+        .Processed => 0
+        .Confirmed => 1
+        .Finalized => 2
+    })
+    if from_slot is .Some(slot) { w.present_uint64(11, slot) }
+    w.finish()
+}
+
+priv fn write_transaction_filter(mut w: proto.Writer, f: TransactionFilter) {
+    if !f.with_votes { w.present_bool(1, false) }
+    if !f.with_failed { w.present_bool(2, false) }
+    for k in f.any_of { w.present_string(3, "$k") }
+    for k in f.none_of { w.present_string(4, "$k") }
+    for k in f.all_of { w.present_string(6, "$k") }
+}
+
+priv fn write_account_filter(mut w: proto.Writer, f: AccountFilter) {
+    for k in f.addresses { w.present_string(2, "$k") }
+    for k in f.owners { w.present_string(3, "$k") }
+    if f.size is .Some(n) {
+        let part = w.begin_message(4)
+        w.present_uint64(2, n)
+        w.end_message(4, part)
+    }
+    for b in f.has {
+        let part = w.begin_message(4)
+        let compare = w.begin_message(1)
+        w.uint64(1, b.offset)
+        w.present_bytes(2, b.bytes)
+        w.end_message(1, compare)
+        w.end_message(4, part)
+    }
+}
+
+/// A `SubscribeRequest` that only says that the caller is still there.
+priv fn ping_bytes(n: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let part = w.begin_message(9)
+    w.int32(1, n)
+    w.end_message(9, part)
+    w.finish()
+}
+
+// ---- reading ----
+
+/// Why a message could not be read.
+priv struct BadMessage { detail: str }
+
+priv enum Update {
+    Transaction { receipt: solana.Receipt, index: u64, filters: Vec<u64> }
+    Account { change: AccountUpdate, filters: Vec<u64> }
+    Slot { slot: u64, parent: Option<u64> }
+    /// The server wants to know that somebody is still there.
+    Ping
+    /// Something that was not asked for, or an answer to a ping.
+    Other
+}
+
+/// An account as a transaction left it.
+@derive(Eq)
+pub struct AccountUpdate {
+    pub address: solana.Pubkey
+    pub slot: u64
+    /// The whole account. A closed one has 0 lamports and no data.
+    pub account: solana.rpc.Account
+    /// Grows with every change of any account, so of two for one account the higher one is newer.
+    pub version: u64
+    /// The transaction that changed it, if the server says.
+    pub signature: Option<solana.Signature>
+}
+
+/// Reads a `SubscribeUpdate`.
+priv fn read_update(data: [u8], most_bytes: u64) -> Update fails { BadMessage } {
+    try { update_in(data, most_bytes)? } catch {
+        proto.Error { .. } => fail BadMessage { detail: "a message that is not whole" }
+        BadMessage { detail } => fail BadMessage { detail }
+    }
+}
+
+priv fn bad(detail: str) -> BadMessage { BadMessage { detail: detail.clone() } }
+
+priv fn update_in(data: [u8], most_bytes: u64) -> Update fails { proto.Error, BadMessage } {
+    let r = proto.Reader.new(data, proto.Options { max_message_bytes: most_bytes, max_depth: 16 })?
+    let names: Vec<str> = []
+    let found: Update = .Other
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                if names.len() == 2 * MOST_FILTERS { fail bad("more filters than were asked for") }
+                names.push(r.string(data, f)?)
+            }
+            2 => {
+                let part = r.child(data, f)?
+                found = .Account { change: read_account(data, part)?, filters: [] }
+            }
+            3 => {
+                let part = r.child(data, f)?
+                found = read_slot(data, part)?
+            }
+            4 => {
+                let part = r.child(data, f)?
+                let (receipt, index) = read_transaction(data, part)?
+                found = .Transaction { receipt, index, filters: [] }
+            }
+            6 => found = .Ping
+            _ => ()
+        }
+    }
+    match move found {
+        .Account { change, .. } => .Account { change, filters: places(names, "a") }
+        .Transaction { receipt, index, .. } => .Transaction { receipt, index, filters: places(names, "t") }
+        other => other
+    }
+}
+
+/// The places of the filters that fit, from their names.
+priv fn places(names: [str], kind: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in names {
+        if !n.starts_with(kind) { continue }
+        let i = std.num.parse_u64(n[kind.len()..]) catch { _ => continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn read_slot(data: [u8], move r: proto.Reader) -> Update fails { proto.Error } {
+    let slot: u64 = 0
+    let parent: Option<u64> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => slot = r.uint64(data, f)?
+            2 => parent = .Some(r.uint64(data, f)?)
+            _ => ()
+        }
+    }
+    .Slot { slot, parent }
+}
+
+priv fn as_key(bytes: [u8]) -> solana.Pubkey fails { BadMessage } { solana.Pubkey.from_slice(bytes) ?? fail bad("an address that is not 32 bytes") }
+
+priv fn as_signature(bytes: [u8]) -> solana.Signature fails { BadMessage } {
+    if bytes.len() != 64 { fail bad("a signature that is not 64 bytes") }
+    let out: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    solana.Signature { bytes: out }
+}
+
+priv fn as_byte(n: u32) -> u8 fails { BadMessage } { if n > 255 { fail bad("a number that does not fit one byte") } else { n.to_u8() } }
+
+priv fn read_account(data: [u8], move r: proto.Reader) -> AccountUpdate fails { proto.Error, BadMessage } {
+    let slot: u64 = 0
+    let found: Option<AccountUpdate> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let part = r.child(data, f)?
+                found = .Some(read_account_info(data, part)?)
+            }
+            2 => slot = r.uint64(data, f)?
+            _ => ()
+        }
+    }
+    let .Some(a) = found else { fail bad("an account update without an account") }
+    AccountUpdate { slot, ..a }
+}
+
+priv fn read_account_info(data: [u8], move r: proto.Reader) -> AccountUpdate fails { proto.Error, BadMessage } {
+    let address: Option<solana.Pubkey> = .None
+    let owner: Option<solana.Pubkey> = .None
+    let account = solana.rpc.Account { lamports: 0, owner: solana.ids.SYSTEM, data: [], executable: false }
+    let version: u64 = 0
+    let signature: Option<solana.Signature> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => address = .Some(as_key(r.bytes_view(data, f)?)?)
+            2 => account.lamports = r.uint64(data, f)?
+            3 => owner = .Some(as_key(r.bytes_view(data, f)?)?)
+            4 => account.executable = r.bool(data, f)?
+            6 => account.data = r.bytes(data, f)?
+            7 => version = r.uint64(data, f)?
+            8 => signature = .Some(as_signature(r.bytes_view(data, f)?)?)
+            _ => ()
+        }
+    }
+    let (.Some(address), .Some(owner)) = (address, owner) else { fail bad("an account without an address or an owner") }
+    account.owner = owner
+    AccountUpdate { address, slot: 0, account, version, signature }
+}
+
+/// The most instructions to read of a transaction. Solana allows 64.
+priv const MOST_INNER: u64 = 256
+
+priv fn read_transaction(data: [u8], move r: proto.Reader) -> (solana.Receipt, u64) fails { proto.Error, BadMessage } {
+    let slot: u64 = 0
+    let index: u64 = 0
+    let signature: Option<solana.Signature> = .None
+    let transaction: Option<solana.Transaction> = .None
+    let meta: Option<solana.Receipt> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let info = r.child(data, f)?
+                while info.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => signature = .Some(as_signature(info.bytes_view(data, g)?)?)
+                        3 => {
+                            let part = info.child(data, g)?
+                            transaction = .Some(read_signed(data, part)?)
+                        }
+                        4 => {
+                            let part = info.child(data, g)?
+                            meta = .Some(read_meta(data, part)?)
+                        }
+                        5 => index = info.uint64(data, g)?
+                        _ => ()
+                    }
+                }
+            }
+            2 => slot = r.uint64(data, f)?
+            _ => ()
+        }
+    }
+    let (.Some(t), .Some(m)) = (transaction, meta) else { fail bad("a transaction without its message or its results") }
+    if t.id() != signature { fail bad("a transaction whose signature is another one") }
+    (solana.Receipt { transaction: t, slot, ..m }, index)
+}
+
+priv fn read_signed(data: [u8], move r: proto.Reader) -> solana.Transaction fails { proto.Error, BadMessage } {
+    let signatures: Vec<solana.Signature> = []
+    let message: Option<solana.Message> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                if signatures.len() == 255 { fail bad("more signatures than a transaction can have") }
+                signatures.push(as_signature(r.bytes_view(data, f)?)?)
+            }
+            2 => {
+                let part = r.child(data, f)?
+                message = .Some(read_message(data, part)?)
+            }
+            _ => ()
+        }
+    }
+    let .Some(m) = message else { fail bad("a transaction without a message") }
+    solana.Transaction { signatures, message: m }
+}
+
+priv fn read_message(data: [u8], move r: proto.Reader) -> solana.Message fails { proto.Error, BadMessage } {
+    let m = solana.Message {
+        version: .Legacy, header: solana.Header { required_signatures: 0, readonly_signed: 0, readonly_unsigned: 0 }
+        keys: [], recent_blockhash: solana.ids.SYSTEM, instructions: [], lookups: [], config: solana.Config {}
+    }
+    let is_first_version = false
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let h = r.child(data, f)?
+                while h.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => m.header.required_signatures = as_byte(h.uint32(data, g)?)?
+                        2 => m.header.readonly_signed = as_byte(h.uint32(data, g)?)?
+                        3 => m.header.readonly_unsigned = as_byte(h.uint32(data, g)?)?
+                        _ => ()
+                    }
+                }
+            }
+            2 => {
+                if m.keys.len() == 256 { fail bad("more addresses than a transaction can have") }
+                m.keys.push(as_key(r.bytes_view(data, f)?)?)
+            }
+            3 => m.recent_blockhash = as_key(r.bytes_view(data, f)?)?
+            4 => {
+                if m.instructions.len() == MOST_INNER { fail bad("more instructions than a transaction can have") }
+                let part = r.child(data, f)?
+                let (instruction, _) = read_instruction(data, part)?
+                m.instructions.push(instruction)
+            }
+            5 => if r.bool(data, f)? && m.version is .Legacy { m.version = .V0 }
+            6 => {
+                if m.lookups.len() == 256 { fail bad("more lookup tables than a transaction can have") }
+                let part = r.child(data, f)?
+                m.lookups.push(read_lookup(data, part)?)
+            }
+            7 => {
+                is_first_version = true
+                let c = r.child(data, f)?
+                while c.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => m.config.priority_fee = .Some(c.uint64(data, g)?)
+                        2 => m.config.compute_unit_limit = .Some(c.uint32(data, g)?)
+                        3 => m.config.loaded_accounts_bytes = .Some(c.uint32(data, g)?)
+                        4 => m.config.heap_bytes = .Some(c.uint32(data, g)?)
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if is_first_version { m.version = .V1 }
+    m
+}
+
+priv fn read_lookup(data: [u8], move r: proto.Reader) -> solana.AddressLookup fails { proto.Error, BadMessage } {
+    let table: Option<solana.Pubkey> = .None
+    let writable: Vec<u8> = []
+    let readonly: Vec<u8> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => table = .Some(as_key(r.bytes_view(data, f)?)?)
+            2 => writable = r.bytes(data, f)?
+            3 => readonly = r.bytes(data, f)?
+            _ => ()
+        }
+    }
+    let .Some(t) = table else { fail bad("a lookup table without an address") }
+    solana.AddressLookup { table: t, writable, readonly }
+}
+
+/// An instruction, and how deep it ran if that is there. The two kinds have the same first fields.
+priv fn read_instruction(data: [u8], move r: proto.Reader) -> (solana.CompiledInstruction, Option<u64>) fails { proto.Error, BadMessage } {
+    let out = solana.CompiledInstruction { program_index: 0, accounts: [], data: [] }
+    let depth: Option<u64> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => out.program_index = as_byte(r.uint32(data, f)?)?
+            2 => out.accounts = r.bytes(data, f)?
+            3 => out.data = r.bytes(data, f)?
+            4 => depth = .Some(r.uint32(data, f)?.to_u64())
+            _ => ()
+        }
+    }
+    (out, depth)
+}
+
+/// What the chain recorded, as a receipt whose transaction and slot are still to be filled in.
+priv fn read_meta(data: [u8], move r: proto.Reader) -> solana.Receipt fails { proto.Error, BadMessage } {
+    let nothing = solana.Message {
+        version: .Legacy, header: solana.Header { required_signatures: 0, readonly_signed: 0, readonly_unsigned: 0 }
+        keys: [], recent_blockhash: solana.ids.SYSTEM, instructions: [], lookups: [], config: solana.Config {}
+    }
+    let m = solana.Receipt {
+        transaction: solana.Transaction { signatures: [], message: nothing }, slot: 0, failed: false, fee: 0
+        loaded_writable: [], loaded_readonly: [], inner: [], logs: [], tokens_before: [], tokens_after: [], lamports_before: [], lamports_after: []
+    }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.failed = true
+            2 => m.fee = r.uint64(data, f)?
+            3 => read_numbers(data, r, f, mut m.lamports_before)?
+            4 => read_numbers(data, r, f, mut m.lamports_after)?
+            5 => {
+                let group = r.child(data, f)?
+                let under: u64 = 0
+                let first = m.inner.len()
+                while group.next(data)? is .Some(g) {
+                    match g.number() {
+                        1 => under = group.uint32(data, g)?.to_u64()
+                        2 => {
+                            if m.inner.len() == MOST_INNER { fail bad("more instructions than a transaction can run") }
+                            let part = group.child(data, g)?
+                            let (instruction, depth) = read_instruction(data, part)?
+                            m.inner.push(solana.InnerInstruction { under: 0, depth: depth ?? 0, instruction })
+                        }
+                        _ => ()
+                    }
+                }
+                for i in first..m.inner.len() { m.inner[i].under = under }
+            }
+            6 => m.logs.push(r.string(data, f)?)
+            7 => {
+                let part = r.child(data, f)?
+                m.tokens_before.push(read_balance(data, part)?)
+            }
+            8 => {
+                let part = r.child(data, f)?
+                m.tokens_after.push(read_balance(data, part)?)
+            }
+            12 => m.loaded_writable.push(as_key(r.bytes_view(data, f)?)?)
+            13 => m.loaded_readonly.push(as_key(r.bytes_view(data, f)?)?)
+            _ => ()
+        }
+    }
+    m
+}
+
+/// Numbers in a list, which can come one by one or packed together.
+priv fn read_numbers(data: [u8], r: proto.Reader, f: proto.Field, mut out: Vec<u64>) fails { proto.Error, BadMessage } {
+    if f.wire() is .Varint {
+        out.push(r.uint64(data, f)?)
+        return
+    }
+    let packed = r.bytes_view(data, f)?
+    let at: u64 = 0
+    while at < packed.len() {
+        let n: u64 = 0
+        let shift: u64 = 0
+        loop {
+            if at == packed.len() || shift > 63 { fail bad("a number that is not whole") }
+            let b = packed[at].to_u64()
+            at += 1
+            n = n | ((b & 127) << shift)
+            shift += 7
+            if b < 128 { break }
+        }
+        out.push(n)
+    }
+}
+
+priv fn read_balance(data: [u8], move r: proto.Reader) -> solana.TokenBalance fails { proto.Error, BadMessage } {
+    let account: u64 = 0
+    let mint: Option<solana.Pubkey> = .None
+    let owner: Option<solana.Pubkey> = .None
+    let amount: u64 = 0
+    let decimals: u8 = 0
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => account = as_byte(r.uint32(data, f)?)?.to_u64()
+            2 => mint = .Some(key_text(r.string(data, f)?)?)
+            3 => {
+                let part = r.child(data, f)?
+                while part.next(data)? is .Some(g) {
+                    match g.number() {
+                        2 => decimals = as_byte(part.uint32(data, g)?)?
+                        3 => amount = std.num.parse_u64(part.string(data, g)?) catch { _ => fail bad("a token amount that is not a whole number") }
+                        _ => ()
+                    }
+                }
+            }
+            4 => {
+                let text = r.string(data, f)?
+                if !text.is_empty() { owner = .Some(key_text(text)?) }
+            }
+            _ => ()
+        }
+    }
+    let .Some(m) = mint else { fail bad("a token balance without a token") }
+    solana.TokenBalance { account, mint: m, owner, amount, decimals }
+}
+
+priv fn key_text(text: str) -> solana.Pubkey fails { BadMessage } { solana.Pubkey.parse(text) catch { _ => fail bad("an address that is not base58 for 32 bytes") } }
