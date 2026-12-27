@@ -1,0 +1,81 @@
+/// `testdata/token2022.tsv` has real mainnet mints and made-up mints and accounts, each with what
+/// Token-2022's own Rust code reads in it. `tools/token2022_vectors.py` makes it.
+namespace solana.rpc
+
+priv fn key_text(k: Option<solana.Pubkey>) -> str { if k is .Some(x) { "$x" } else { "-" } }
+
+priv fn numbers(list: [u16]) -> str {
+    let out: Vec<str> = []
+    for n in list { out.push("$n") }
+    std.text.join(out, ",")
+}
+
+priv fn rate_text(f: solana.TransferFee) -> str { "${f.epoch}/${f.maximum}/${f.rate}" }
+
+priv fn hex(text: str) -> str { std.enc.hex_str(std.bytes.of_str(text)) }
+
+/// The same line `tools/token2022` prints.
+priv fn describe_extensions(data: [u8]) -> str {
+    if solana.Mint.extensions(data) is .Some(m) {
+        let fee = if m.transfer_fee is .Some(f) { "${key_text(f.authority)},${key_text(f.withdraw_authority)},${f.withheld},${rate_text(f.older)},${rate_text(f.newer)}" } else { "none" }
+        let hook = if m.transfer_hook is .Some(h) { "${key_text(h.authority)},${key_text(h.program)}" } else { "none" }
+        let meta = "none"
+        if m.metadata is .Some(t) {
+            let extra: Vec<str> = []
+            for x in t.extra { extra.push("${hex(x.0)}:${hex(x.1)}") }
+            meta = "${key_text(t.update_authority)},${t.mint},${hex(t.name)},${hex(t.symbol)},${hex(t.uri)},${std.text.join(extra, "|")}"
+        }
+        return "mint;fee=$fee;hook=$hook;delegate=${key_text(m.permanent_delegate)};frozen=${m.default_frozen};fixed=${m.non_transferable};pointer=${key_text(m.metadata_address)};meta=$meta;other=${numbers(m.unknown)}"
+    }
+    if solana.TokenAccount.extensions(data) is .Some(a) {
+        let withheld = if a.withheld_fee is .Some(n) { "$n" } else { "none" }
+        return "account;withheld=$withheld;fixed=${a.non_transferable};other=${numbers(a.unknown)}"
+    }
+    "refused"
+}
+
+test "token-2022: real and made-up mints and accounts read the same as Token-2022's own code" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let all = wallet_data("token2022.tsv")?
+        for line in std.text.split_views(all, "\n") {
+            if line.is_empty() { continue }
+            let tab = line.find("\t") ?? return
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(line[..tab]), .Standard)?
+            std.test.assert_eq("mint or account ${count + 1}", describe_extensions(data), line[tab + 1..])
+            count += 1
+        }
+        assert count > 100
+    }
+}
+
+/// Whole numbers with tabs between.
+priv fn numbers_in(line: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for part in std.text.split_views(line, "\t") { out.push(std.num.parse_u64(part)?) }
+    out
+}
+
+test "token-2022: fees come to the same as Token-2022's own code" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let all = wallet_data("token2022_fees.tsv")?
+        for line in std.text.split_views(all, "\n") {
+            if line.is_empty() { continue }
+            let n = numbers_in(line)?
+            let now = solana.TransferFee { epoch: 0, maximum: n[1], rate: n[0].to_u16() }
+            let c = solana.TransferFeeConfig { authority: .None, withdraw_authority: .None, withheld: 0, older: now, newer: now }
+            assert c.fee(n[2], 0) == n[3] && c.received(n[2], 0) == n[4]
+            count += 1
+        }
+        assert count > 500
+    }
+}
+
+test "rpc: the epoch" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"absoluteSlot":486629422,"blockHeight":464000000,"epoch":1126,"slotIndex":197422,"slotsInEpoch":432000,"transactionCount":1},"id":1}"#)
+        assert Endpoint.new(MAINNET).epoch()? == 1126
+        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getEpochInfo","params":[{"commitment":"confirmed"}]}"#
+    }
+}

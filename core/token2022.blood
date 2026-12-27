@@ -1,0 +1,238 @@
+/// Reading what Token-2022 adds to mints and token accounts, and working out its transfer fee.
+///
+/// The layouts are from github.com/solana-program/token-2022, `interface/src/extension`, and for
+/// metadata from github.com/solana-program/token-metadata. As with `Mint.parse`, check that
+/// `solana.ids.TOKEN_2022` owns the account before trusting the answer.
+namespace solana
+
+/// One rate of a transfer fee.
+@derive(Copy, Eq)
+pub struct TransferFee {
+    /// The epoch it starts in. An epoch is about two days, and `solana.rpc.Endpoint.epoch` gives the
+    /// current one.
+    pub epoch: u64
+    /// The most a transfer can cost, in the token's smallest unit.
+    pub maximum: u64
+    /// In hundredths of a percent, so 100 is 1%. At most 10,000.
+    pub rate: u16
+}
+
+/// A fee that the token keeps from every transfer.
+@derive(Eq)
+pub struct TransferFeeConfig {
+    /// Who can change the fee.
+    pub authority: Option<Pubkey>
+    /// Who can collect what was kept.
+    pub withdraw_authority: Option<Pubkey>
+    /// Fees that wait in the mint. Most wait in the accounts that received the transfers.
+    pub withheld: u64
+    /// The rate until `newer` starts. A change takes two epochs, so holders can see it coming.
+    pub older: TransferFee
+    pub newer: TransferFee
+}
+
+/// The rate in an epoch.
+pub fn TransferFeeConfig.at(c: TransferFeeConfig, epoch: u64) -> TransferFee {
+    if epoch >= c.newer.epoch { c.newer } else { c.older }
+}
+
+/// What the token keeps of a transfer of `amount`, rounded up.
+pub fn TransferFeeConfig.fee(c: TransferFeeConfig, amount: u64, epoch: u64) -> u64 {
+    let now = c.at(epoch)
+    let rate = std.num.min(now.rate.to_u64(), MOST_RATE)
+    // in two parts, so that the product fits
+    let rest = amount % MOST_RATE * rate
+    let all = amount / MOST_RATE * rate + rest / MOST_RATE + (if rest % MOST_RATE == 0 { 0 } else { 1 })
+    std.num.min(all, now.maximum)
+}
+
+/// What arrives of a transfer of `amount`.
+pub fn TransferFeeConfig.received(c: TransferFeeConfig, amount: u64, epoch: u64) -> u64 { amount - c.fee(amount, epoch) }
+
+/// 100%, in hundredths of a percent.
+priv const MOST_RATE: u64 = 10_000
+
+/// A program that runs on every transfer and can refuse it.
+@derive(Eq)
+pub struct TransferHook {
+    /// Who can choose another program.
+    pub authority: Option<Pubkey>
+    /// `.None` if no program is set now.
+    pub program: Option<Pubkey>
+}
+
+/// A token's name and picture. Anyone can give a token any name, so it proves nothing.
+@derive(Eq)
+pub struct TokenMetadata {
+    pub update_authority: Option<Pubkey>
+    /// The mint this describes. Compare it with the mint you asked about.
+    pub mint: Pubkey
+    pub name: str
+    pub symbol: str
+    /// A link to more about it. It leads wherever the token's creator likes.
+    pub uri: str
+    /// Extra fields, as names and values.
+    pub extra: Vec<(str, str)>
+}
+
+/// What a mint has beyond the original kind.
+@derive(Eq)
+pub struct MintExtensions {
+    pub transfer_fee: Option<TransferFeeConfig>
+    pub transfer_hook: Option<TransferHook>
+    /// Who can move or burn anyone's tokens at any time.
+    pub permanent_delegate: Option<Pubkey>
+    /// Whether new token accounts start frozen, until the freeze authority lets each one go.
+    pub default_frozen: bool
+    /// Whether tokens can never be moved to another wallet.
+    pub non_transferable: bool
+    /// Only if the mint itself holds it, which is usual.
+    pub metadata: Option<TokenMetadata>
+    /// The account that holds the metadata, if the mint names one. It can be the mint.
+    pub metadata_address: Option<Pubkey>
+    /// Extensions it has that are not read here, by their Token-2022 numbers. They can matter: 26 lets
+    /// someone pause all transfers, for example.
+    pub unknown: Vec<u16>
+}
+
+/// What a token account has beyond the original kind.
+@derive(Eq)
+pub struct AccountExtensions {
+    /// Transfer fees that wait here to be collected. They are not part of `TokenAccount.amount`.
+    /// `.None` if the token has no transfer fee.
+    pub withheld_fee: Option<u64>
+    pub non_transferable: bool
+    /// Extensions it has that are not read here, by their Token-2022 numbers.
+    pub unknown: Vec<u16>
+}
+
+/// The extensions in a mint's data, which are none for a plain mint. `.None` if it is not a mint or
+/// the extensions do not add up.
+pub fn Mint.extensions(data: [u8]) -> Option<MintExtensions> {
+    let _ = Mint.parse(data)?
+    // a mint is shorter than an account, and Token-2022 keeps the bytes between empty
+    for i in MINT_BYTES..std.num.min(data.len(), TOKEN_ACCOUNT_BYTES) {
+        if data[i] != 0 { return .None }
+    }
+    let out = MintExtensions { transfer_fee: .None, transfer_hook: .None, permanent_delegate: .None, default_frozen: false, non_transferable: false, metadata: .None, metadata_address: .None, unknown: [] }
+    for x in extension_list(data)? {
+        let r = std.bytes.Reader.new(data[x.start..x.end])
+        match x.kind {
+            1 => out.transfer_fee = .Some(read_fee_config(mut r)?)
+            6 => out.default_frozen = match r.u8()? {
+                0 | 1 => false
+                2 => true
+                _ => return .None
+            }
+            9 => out.non_transferable = true
+            12 => out.permanent_delegate = set_key(mut r)?
+            14 => out.transfer_hook = .Some(TransferHook { authority: set_key(mut r)?, program: set_key(mut r)? })
+            18 => {
+                let _ = set_key(mut r)?
+                out.metadata_address = set_key(mut r)?
+            }
+            19 => out.metadata = .Some(read_metadata(mut r)?)
+            other => {
+                out.unknown.push(other)
+                continue
+            }
+        }
+        // each one that is read is read to its end
+        if !r.is_empty() { return .None }
+    }
+    .Some(out)
+}
+
+/// The extensions in a token account's data, which are none for a plain account. `.None` if it is
+/// not a token account or the extensions do not add up.
+pub fn TokenAccount.extensions(data: [u8]) -> Option<AccountExtensions> {
+    let _ = TokenAccount.parse(data)?
+    let out = AccountExtensions { withheld_fee: .None, non_transferable: false, unknown: [] }
+    for x in extension_list(data)? {
+        let r = std.bytes.Reader.new(data[x.start..x.end])
+        match x.kind {
+            2 => out.withheld_fee = .Some(r.u64_le()?)
+            13 => out.non_transferable = true
+            other => {
+                out.unknown.push(other)
+                continue
+            }
+        }
+        if !r.is_empty() { return .None }
+    }
+    .Some(out)
+}
+
+/// Where an extension's contents are.
+@derive(Copy)
+priv struct Extension { kind: u16, start: u64, end: u64 }
+
+/// They follow byte 165, which says whether this is a mint or an account. Each has two bytes for its
+/// number, two for its length, and then its contents. Number 0 is empty room, and nothing comes
+/// after it. `.None` if one does not fit or is there twice.
+priv fn extension_list(data: [u8]) -> Option<Vec<Extension>> {
+    let out: Vec<Extension> = []
+    let at = TOKEN_ACCOUNT_BYTES + 1
+    // a single byte left over is allowed, and cannot be a number
+    while at + 2 <= data.len() {
+        let kind = std.bytes.load_u16_le(data, at)
+        if kind == 0 { break }
+        if at + 4 > data.len() { return .None }
+        let start = at + 4
+        let end = start + std.bytes.load_u16_le(data, at + 2).to_u64()
+        if end > data.len() || (out.any { x => x.kind == kind }) { return .None }
+        out.push(Extension { kind, start, end })
+        at = end
+    }
+    .Some(out)
+}
+
+/// 32 bytes, which are all zero if nothing is set. The outer `.None` is for too few bytes.
+priv fn set_key(mut r: std.bytes.Reader) -> Option<Option<Pubkey>> {
+    let key = Pubkey.from_slice(r.take(32)?)?
+    .Some(if key == ids.SYSTEM { .None } else { .Some(key) })
+}
+
+priv fn read_fee_config(mut r: std.bytes.Reader) -> Option<TransferFeeConfig> {
+    let authority = set_key(mut r)?
+    let withdraw_authority = set_key(mut r)?
+    let withheld = r.u64_le()?
+    let older = read_fee(mut r)?
+    let newer = read_fee(mut r)?
+    .Some(TransferFeeConfig { authority, withdraw_authority, withheld, older, newer })
+}
+
+priv fn read_fee(mut r: std.bytes.Reader) -> Option<TransferFee> {
+    let epoch = r.u64_le()?
+    let maximum = r.u64_le()?
+    let rate = r.u16_le()?
+    if rate.to_u64() > MOST_RATE { return .None }
+    .Some(TransferFee { epoch, maximum, rate })
+}
+
+priv fn read_metadata(mut r: std.bytes.Reader) -> Option<TokenMetadata> {
+    let update_authority = set_key(mut r)?
+    let mint = Pubkey.from_slice(r.take(32)?)?
+    let name = read_text(mut r)?
+    let symbol = read_text(mut r)?
+    let uri = read_text(mut r)?
+    let count = r.u32_le()?.to_u64()
+    // each has two lengths of 4 bytes, so a false count cannot ask for more memory than was sent
+    if count > r.remaining() / 8 { return .None }
+    let extra: Vec<(str, str)> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let key = read_text(mut r)?
+        let value = read_text(mut r)?
+        extra.push((key, value))
+    }
+    .Some(TokenMetadata { update_authority, mint, name, symbol, uri, extra })
+}
+
+/// Four bytes for the length, and then UTF-8 text.
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let length = r.u32_le()?.to_u64()
+    match try std.bytes.to_str(r.take(length)?) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}

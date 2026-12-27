@@ -211,6 +211,17 @@ priv fn read_blockhash(body: [u8]) -> Blockhash fails { Error, std.json.Bad } {
     Blockhash { hash, last_valid_block_height: v.field("lastValidBlockHeight")?.as_u64()? }
 }
 
+/// The current epoch, about two days long. `solana.TransferFeeConfig` needs it.
+pub fn Endpoint.epoch(e: Endpoint) -> u64 needs { http.Client } fails { Error } {
+    let body = e.send("getEpochInfo", "[{\"commitment\":\"${e.commitment.name()}\"}]")?
+    read_epoch(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_epoch(body: [u8]) -> u64 fails { Error, std.json.Bad } { result_of(body)?.field("epoch")?.as_u64()? }
+
 /// The newest transactions that mention an address, newest first. `limit` is 1 to 1,000.
 pub fn Endpoint.signatures_for(e: Endpoint, address: solana.Pubkey, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
     let body = e.send("getSignaturesForAddress", "[\"$address\",{\"limit\":$limit,\"commitment\":\"${e.commitment.settled()}\"}]")?

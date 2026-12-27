@@ -1,0 +1,116 @@
+/// `rpc/token2022_tests.blood` compares this with Token-2022's own code. These are the edges.
+namespace solana
+
+/// A mint, or a token account, with these extensions after it.
+priv fn extended(kind: u8, extensions: [(u16, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..166 { out.push(0) }
+    out[165] = kind
+    let initialized: u64 = if kind == 1 { 45 } else { 108 }
+    out[initialized] = 1
+    for x in extensions {
+        let (number, contents) = x
+        out.push_u16_le(number)
+        out.push_u16_le(contents.len().to_u16())
+        out.push_bytes(contents)
+    }
+    out
+}
+
+priv fn zeros(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(0) }
+    out
+}
+
+test "token-2022: plain mints and accounts have no extensions" {
+    let mint = zeros(82)
+    mint[45] = 1
+    let .Some(m) = Mint.extensions(mint) else { fail NotFound {} }
+    assert m.transfer_fee.is_none() && !m.default_frozen && m.unknown.is_empty()
+    let account = zeros(165)
+    account[108] = 1
+    let .Some(a) = TokenAccount.extensions(account) else { fail NotFound {} }
+    assert a.withheld_fee.is_none() && a.unknown.is_empty()
+    assert Mint.extensions(account).is_none() && TokenAccount.extensions(mint).is_none() && Mint.extensions([]).is_none()
+}
+
+test "token-2022: unknown extensions are stepped over by their length" {
+    let .Some(m) = Mint.extensions(extended(1, [(900, zeros(7)), (6, [2]), (26, zeros(0)), (9, [])])) else { fail NotFound {} }
+    assert m.default_frozen && m.non_transferable && m.unknown == [900, 26]
+    let .Some(a) = TokenAccount.extensions(extended(2, [(7, []), (2, [5, 0, 0, 0, 0, 0, 0, 0]), (13, [])])) else { fail NotFound {} }
+    assert a.withheld_fee == .Some(5) && a.non_transferable && a.unknown == [7]
+}
+
+test "token-2022: extensions that do not add up are refused" {
+    // longer than the data, shorter or longer than its kind, twice, an impossible state or rate
+    let long = extended(1, [(900, zeros(7))])
+    let _ = long.pop()?
+    assert Mint.extensions(long).is_none()
+    let half = extended(1, [])
+    half.push_bytes([9, 0, 0])
+    assert Mint.extensions(half).is_none()
+    assert Mint.extensions(extended(1, [(12, zeros(31))])).is_none()
+    assert Mint.extensions(extended(1, [(12, zeros(33))])).is_none()
+    assert Mint.extensions(extended(1, [(9, []), (9, [])])).is_none()
+    assert Mint.extensions(extended(1, [(6, [3])])).is_none()
+    let gap = extended(1, [])
+    gap[120] = 1
+    assert Mint.extensions(gap).is_none()
+    let fee = zeros(108)
+    fee[107] = 0x27
+    fee[106] = 0x10
+    assert Mint.extensions(extended(1, [(1, fee.clone())])).is_some()
+    fee[106] = 0x11
+    assert Mint.extensions(extended(1, [(1, fee)])).is_none()
+    assert TokenAccount.extensions(extended(2, [(2, zeros(7))])).is_none()
+}
+
+test "token-2022: nothing is read after empty room" {
+    let data = extended(1, [(6, [2]), (0, [])])
+    data.push_bytes([255, 255, 255, 255, 255])
+    let .Some(m) = Mint.extensions(data) else { fail NotFound {} }
+    assert m.default_frozen && m.unknown.is_empty()
+}
+
+test "token-2022: metadata with a false length is refused" {
+    let good = zeros(64 + 16)
+    assert Mint.extensions(extended(1, [(19, good.clone())])).is_some()
+    for at in [64u64, 68, 72, 76] {
+        for n in [1u8, 255] {
+            let bad = good.clone()
+            for i in 0..4 { bad[at + i] = n }
+            assert Mint.extensions(extended(1, [(19, bad)])).is_none()
+        }
+    }
+    // text that is not UTF-8
+    let text = zeros(64)
+    text.push_bytes([1, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert Mint.extensions(extended(1, [(19, text)])).is_none()
+}
+
+test "token-2022: a new rate counts from its epoch on" {
+    let old = TransferFee { epoch: 5, maximum: 1_000, rate: 100 }
+    let c = TransferFeeConfig { authority: .None, withdraw_authority: .None, withheld: 0, older: old, newer: TransferFee { epoch: 10, maximum: 30, rate: 500 } }
+    assert c.fee(10_000, 9) == 100 && c.received(10_000, 9) == 9_900
+    assert c.fee(10_000, 10) == 30 && c.received(10_000, 10) == 9_970
+    // a rate that no mint can have, given by the caller
+    c.newer = TransferFee { epoch: 0, maximum: std.u64.MAX, rate: 65_535 }
+    assert c.fee(std.u64.MAX, 1) == std.u64.MAX && c.received(std.u64.MAX, 1) == 0
+}
+
+test "token-2022: random extensions never crash it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..2_000 {
+        let data = extended(if rng.below(3) == 0 { 2 } else { 1 }, [])
+        for _ in 0..rng.below(5) {
+            data.push_u16_le(rng.below(30).to_u16())
+            let size = [0u64, 1, 8, 32, 64, 108, 80][rng.below(7)]
+            data.push_u16_le((size + rng.below(2) * rng.below(4)).to_u16())
+            for _ in 0..size { data.push((rng.below(4) * rng.below(3)).to_u8()) }
+        }
+        data.truncate(data.len() - rng.below(3))
+        let _ = Mint.extensions(data)
+        let _ = TokenAccount.extensions(data)
+    }
+}

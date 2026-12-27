@@ -119,7 +119,7 @@ test "wallet: what does not answer the question is an error" {
 }
 
 /// Whether these accounts and mints are taken. If not, it must be for what the reply says.
-priv fn reads(accounts: str, mints: str) -> bool needs { std.sys.Fs } fails { solana.base58.Error } {
+priv fn reads(accounts: str, mints: str) -> bool fails { solana.base58.Error } {
     let got = held_with([accounts.clone(), listing(""), mints.clone()])?
     assert got is .Ok(_) || got is .Err(.BadReply(_))
     got is .Ok(_)
