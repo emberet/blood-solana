@@ -32,6 +32,8 @@ test "activity: a wallet's own trade, and what its accounts changed by" {
     let r = plain_swap()
     r.tokens_before[0].owner = .Some(addr(TRADER))
     r.tokens_after[1].owner = .Some(addr(TRADER))
+    r.tokens_before.push(owns(holds(TRADER_B, MINT_B, 0), TRADER))
+    r.tokens_after.push(owns(holds(TRADER_A, MINT_A, 0), TRADER))
     r.lamports_before = [9_000, 1, 1, 1, 50, 60]
     r.lamports_after = [4_000, 1, 1, 1, 50, 60]
     let a = r.activity(addr(TRADER), .Some(12))
@@ -58,6 +60,34 @@ test "activity: tokens that come or go without a trade are told apart" {
     r.tokens_after[1].amount = 47
     let a = r.activity(addr(TRADER), .None)
     assert a.other_moves() == [Moved { mint: addr(MINT_A), amount: 30, came: false }, Moved { mint: addr(MINT_B), amount: 7, came: true }]
+}
+
+/// A token account with 500 of A that SetAuthority gives to somebody else.
+priv fn handed_over(from: u8, to: u8) -> Receipt {
+    let r = receipt(ran(TOKEN_1, [WALLET_A, WALLET], [6, 2, 1]), [], [owns(holds(WALLET_A, MINT_A, 500), from)], [owns(holds(WALLET_A, MINT_A, 500), to)])
+    r.transaction.message.keys[WALLET_A.to_u64()] = addr(WALLET_A)
+    r
+}
+
+test "activity: a token account that is handed over takes its tokens along" {
+    let gone = handed_over(WALLET, STRANGER).activity(addr(WALLET), .None)
+    assert gone.changes == [AccountChange { account: addr(WALLET_A), mint: addr(MINT_A), before: 500, after: 0 }]
+    assert gone.other_moves() == [Moved { mint: addr(MINT_A), amount: 500, came: false }]
+    let came = handed_over(STRANGER, WALLET).activity(addr(WALLET), .None)
+    assert came.other_moves() == [Moved { mint: addr(MINT_A), amount: 500, came: true }]
+    assert handed_over(WALLET, WALLET).activity(addr(WALLET), .None).changes.is_empty()
+}
+
+test "activity: what a token keeps of an app's payment is the token's fee, not the app's" {
+    // B keeps 1 of the 40, and the app keeps nothing
+    let r = app_swap(100, 40)
+    r.inner[3] = inner(3, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))
+    r.inner[4] = inner(2, TOKEN_2, [TRADER_B, WALLET_B, TRADER], sends(40))
+    r.tokens_after[1].amount = 39
+    let trades = r.activity(addr(WALLET), .None).trades
+    assert trades.len() == 1 && trades[0].amount_out == 39
+    assert trades[0].fees.any { f => f.kind == .Token && f.amount == 1 }
+    assert !(trades[0].fees.any { f => f.kind == .Platform })
 }
 
 test "activity: an app's trade for the wallet is the wallet's, with what the app kept" {

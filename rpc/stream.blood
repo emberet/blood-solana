@@ -681,7 +681,7 @@ priv fn as_stream_error(move e: Error) -> StreamError {
     match move e {
         .Refused { code, message } => .Refused { code, message }
         .BadReply(detail) => .BadReply { detail }
-        .Http(error) => .BadReply { detail: error.describe() }
+        .Http(error) => .BadReply { detail: without_address(error) }
     }
 }
 

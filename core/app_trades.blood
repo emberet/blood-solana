@@ -36,7 +36,8 @@ priv fn made_for(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey, t
     if (trades.any { t => t.token_in == t.token_out }) { return .None }
     let (used, made) = whole_of(sums_of(trades))?
     // and what the wallet gave and got: the same two
-    let (gave, got) = wallet_flows(r, steps, at, end, wallet)?.exchange()?
+    let flows = wallet_flows(r, steps, at, end, wallet)?
+    let (gave, got) = flows.all.exchange()?
     if gave.mint != used.mint || got.mint != made.mint || gave.amount < used.amount || got.amount > made.amount { return .None }
     let out: Vec<Trade> = []
     for t in trades { out.push(Trade { trader: wallet, ..t.clone() }) }
@@ -46,10 +47,15 @@ priv fn made_for(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey, t
     let paid = gave.amount - used.amount
     let kept = made.amount - got.amount
     if kept >= out[last].amount_out { return .None }
+    // on the way from the wallet and to it, the token itself can have kept a part
+    let paid_tax = std.num.min(flows.tax_out, paid)
+    let kept_tax = std.num.min(flows.tax_in, kept)
     out[first].amount_in = sum(out[first].amount_in, paid)?
-    add_fee(mut out[first].fees, .Platform, used.mint, paid)
+    add_fee(mut out[first].fees, .Platform, used.mint, paid - paid_tax)
+    add_fee(mut out[first].fees, .Token, used.mint, paid_tax)
     out[last].amount_out -= kept
-    add_fee(mut out[last].fees, .Platform, made.mint, kept)
+    add_fee(mut out[last].fees, .Platform, made.mint, kept - kept_tax)
+    add_fee(mut out[last].fees, .Token, made.mint, kept_tax)
     .Some(out)
 }
 
@@ -102,14 +108,19 @@ priv fn sums_of(trades: [Trade]) -> Balance {
 /// `Balance.exchange` for other files.
 priv fn whole_of(b: Balance) -> Option<(Moved, Moved)> { b.exchange() }
 
+/// What passed between a wallet and others, and what the tokens themselves kept of it.
+priv struct Flows { all: Balance, tax_in: u64, tax_out: u64 }
+
 /// The tokens that passed between the wallet and others during these steps, as the instructions say.
 /// Plain SOL counts if it was wrapped on the way in, or came as such on the way out. `.None` if an
 /// amount cannot be told.
-priv fn wallet_flows(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey) -> Option<Balance> {
+priv fn wallet_flows(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey) -> Option<Flows> {
     let own = wallet_accounts(r, wallet)
     // accounts that were opened and closed again are in no list of balances
     for step in steps { if opened_for(step, r, wallet) is .Some(i) && !(own.any { x => x == i }) { own.push(i) } }
     let out = Balance { sums: [] }
+    let tax_in: u64 = 0
+    let tax_out: u64 = 0
     for i in at..end {
         let step = steps[i]
         if step.program == ids.SYSTEM {
@@ -143,9 +154,17 @@ priv fn wallet_flows(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubke
         if from_wallet == to_wallet { continue }
         let mint = mint_of_move(r, m)?
         let amount = m.amount?
-        if to_wallet { out.add(mint, if m.may_be_taxed { arrived(r, steps, m.dest?, amount)? } else { amount }, true) } else { out.add(mint, amount, false) }
+        if to_wallet {
+            let came = if m.may_be_taxed { arrived(r, steps, m.dest?, amount)? } else { amount }
+            tax_in = sum(tax_in, amount.saturating_sub(came))?
+            out.add(mint, came, true)
+        } else {
+            // the app's account can be one that is gone, and then only the sum of its fees is known
+            if tax_of(r, steps, m) is .Some(n) { tax_out = sum(tax_out, n)? }
+            out.add(mint, amount, false)
+        }
     }
-    .Some(out)
+    .Some(Flows { all: out, tax_in, tax_out })
 }
 
 /// The account that this step opened for `wallet`, if it did.

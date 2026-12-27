@@ -607,3 +607,84 @@ test "healing: whatever drops, every transaction comes exactly once" (seed: u64)
         }
     }
 }
+
+/// `count` transactions come live and none is left out. Then the stream compares with the server's list.
+priv fn busy(count: u64) -> str needs { Healers, std.sys.DnsTable, Fake, Turns, http.ClientStubCtrl } fails { StreamError, HealingError, solana.BuildError } {
+    Turns.add(history([(1, 90)]))
+    let news: Vec<str> = [answer(1, 7)]
+    let list: Vec<(u64, u64)> = []
+    for n in 2..count + 2 {
+        let slot = 100 + n / 10
+        news.push(live(7, n, slot))
+        list.push((n, slot))
+    }
+    plan(news)
+    list.reverse()
+    let h = open_healing(Healing { most_to_fetch: 3, check_every_ms: 10_000 })?
+    defer h.close()
+    let _ = h.subscribe_logs(ADDRESS)?
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.num.min(at + 1_000, list.len())
+        Turns.add(history(list[at..end]))
+        at = end
+    }
+    if list.len() % 1_000 == 0 { Turns.add(history([])) }
+    // what it may ask for again
+    let forgotten = count.saturating_sub(2_003)
+    for n in std.num.max(forgotten, 3) - 1..forgotten + 2 { Turns.add(landed(n, 100 + n / 10)?) }
+    let times: Vec<u64> = []
+    for _ in 0..count + 2 { times.push(0) }
+    let other: Vec<str> = []
+    let total: u64 = 0
+    while h.next(in_ms(11_000))? is .Some(x) {
+        if x is .Event { what: .Logs(t), .. } {
+            times[std.bytes.load_u64_le(t.signature.bytes, 0)] += 1
+            total += 1
+            if total > count + 10 { break }
+        } else { other.push(short(x)) }
+        if total >= count && std.sys.Clock.now() > 15_000_000_000 { break }
+    }
+    let twice: Vec<str> = []
+    for n in 0..times.len() { if times[n] > 1 { twice.push("$n") } }
+    "events $total, twice: ${std.text.join(twice, " ")}, others: ${std.text.join(other, " ")}"
+}
+
+test "healing: a quiet address is compared without repeats" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        std.test.assert_eq("500", busy(500)?, "events 500, twice: , others: ")
+    }
+}
+
+test "healing: a busy address is compared without repeats" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        std.test.assert_eq("2,500", busy(2_500)?, "events 2500, twice: , others: ")
+    }
+}
+
+/// Every call takes 1.5 seconds, and tells that nothing is new.
+priv layer SlowCalls: http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.nanos(1_500_000_000))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, history([]))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "healing: live news comes even if a comparison takes longer than the time between two" {
+    provide { FakeHost, http.Client.Stub(.empty()), SlowCalls } {
+        plan([answer(1, 7), live(7, 2, 100), live(7, 3, 101)])
+        let h = open_healing(Healing { check_every_ms: 1_000 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        for n in 4u64..14 { later(n * 2_000, text_frame(live(7, n, 100 + n))) }
+        let out: Vec<str> = []
+        let until = in_ms(60_000)
+        while std.sys.Clock.now() < until {
+            if h.next(in_ms(5_000))? is .Some(x) { out.push(short(x)) }
+        }
+        std.test.assert_eq(std.text.join(out, ","), out.len(), 12u64)
+    }
+}

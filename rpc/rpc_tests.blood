@@ -132,3 +132,27 @@ test "network: IPv4 is preferred, and IPv6 is used when there is nothing else" {
         assert http.HostLookup.resolve("six.test")? == ["2606:4700::1111"]
     }
 }
+
+test "rpc: an error never tells the server's address, which can hold a key" {
+    let secret = Endpoint { url: "https://secret-name.solana.test/v2/SECRET?api-key=SECRET" }
+    for status in [401u16, 403, 404, 429, 500, 503] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Any, status, "")
+            let text = if (try secret.balance(solana.ids.SYSTEM)) is .Err(e) { "$e" } else { "" }
+            assert text.starts_with("the server answered HTTP $status")
+        }
+    }
+    let url = secret.url
+    let details = ["refused", "no route to secret-name.solana.test:443", "https://other.test/SECRET", "at ?api-key=SECRET"]
+    for detail in details {
+        let kinds: Vec<http.RequestError> = [
+            .InvalidUrl { detail: detail.clone() }, .Downgrade { target: detail.clone() }, .BadRedirect { detail: detail.clone() }, .Connect { detail: detail.clone() }
+            .Dns { host: "secret-name.solana.test", detail: detail.clone() }, .Tls { kind: .Expired, detail: detail.clone() }, .Transport { detail: detail.clone() }, .BodyRead { detail: detail.clone() }
+        ]
+        for kind in move kinds {
+            let text = "${Error.Http(http.ClientError.Request { method: .Post, url: url.clone(), kind })}"
+            assert !text.is_empty() && !text.contains("SECRET") && !text.contains("secret-name")
+        }
+    }
+    assert "${Error.Http(http.ClientError.Request { method: .Post, url: url.clone(), kind: .Connect { detail: "refused" } })}" == "cannot connect to the server: refused"
+}

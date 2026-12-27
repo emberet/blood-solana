@@ -113,6 +113,30 @@ test "profit: a route through another token in one transaction is one purchase" 
     assert round.tokens.is_empty() && round.round_trips[0].gave.amount == 100 && round.round_trips[0].got.amount == 130
 }
 
+test "profit: a purchase and a sale in one transaction are the same as in two" {
+    let together = worked([did(1, [traded_for(SOL_, 100, addr(COIN), 10), traded_for(addr(COIN), 4, SOL_, 60)])], ProfitOptions {})?
+    let apart = worked([buys(1, SOL_, 100, 10), sells(2, 4, SOL_, 60)], ProfitOptions {})?
+    assert together.tokens[0].results == apart.tokens[0].results && together.tokens[0].flags.is_empty()
+    assert together.tokens[0].results[0].realised() == 20 && together.tokens[0].results[0].held_cost == 60
+    // the purchase can go through a stablecoin
+    let through = worked([did(1, [traded_for(SOL_, 100, ids.USDC, 7), traded_for(ids.USDC, 7, addr(COIN), 10), traded_for(addr(COIN), 4, SOL_, 60)])], ProfitOptions {})?
+    assert through.tokens[0].results == apart.tokens[0].results && through.exchanges.is_empty()
+}
+
+test "profit: a coin sold through another and bought back in one transaction" {
+    let r = worked([buys(1, SOL_, 90, 10), did(2, [traded_for(addr(COIN), 10, addr(OTHER_COIN), 9), traded_for(addr(OTHER_COIN), 9, SOL_, 130), traded_for(SOL_, 100, addr(COIN), 10)])], ProfitOptions {})?
+    let x = r.tokens[0].results[0]
+    assert r.tokens.len() == 1 && x.realised() == 40 && x.held == 10 && x.held_cost == 100 && r.tokens[0].flags.is_empty()
+}
+
+test "profit: what cannot be told apart in one transaction is flagged, even if as much came as went" {
+    // two of the coin's trades are for another coin, in amounts that do not follow from each other
+    let r = worked([buys(1, SOL_, 90, 10), did(2, [traded_for(addr(COIN), 10, addr(OTHER_COIN), 9), traded_for(addr(OTHER_COIN), 5, SOL_, 130), traded_for(addr(OTHER_COIN), 4, addr(COIN), 10)])], ProfitOptions {})?
+    let signature = Signature { bytes: [2; 64] }
+    assert r.tokens[0].flags == [ProfitFlag.Mixed { signature, units: 10, came: false }, ProfitFlag.Mixed { signature, units: 10, came: true }]
+    assert r.tokens[0].held == 10 && r.tokens[0].results[0].held == 0
+}
+
 test "profit: SOL for a stablecoin is an exchange, not a profit" {
     let r = worked([did(1, [traded_for(SOL_, 100, ids.USDC, 20)])], ProfitOptions {})?
     assert r.tokens.is_empty() && r.exchanges.len() == 1 && r.exchanges[0].got == MoneyAmount { money: ids.USDC, amount: 20 }

@@ -81,6 +81,7 @@ pub fn WalletHistory.load(text: str) -> WalletHistory fails { BadHistory } {
         i += 1
     }
     if i == lines.len() || h.check().is_none() { fail BadHistory { line: i } }
+    find_place(mut h)
     h
 }
 

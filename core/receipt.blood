@@ -321,6 +321,9 @@ priv fn Receipt.tax_on(r: Receipt, all: [Step], m: Move) -> Option<u64> {
     if arrived > sent { .None } else { .Some(sent - arrived) }
 }
 
+/// `Receipt.tax_on` for other files.
+priv fn tax_of(r: Receipt, all: [Step], m: Move) -> Option<u64> { r.tax_on(all, m) }
+
 /// The records that each step logged, `Program data: ...`, in the order of `steps`. Empty for the
 /// steps after a cut in the logs, and `.None` if the logs belong to something else.
 ///

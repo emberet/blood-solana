@@ -73,7 +73,7 @@ priv struct Missed {
 
 /// Lists what came after the transaction `after` and not before the slot `oldest`, up to `most`
 /// transactions that are not in `known`, the newest of them.
-priv fn missed_since(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, oldest: u64, known: std.VecDeque<Mark>, most: u64) -> Missed needs { http.Client } fails { Error } {
+priv fn missed_since(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, oldest: u64, known: Set<solana.Signature>, most: u64) -> Missed needs { http.Client } fails { Error } {
     let list: Vec<SignatureInfo> = []
     let before: Option<solana.Signature> = .None
     let whole = false
@@ -88,7 +88,7 @@ priv fn missed_since(e: Endpoint, address: solana.Pubkey, after: Option<solana.S
             before = .Some(s.signature)
             // a server that does not find `after` goes on past it
             if s.slot < oldest { break true }
-            if is_known(known, s.signature) { continue }
+            if known.contains(s.signature) { continue }
             if list.len() == most {
                 list.reverse()
                 return Missed { list, whole: false }
@@ -104,12 +104,3 @@ priv fn missed_since(e: Endpoint, address: solana.Pubkey, after: Option<solana.S
     Missed { list, whole }
 }
 
-priv fn is_known(known: std.VecDeque<Mark>, signature: solana.Signature) -> bool {
-    // from the newest, because that is where a repeat most likely is
-    let i = known.len()
-    while i > 0 {
-        i -= 1
-        if known.get(i) is .Some(m) && m.signature == signature { return true }
-    }
-    false
-}

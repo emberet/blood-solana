@@ -43,7 +43,8 @@ pub enum Unread {
     Stretch { account: solana.Pubkey, mint: solana.Pubkey, after: Option<solana.Signature>, before: solana.Signature }
     /// In this transaction one token left the wallet and another came, other than by a trade that
     /// this library reads. It can be a trade on another venue, or something else, such as putting
-    /// tokens in a pool.
+    /// tokens in a pool. Beside a trade that was read, less than 0.01 SOL does not count as one of the
+    /// two: that is a tip or a deposit.
     Exchange { signature: solana.Signature, slot: u64, time: Option<i64>, gave: solana.Moved, got: solana.Moved }
     /// The server could not say in which order some transactions of this slot ran.
     Order { slot: u64 }
@@ -169,11 +170,18 @@ pub fn WalletHistory.step(mut h: WalletHistory, e: Endpoint, options: HistoryOpt
 }
 
 /// Makes a complete history look for what happened since, and try again what could not be read, which
-/// can be on another server. Call `read` or `step` after it.
+/// can be on another server. That includes a stretch that was missing from an account's history: the
+/// account is listed from the start again. Call `read` or `step` after it.
+///
+/// A history that is not complete stays as it is. `read` goes on with it, and then it can be refreshed.
 pub fn WalletHistory.refresh(mut h: WalletHistory) {
     if !h.is_complete() { return }
+    let holes: Set<solana.Pubkey> = .new()
+    for x in h.unread() { if x is .Stretch { account, .. } { let _ = holes.insert(account) } }
     for l in mut h.lists {
         l.is_done = false
+        // the new list takes the place of the one with the hole. What was read stays.
+        if holes.contains(l.address) { l.order = [] }
         l.until = if l.order.is_empty() { .None } else { .Some(h.entries[l.order[0]].info.signature) }
     }
     for x in mut h.entries { if x.reading is .Unread { .. } { x.reading = .Waiting } }
@@ -182,6 +190,15 @@ pub fn WalletHistory.refresh(mut h: WalletHistory) {
     h.next_entry = 0
     h.has_accounts = false
     h.is_ordered = false
+}
+
+/// Finds out how far a history that was loaded had come.
+priv fn find_place(mut h: WalletHistory) {
+    while h.next_list < h.lists.len() && h.lists[h.next_list].is_done { h.next_list += 1 }
+    while h.next_entry < h.entries.len() && !(h.entries[h.next_entry].reading is .Waiting) { h.next_entry += 1 }
+    if h.next_list < h.lists.len() || h.next_entry < h.entries.len() { return }
+    let (_, unknown) = h.sorted()
+    h.is_ordered = unknown.is_none()
 }
 
 // ---- asking ----
@@ -569,7 +586,7 @@ priv fn exchange_in(a: solana.WalletActivity) -> Option<(solana.Moved, solana.Mo
     let gave: Option<solana.Moved> = .None
     let got: Option<solana.Moved> = .None
     for m in a.other_moves() {
-        if m.mint == solana.ids.WRAPPED_SOL && m.amount < SMALL_SOL { continue }
+        if m.mint == solana.ids.WRAPPED_SOL && m.amount < SMALL_SOL && !a.trades.is_empty() { continue }
         if m.came { got = .Some(m) } else { gave = .Some(m) }
     }
     .Some((gave?, got?))

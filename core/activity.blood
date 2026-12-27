@@ -9,7 +9,8 @@ namespace solana
 pub struct AccountChange {
     pub account: Pubkey
     pub mint: Pubkey
-    /// In the token's smallest unit. An account that did not exist had 0.
+    /// In the token's smallest unit. An account that did not exist, or was not the wallet's, counts
+    /// as 0.
     pub before: u64
     pub after: u64
 }
@@ -67,10 +68,13 @@ pub fn Receipt.activity(r: Receipt, wallet: Pubkey, time: Option<i64>) -> Wallet
         break
     }
     for i in wallet_accounts(r, wallet) {
-        sol_before = sol_before.saturating_add(lamports_at(r.lamports_before, i))
-        sol_after = sol_after.saturating_add(lamports_at(r.lamports_after, i))
-        let before = held(r.tokens_before, i)
-        let after = held(r.tokens_after, i)
+        // an account can be handed over with all that it holds, so each side counts by itself
+        let was_own = is_owned(r.tokens_before, i, wallet)
+        let is_own = is_owned(r.tokens_after, i, wallet)
+        if was_own { sol_before = sol_before.saturating_add(lamports_at(r.lamports_before, i)) }
+        if is_own { sol_after = sol_after.saturating_add(lamports_at(r.lamports_after, i)) }
+        let before = if was_own { held(r.tokens_before, i) } else { 0 }
+        let after = if is_own { held(r.tokens_after, i) } else { 0 }
         if before == after { continue }
         if r.key(i) is .Some(account) && mint_held_by(r, i) is .Some(mint) { changes.push(AccountChange { account, mint, before, after }) }
     }
@@ -85,7 +89,10 @@ pub fn Receipt.activity(r: Receipt, wallet: Pubkey, time: Option<i64>) -> Wallet
     WalletActivity { signature, slot: r.slot, time, trades, changes, sol_before, sol_after, network_fee: if paid_by_wallet { r.fee } else { 0 }, decimals }
 }
 
-/// The wallet's token accounts in a transaction, as places in `Receipt.key`, each once.
+priv fn is_owned(balances: [TokenBalance], account: u64, wallet: Pubkey) -> bool { balances.any { b => b.account == account && b.owner == .Some(wallet) } }
+
+/// The token accounts that were the wallet's before a transaction or are after it, as places in
+/// `Receipt.key`, each once.
 priv fn wallet_accounts(r: Receipt, wallet: Pubkey) -> Vec<u64> {
     let out: Vec<u64> = []
     add_owned(mut out, r.tokens_before, wallet)
@@ -99,7 +106,7 @@ priv fn add_owned(mut out: Vec<u64>, balances: [TokenBalance], wallet: Pubkey) {
     }
 }
 
-/// The addresses of the token accounts in a transaction that `wallet` controls.
+/// The addresses of the token accounts in a transaction that `wallet` controlled before or after it.
 pub fn Receipt.accounts_of(r: Receipt, wallet: Pubkey) -> Vec<Pubkey> {
     let out: Vec<Pubkey> = []
     for i in wallet_accounts(r, wallet) {

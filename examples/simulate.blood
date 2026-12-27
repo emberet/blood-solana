@@ -28,7 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return 2
     }
     let text = try { provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(solana.rpc.MAINNET), from, to, lamports)? } } catch {
-        solana.rpc.Error.Http { error } => error.describe()
+        solana.rpc.Error.Http { error } => "${solana.rpc.Error.Http { error }}"
         solana.rpc.Error.Refused { message, .. } => message
         solana.rpc.Error.BadReply { detail } => detail
         _ => "the transfer does not fit a transaction"

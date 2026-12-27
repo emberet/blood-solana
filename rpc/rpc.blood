@@ -29,11 +29,49 @@ pub enum Error {
 impl std.Show for Error {
     fn show(x: Error, mut s: str) {
         match x {
-            .Http(e) => s.push(e.describe())
+            .Http(e) => s.push(without_address(e))
             .Refused { code, message } => s.push("the server refused: $message ($code)")
             .BadReply(d) => s.push("unexpected reply: $d")
         }
     }
+}
+
+/// What went wrong with a request, without the server's address, because that can hold a key.
+/// `ClientError.describe` tells it.
+priv fn without_address(e: http.ClientError) -> str {
+    match e {
+        .Response { url, status, kind, .. } => {
+            let reason: str = http.reason(status)
+            let out = if reason.is_empty() { "the server answered HTTP $status" } else { "the server answered HTTP $status $reason" }
+            match kind {
+                .Status => out
+                .BodyTooLarge { max, .. } => "$out with more than $max bytes"
+                .Decode { detail } | .Malformed { detail } => "$out, and it cannot be read${detail_of(detail, url)}"
+            }
+        }
+        .Request { url, kind, .. } => match kind {
+            .InvalidUrl { .. } => "the server's address is not valid"
+            .InvalidHeader { .. } => "a header of the request is not valid"
+            .Insecure => "the server's address must start with https://"
+            .Downgrade { .. } => "the server sent the request on to an address without TLS"
+            .BadRedirect { .. } | .TooManyRedirects { .. } => "the server sent the request on to an address that does not work"
+            .Dns { .. } => "the server's name could not be looked up"
+            .Connect { detail } => "cannot connect to the server${detail_of(detail, url)}"
+            .Tls { detail, .. } => "no safe connection to the server${detail_of(detail, url)}"
+            .Timeout { .. } => "the server took too long"
+            .Cancelled => "the request was cancelled"
+            .Transport { detail } | .BodyRead { detail } => "the connection failed${detail_of(detail, url)}"
+        }
+    }
+}
+
+/// More about it, unless it names the address or a part of it.
+priv fn detail_of(detail: str, url: str) -> str {
+    let start = try { url.find("://")? + 3 } catch { _ => 0 }
+    let rest: view str = url[start..]
+    let end = rest.find("/") ?? rest.find("?") ?? rest.len()
+    let host: view str = rest[..end]
+    if detail.is_empty() || detail.contains("/") || detail.contains("?") || detail.contains(host) { "" } else { ": $detail" }
 }
 
 @derive(Eq)

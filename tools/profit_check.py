@@ -46,6 +46,18 @@ class Line:
             p["left"] -= n; units -= n; out.append((n, cost))
         return out, units
 
+def joined(trades):
+    """The trades of one transaction with each route as one: neighbours where the second uses exactly what
+    the first brought. A stop in money between two tokens stays, because it tells the price of both. A
+    route may only end where it began if that is in money and it went through several tokens."""
+    way = [(a, x, b, y, a not in MONEY and b not in MONEY) for a, x, b, y in trades]; k = 0
+    while k + 1 < len(way):
+        (a, x, b, y, far), (c, z, d, w, far_too) = way[k:k + 2]; far = far or far_too
+        fits = b == c and y == z and a != b and c != d and not (b in MONEY and a not in MONEY and d not in MONEY)
+        if fits and (a != d or (a in MONEY and far)): way[k:k + 2] = [(a, x, d, w, far)]; k = 0
+        else: k += 1
+    return [r[:4] for r in way]
+
 def work_out(history, fees, average=False, prices=()):
     lines, table, flags, order = collections.defaultdict(Line), {}, collections.defaultdict(list), []; swaps, rounds = [], []
     def line(m):
@@ -86,20 +98,24 @@ def work_out(history, fees, average=False, prices=()):
         for m, n in rest.items():
             if n > 0 and m not in MONEY: line(m).come(n, None, average); flags[m].append(("arrived", n, t["sig"]))
         up = [(m, n) for m, n in sums.items() if n > 0]; down = [(m, -n) for m, n in sums.items() if n < 0]
-        if len(up) == 1 and len(down) == 1: trade(t, *down[0], *up[0])
-        elif all(a in MONEY or b in MONEY for a, _, b, _ in t["trades"]):
-            for a, x, b, y in t["trades"]:
+        spent, bought = {a for a, _, _, _ in t["trades"]}, {b for _, _, b, _ in t["trades"]}; way = joined(t["trades"])
+        if len(up) == 1 and len(down) == 1 and down[0][0] not in bought and up[0][0] not in spent: trade(t, *down[0], *up[0])
+        elif all(a in MONEY or b in MONEY for a, _, b, _ in way):
+            for a, x, b, y in way:
                 if a == b: rounds.append((a, x, a, y, t["sig"]))
                 else: trade(t, a, x, b, y)
         elif all(m in MONEY for m, _ in up + down) and len(up + down) <= 1 and t["trades"][0][0] in MONEY:
             m = t["trades"][0][0]; rounds.append((m, sum(x for a, x, _, _ in t["trades"] if a == m), m, sum(y for _, _, b, y in t["trades"] if b == m), t["sig"]))
         else:
             for m, n in sums.items():
-                if n > 0 and m not in MONEY: line(m).come(n, None, average); flags[m].append(("mixed", n, "came", t["sig"]))
-                if n < 0 and m not in MONEY:
-                    _, short = line(m).go(-n)
+                if m in MONEY: continue
+                # the deepest that the running sum goes below nothing is what the wallet had to have before
+                down_to = min(itertools.accumulate((d for a, x, b, y in t["trades"] for d in (-x if a == m else 0, y if b == m else 0)), initial=0))
+                if down_to < 0:
+                    _, short = line(m).go(-down_to)
                     if short: flags[m].append(("not-in-history", short, t["sig"]))
-                    flags[m].append(("mixed", -n, "went", t["sig"]))
+                    flags[m].append(("mixed", -down_to, "went", t["sig"]))
+                if n > down_to: line(m).come(n - down_to, None, average); flags[m].append(("mixed", n - down_to, "came", t["sig"]))
         for m, n in rest.items():
             if n < 0 and m not in MONEY:
                 parts, short = line(m).go(-n)

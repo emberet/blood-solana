@@ -19,8 +19,9 @@ pub struct Healing {
     /// takes a request of its own.
     pub most_to_fetch: u64 = 500
     /// How often to compare the transactions that came with the server's own list, and fetch the ones
-    /// that did not. A server can leave some out on a stream that looks fine. Each time takes a request
-    /// for each address. 0 for never.
+    /// that did not. A server can leave some out on a stream that looks fine. Each time takes at least a
+    /// request for each address, and more for a busy one. One with more than about 20,000 between two
+    /// comparisons is not compared in full. 0 for never.
     pub check_every_ms: u64 = 0
 }
 
@@ -94,6 +95,9 @@ priv struct Watched {
     subscription: Option<Subscription>
     /// Transactions that were given or are about to be, oldest first.
     known: std.VecDeque<Mark>
+    known_ids: Set<solana.Signature>
+    /// The newest slot of those that were in `known` and are forgotten, or 0.
+    forgotten_to: u64
     /// The newest transaction from before the ones in `known`, if there was one and it could be asked.
     start: Option<Mark>
     /// Whether the start is known. If so and there is none, the address had no history.
@@ -158,6 +162,9 @@ pub struct HealingStream {
 
 /// How many transactions of an address to remember, beyond `most_to_fetch`.
 priv const REMEMBERED: u64 = 2_000
+
+/// How many at most while they are still to be compared with the server's list.
+priv const MOST_REMEMBERED: u64 = 20_000
 
 /// How many slots before the newest event to look for missed ones. Transactions can be told out of
 /// order, so the newest one does not mean that all before it came.
@@ -253,7 +260,8 @@ pub fn HealingStream.next(mut h: HealingStream, deadline: u64) -> Option<Healed>
             h.reconnect()?
             continue
         }
-        if h.healing.check_every_ms > 0 && now >= h.check_at { h.check_later(now) }
+        // what came live meanwhile goes first, or a slow server's comparisons would keep it waiting for ever
+        if h.healing.check_every_ms > 0 && now >= h.check_at && h.tasks.is_empty() && h.held.is_empty() { h.check_later(now) }
         if h.tasks.is_empty() {
             if h.held.pop_front() is .Some(x) {
                 h.held_bytes -= std.num.min(size_of(x), h.held_bytes)
@@ -415,7 +423,7 @@ priv fn HealingStream.follow(mut h: HealingStream, target: Target) -> Watch need
     }
     let watch = Watch { id: h.next_id }
     h.next_id += 1
-    h.watches.push(Watched { watch, target, subscription, known: std.VecDeque.new(), start, has_start, checked_to: if start is .Some(m) { [m.slot] } else { [] }, suspects: [], failed_checks: 0, fetched_slot: 0, fetched_state: [0; 32] })
+    h.watches.push(Watched { watch, target, subscription, known: std.VecDeque.new(), known_ids: .new(), forgotten_to: 0, start, has_start, checked_to: if start is .Some(m) { [m.slot] } else { [] }, suspects: [], failed_checks: 0, fetched_slot: 0, fetched_state: [0; 32] })
     watch
 }
 
@@ -490,7 +498,7 @@ priv fn HealingStream.take(mut h: HealingStream, move event: Event) -> Option<He
             if (t.signature.bytes.all { b => b == 0 }) { return .None }
             // the first one that is told need not be the first that happened
             if h.watches[i].checked_to.is_empty() { h.watches[i].checked_to.push(slot.saturating_sub(LOOK_BACK)) }
-            if is_known(h.watches[i].known, t.signature) { return .None }
+            if h.watches[i].known_ids.contains(t.signature) { return .None }
             h.remember(i, Mark { signature: t.signature, slot })
         }
         .Signature { .. } => h.forget_watch(watch)
@@ -501,9 +509,15 @@ priv fn HealingStream.take(mut h: HealingStream, move event: Event) -> Option<He
 
 priv fn HealingStream.remember(mut h: HealingStream, i: u64, mark: Mark) {
     h.watches[i].known.push_back(mark)
+    let _ = h.watches[i].known_ids.insert(mark.signature)
     while h.watches[i].known.len() > REMEMBERED + h.healing.most_to_fetch {
+        if h.healing.check_every_ms > 0 && h.watches[i].known.len() <= MOST_REMEMBERED && !h.watches[i].checked_to.is_empty() {
+            if h.watches[i].known.get(0) is .Some(oldest) && oldest.slot >= h.watches[i].checked_to[0] { return }
+        }
         // the newest one that is forgotten is now the place to look from
         if h.watches[i].known.pop_front() is .Some(old) {
+            let _ = h.watches[i].known_ids.remove(old.signature)
+            h.watches[i].forgotten_to = std.num.max(h.watches[i].forgotten_to, old.slot)
             h.watches[i].start = .Some(old)
             h.watches[i].has_start = true
         }
@@ -575,6 +589,8 @@ priv fn HealingStream.do_task(mut h: HealingStream) needs { Healers } {
         .Recover { .. } => try h.recover(i)
         .Check { .. } => {
             h.compare(i)
+            // counted from the last one's end, so a slow server is not asked all the time
+            h.check_at = std.sys.Clock.now().saturating_add(h.healing.check_every_ms.saturating_mul(1_000_000))
             .Ok(true)
         }
         .Fetch { signature, slot, .. } => try h.fetch(watch, signature, slot)
@@ -634,7 +650,7 @@ priv fn HealingStream.recover(mut h: HealingStream, i: u64) -> bool needs { Heal
             }
             // drops can follow each other faster than the fetching goes
             let room = (2 * MOST_HELD).saturating_sub(h.tasks.len())
-            let missed = missed_since(h.endpoint, address, from.after, from.oldest, h.watches[i].known, std.num.min(h.healing.most_to_fetch, room))?
+            let missed = missed_since(h.endpoint, address, from.after, from.oldest, h.watches[i].known_ids, std.num.min(h.healing.most_to_fetch, room))?
             if !missed.whole { h.ready.push_back(.Gap { watch, why: .TooMany }) }
             for s in missed.list {
                 // from here on a live event about it is a repeat
@@ -646,10 +662,9 @@ priv fn HealingStream.recover(mut h: HealingStream, i: u64) -> bool needs { Heal
     true
 }
 
-/// Sets the comparisons going, unless the ones from before are still waiting.
+/// Sets the comparisons going.
 priv fn HealingStream.check_later(mut h: HealingStream, now: u64) {
     h.check_at = now.saturating_add(h.healing.check_every_ms.saturating_mul(1_000_000))
-    for t in 0..h.tasks.len() { if h.tasks.get(t) is .Some(x) && x is .Check { .. } { return } }
     for i in 0..h.watches.len() { if h.watches[i].target is .Logs { .. } { h.tasks.push_back(.Check { watch: h.watches[i].watch }) } }
 }
 
@@ -659,12 +674,13 @@ priv fn HealingStream.compare(mut h: HealingStream, i: u64) needs { Healers } {
     let .Logs { address } = h.watches[i].target else { return }
     let watch = h.watches[i].watch
     if h.watches[i].checked_to.is_empty() { return }
-    let from = h.watches[i].checked_to[0]
+    // what is forgotten cannot be told from what never came
+    let from = std.num.max(h.watches[i].checked_to[0], if h.watches[i].forgotten_to > 0 { h.watches[i].forgotten_to.saturating_add(1) } else { 0 })
     // the list can stop at one that is before all this. The one that the watch began after is no news.
     let after: Option<solana.Signature> = .None
     if h.watches[i].start is .Some(m) && m.slot <= from { after = .Some(m.signature) }
     for k in 0..h.watches[i].known.len() { if h.watches[i].known.get(k) is .Some(m) && m.slot < from { after = .Some(m.signature) } }
-    let missed = missed_since(h.endpoint, address, after, from, h.watches[i].known, h.healing.most_to_fetch) catch {
+    let missed = missed_since(h.endpoint, address, after, from, h.watches[i].known_ids, h.healing.most_to_fetch) catch {
         e => {
             h.watches[i].failed_checks += 1
             // the next comparison starts from the same slot, so nothing is lost by one that fails

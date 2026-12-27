@@ -198,15 +198,54 @@ priv fn Books.add(mut b: Books, a: WalletActivity) -> Option<()> {
     .Some(())
 }
 
+/// One or more trades in a row, as what went in at the start and came out at the end.
+@derive(Copy)
+priv struct Route {
+    token_in: Pubkey
+    amount_in: u64
+    token_out: Pubkey
+    amount_out: u64
+    /// Whether it changed one token for another on the way.
+    through_tokens: bool
+}
+
+/// The trades with each route through several tokens as one: a trade that uses exactly what the one
+/// before it brought goes on from there. Two that meet in money stay apart if that is what tells
+/// their price, and so do a purchase and a sale of one token.
+priv fn Books.routes(b: Books, trades: [Trade]) -> Vec<Route> {
+    let out: Vec<Route> = []
+    for t in trades {
+        let next = Route { token_in: t.token_in, amount_in: t.amount_in, token_out: t.token_out, amount_out: t.amount_out, through_tokens: !b.is_money(t.token_in) && !b.is_money(t.token_out) }
+        while !out.is_empty() {
+            let last = out[out.len() - 1]
+            if last.token_out != next.token_in || last.amount_out != next.amount_in { break }
+            if last.token_in == last.token_out || next.token_in == next.token_out { break }
+            let through_tokens = last.through_tokens || next.through_tokens
+            if last.token_in == next.token_out && !(b.is_money(last.token_in) && through_tokens) { break }
+            if b.is_money(next.token_in) && !b.is_money(last.token_in) && !b.is_money(next.token_out) { break }
+            next = Route { token_in: last.token_in, amount_in: last.amount_in, through_tokens, ..next }
+            let _ = try out.pop()
+        }
+        out.push(next)
+    }
+    out
+}
+
 /// What a transaction's trades come to: first as a whole, because a route through several tokens is
 /// one purchase or sale, and one by one if that does not tell.
 priv fn Books.add_trades(mut b: Books, a: WalletActivity) -> Option<()> {
     if a.trades.is_empty() { return .Some(()) }
     let all = sums_of(a.trades)
-    if whole_of(all) is .Some((gave, got)) { return b.one_trade(a.signature, a.time, gave, got) }
-    // every trade has money on at least one side
-    if (a.trades.all { t => b.is_money(t.token_in) || b.is_money(t.token_out) }) {
-        for t in a.trades {
+    if whole_of(all) is .Some((gave, got)) {
+        // a purchase and a sale of the same token are two things, and the difference would hide both
+        let went_only = !(a.trades.any { t => t.token_out == gave.mint })
+        let came_only = !(a.trades.any { t => t.token_in == got.mint })
+        if went_only && came_only { return b.one_trade(a.signature, a.time, gave, got) }
+    }
+    let routes = b.routes(a.trades)
+    // every one has money on at least one side
+    if (routes.all { t => b.is_money(t.token_in) || b.is_money(t.token_out) }) {
+        for t in routes {
             if t.token_in == t.token_out {
                 b.round_trip(a.signature, t.token_in, t.amount_in, t.amount_out)
                 continue
@@ -233,12 +272,35 @@ priv fn Books.add_trades(mut b: Books, a: WalletActivity) -> Option<()> {
         }
     }
     for m in all.sums {
-        if m.amount == 0 || b.is_money(m.mint) { continue }
+        if b.is_money(m.mint) { continue }
+        // what went before as much had come was the wallet's from before
+        let went = most_short(a.trades, m.mint)?
+        let came = if m.came { sum(went, m.amount)? } else { went - m.amount }
+        if went == 0 && came == 0 { continue }
         let i = b.book(m.mint)
-        if m.came { b.books[i].lots.push(Lot { units: m.amount, cost: .None }) } else { let _ = b.books[i].take(m.amount, a.signature)? }
-        b.books[i].flags.push(.Mixed { signature: a.signature, units: m.amount, came: m.came })
+        if went > 0 {
+            let _ = b.books[i].take(went, a.signature)?
+            b.books[i].flags.push(.Mixed { signature: a.signature, units: went, came: false })
+        }
+        if came > 0 {
+            b.books[i].lots.push(Lot { units: came, cost: .None })
+            b.books[i].flags.push(.Mixed { signature: a.signature, units: came, came: true })
+        }
     }
     .Some(())
+}
+
+/// The most of a token that these trades had used at any time beyond what they had brought by then.
+priv fn most_short(trades: [Trade], mint: Pubkey) -> Option<u64> {
+    let most: u64 = 0
+    let used: u64 = 0
+    let made: u64 = 0
+    for t in trades {
+        if t.token_in == mint { used = sum(used, t.amount_in)? }
+        most = std.num.max(most, used.saturating_sub(made))
+        if t.token_out == mint { made = sum(made, t.amount_out)? }
+    }
+    .Some(most)
 }
 
 priv fn Books.round_trip(mut b: Books, signature: Signature, money: Pubkey, paid: u64, back: u64) {

@@ -130,11 +130,22 @@ priv fn number_after(text: str, mark: str) -> u64 {
     n
 }
 
+/// What an account has as its deposit, and what a transaction costs.
+priv const DEPOSIT: u64 = 1_000_000
+priv const FEE: u64 = 5_000
+
 /// The transaction as `getTransaction` gives it. A stranger pays, unless the wallet is there.
 priv fn fake_receipt(t: FakeTx) -> str {
-    let keys: Vec<solana.Pubkey> = []
-    if !(t.mentions.any { a => a == 0 }) { keys.push(who(STRANGER)) }
-    for a in t.mentions { keys.push(who(a)) }
+    let keys: Vec<solana.Pubkey> = [who(if (t.mentions.any { a => a == 0 }) { 0 } else { STRANGER })]
+    for a in t.mentions { if a != 0 { keys.push(who(a)) } }
+    let had: Vec<u64> = []
+    let has: Vec<u64> = []
+    for _ in keys {
+        had.push(DEPOSIT)
+        has.push(DEPOSIT)
+    }
+    had[0] = 1_000_000_000
+    has[0] = had[0] - FEE
     let before: Vec<str> = []
     let after: Vec<str> = []
     let mint = solana.ids.USDC
@@ -144,14 +155,26 @@ priv fn fake_receipt(t: FakeTx) -> str {
         let line = "{\"accountIndex\":$at,\"mint\":\"$mint\",\"owner\":\"${who(0)}\",\"uiTokenAmount\":{\"decimals\":6,\"amount\":\""
         if old > 0 { before.push("$line$old\"}}") }
         if new > 0 { after.push("$line$new\"}}") }
+        // who pays for the transaction also pays the deposit, and gets it back
+        if old == 0 {
+            had[at] = 0
+            has[0] -= DEPOSIT
+        }
+        if new == 0 {
+            has[at] = 0
+            has[0] += DEPOSIT
+        }
     }
-    let lamports: Vec<str> = []
-    for _ in keys { lamports.push("1000000") }
     let header = solana.Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
     let message = solana.Message { version: .Legacy, header, keys, recent_blockhash: who(200), instructions: [], lookups: [], config: solana.Config {} }
     let text = solana.Transaction { signatures: [sig(t.n)], message }.to_base64()
-    let held = std.text.join(lamports, ",")
-    "{\"slot\":${t.slot},\"blockTime\":null,\"transaction\":[\"$text\",\"base64\"],\"meta\":{\"err\":null,\"fee\":5000,\"preBalances\":[$held],\"postBalances\":[$held],\"preTokenBalances\":[${std.text.join(before, ",")}],\"postTokenBalances\":[${std.text.join(after, ",")}]}}"
+    "{\"slot\":${t.slot},\"blockTime\":null,\"transaction\":[\"$text\",\"base64\"],\"meta\":{\"err\":null,\"fee\":$FEE,\"preBalances\":[${list_text(had)}],\"postBalances\":[${list_text(has)}],\"preTokenBalances\":[${std.text.join(before, ",")}],\"postTokenBalances\":[${std.text.join(after, ",")}]}}"
+}
+
+priv fn list_text(numbers: [u64]) -> str {
+    let out: Vec<str> = []
+    for n in numbers { out.push("$n") }
+    std.text.join(out, ",")
 }
 
 /// Hands each request to the pretend chain.
@@ -206,7 +229,8 @@ priv fn made_up(mut rng: std.rand.Rng, count: u64) -> (Vec<FakeTx>, Vec<u64>) {
 /// The numbers of the transactions that changed something, as the chain has them and as a history does.
 priv fn wanted(chain: [FakeTx], landed: u64) -> str {
     let out = ""
-    for t in chain[..landed] { if !t.changes.is_empty() { out.push("${t.n} ") } }
+    // one without a change still cost the wallet its fee, if the wallet was there
+    for t in chain[..landed] { if !t.changes.is_empty() || (!t.failed && t.mentions.any { a => a == 0 }) { out.push("${t.n} ") } }
     out
 }
 
@@ -282,6 +306,56 @@ test "history: a transaction that the server never lists is noticed" {
         other.read(HERE, HistoryOptions {})?
         assert other.unread() == [Unread.Stretch { account: who(1), mint: solana.ids.USDC, after: .None, before: sig(2) }]
     }
+}
+
+test "history: a finished history that is saved and loaded looks for what is new" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.land(2)
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert found(h) == "1 2 "
+        FakeChain.land(3)
+        let again = WalletHistory.load(h.save())?
+        assert again.progress().is_complete
+        again.refresh()
+        assert !again.progress().is_complete
+        again.read(HERE, HistoryOptions {})?
+        assert found(again) == "1 2 3 " && again.unread().is_empty()
+    }
+}
+
+test "history: a missing stretch is mended by a server that has it" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.set(Faults { hides: 2 })
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert h.unread().len() == 1
+        // the same server does not help
+        h.refresh()
+        h.read(HERE, HistoryOptions {})?
+        assert h.unread().len() == 1 && found(h) == "1 3 "
+        FakeChain.set(Faults {})
+        h.refresh()
+        h.read(HERE, HistoryOptions {})?
+        assert h.unread().is_empty() && found(h) == "1 2 3 "
+    }
+}
+
+test "history: an exchange that no trade explains is told, however small" {
+    let small = solana.WalletActivity {
+        signature: sig(1), slot: 1, time: .None, trades: [], decimals: []
+        changes: [solana.AccountChange { account: who(1), mint: solana.ids.USDC, before: 0, after: 1_000 }]
+        sol_before: 1_000_000_000, sol_after: 994_995_000, network_fee: 5_000
+    }
+    assert exchange_in(small) is .Some(_)
+    // beside a trade, that little is a tip
+    small.trades.push(solana.Trade {
+        venue: .PumpSwap, pool: .None, trader: who(0), token_in: solana.ids.WRAPPED_SOL, token_out: solana.ids.USDT, amount_in: 0, amount_out: 0
+        fees: [], slot: 1, signature: sig(1)
+    })
+    assert exchange_in(small).is_none()
 }
 
 test "history: a transaction that the server lists but does not have is reported" {
