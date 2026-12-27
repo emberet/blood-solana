@@ -12,7 +12,9 @@ priv const MAX_INNER: u64 = 256
 /// have it. `solana.Receipt.trades` reads the trades from it.
 pub fn Endpoint.receipt(e: Endpoint, signature: solana.Signature) -> Option<solana.Receipt> needs { http.Client } fails { Error } {
     let body = call_server(e, "getTransaction", "[\"$signature\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
-    read_receipt(body)?
+    let found = read_receipt(body)?
+    if found is .Some(r) && r.transaction.id() != .Some(signature) { fail .BadReply("another transaction than the one asked for") }
+    found
 }
 
 /// The trades in a transaction, or `.None` if the server does not have it. An empty list means that

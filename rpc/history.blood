@@ -1,0 +1,110 @@
+/// What happened to an address or a signature while nobody was listening.
+namespace solana.rpc
+
+/// The most signatures a server lists at once.
+priv const MOST_LISTED: u64 = 1_000
+
+@derive(Copy, Eq)
+pub struct SignatureStatus {
+    pub slot: u64
+    /// It landed and paid its fee, but its instructions were undone.
+    pub failed: bool
+    /// How settled it is.
+    pub reached: Commitment
+}
+
+/// What became of a transaction, or `.None` if the server does not know it: it never landed, or has
+/// not yet.
+pub fn Endpoint.signature_status(e: Endpoint, signature: solana.Signature) -> Option<SignatureStatus> needs { http.Client } fails { Error } {
+    let body = call_server(e, "getSignatureStatuses", "[[\"$signature\"],{\"searchTransactionHistory\":true}]")?
+    read_status(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_status(body: [u8]) -> Option<SignatureStatus> fails { Error, std.json.Bad } {
+    let c = result_of(body)?.field("value")?.index(0)?
+    if c.kind()? is .Null { return .None }
+    let slot = c.field("slot")?.as_u64()?
+    let failed = !(c.field("err")?.kind()? is .Null)
+    let reached: Commitment = match c.field("confirmationStatus")?.as_str()? {
+        "processed" => .Processed
+        "confirmed" => .Confirmed
+        "finalized" => .Finalized
+        other => fail Error.BadReply("a commitment called $other")
+    }
+    .Some(SignatureStatus { slot, failed, reached })
+}
+
+/// The transactions that mention an address and came after `after`, newest first, up to `limit` of
+/// them, which is 1 to 1,000. If there are more, the ones closest to `after` are left out.
+pub fn Endpoint.signatures_after(e: Endpoint, address: solana.Pubkey, after: solana.Signature, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
+    e.signatures_between(address, .Some(after), .None, limit)?
+}
+
+/// The same between two transactions, neither of which is listed.
+priv fn Endpoint.signatures_between(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, before: Option<solana.Signature>, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
+    let until = if after is .Some(s) { "\"until\":\"$s\"," } else { "" }
+    let from = if before is .Some(s) { "\"before\":\"$s\"," } else { "" }
+    let body = call_server(e, "getSignaturesForAddress", "[\"$address\",{$until$from\"limit\":$limit,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
+    read_signatures(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+/// A transaction's place in an address's history.
+@derive(Copy)
+priv struct Mark { signature: solana.Signature, slot: u64 }
+
+/// What an address's history has after a mark.
+priv struct Missed {
+    /// Oldest first, without the ones that were known.
+    list: Vec<SignatureInfo>
+    /// Whether that is all of it.
+    whole: bool
+}
+
+/// Lists what came after the transaction `after` and not before the slot `oldest`, up to `most`
+/// transactions that are not in `known`, the newest of them.
+priv fn missed_since(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, oldest: u64, known: std.VecDeque<Mark>, most: u64) -> Missed needs { http.Client } fails { Error } {
+    let list: Vec<SignatureInfo> = []
+    let before: Option<solana.Signature> = .None
+    let whole = false
+    let listed: u64 = 0
+    loop {
+        let page = e.signatures_between(address, after, before, MOST_LISTED)?
+        let count = page.len()
+        listed += count
+        // nothing new and nothing too old in all this: the server repeats itself
+        if listed > most + known.len() + 2 * MOST_LISTED { break }
+        let past = for s in move page {
+            before = .Some(s.signature)
+            // a server that does not find `after` goes on past it
+            if s.slot < oldest { break true }
+            if is_known(known, s.signature) { continue }
+            if list.len() == most {
+                list.reverse()
+                return Missed { list, whole: false }
+            }
+            list.push(s)
+        } else { false }
+        if past || count < MOST_LISTED {
+            whole = true
+            break
+        }
+    }
+    list.reverse()
+    Missed { list, whole }
+}
+
+priv fn is_known(known: std.VecDeque<Mark>, signature: solana.Signature) -> bool {
+    // from the newest, because that is where a repeat most likely is
+    let i = known.len()
+    while i > 0 {
+        i -= 1
+        if known.get(i) is .Some(m) && m.signature == signature { return true }
+    }
+    false
+}

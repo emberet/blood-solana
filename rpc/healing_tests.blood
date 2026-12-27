@@ -1,0 +1,592 @@
+/// `HealingStream` against the pretend server, which drops it, refuses it and repeats itself.
+namespace solana.rpc
+
+priv const ADDRESS: solana.Pubkey = solana.ids.PUMP_FUN
+
+/// Transaction number `n` of the pretend chain.
+priv fn sig(n: u64) -> solana.Signature {
+    let bytes: [u8; 64] = [9; 64]
+    for i in 0..8 { bytes[i] = (n >> (8 * i) & 255).to_u8() }
+    solana.Signature { bytes }
+}
+
+priv fn started(id: u64) -> str { "{\"jsonrpc\":\"2.0\",\"result\":$id,\"id\":1}" }
+
+/// The answer to request number `request`.
+priv fn answer(request: u64, id: u64) -> str { "{\"jsonrpc\":\"2.0\",\"result\":$id,\"id\":$request}" }
+
+/// A live event about transaction `n`, which has its number in its only log line.
+priv fn live(id: u64, n: u64, slot: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"logsNotification\",\"params\":{\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"signature\":\"${sig(n)}\",\"err\":null,\"logs\":[\"Program log: $n\"]}},\"subscription\":$id}}"
+}
+
+/// A list of transactions with their slots, newest first, as `getSignaturesForAddress` gives it.
+priv fn history(list: [(u64, u64)]) -> str {
+    let out: Vec<str> = []
+    for x in list {
+        let (n, slot) = x
+        out.push("{\"signature\":\"${sig(n)}\",\"slot\":$slot,\"err\":null,\"blockTime\":null}")
+    }
+    "{\"jsonrpc\":\"2.0\",\"result\":[${std.text.join(out, ",")}],\"id\":1}"
+}
+
+/// Transaction `n` as `getTransaction` gives it.
+priv fn landed(n: u64, slot: u64) -> str fails { solana.BuildError } {
+    let message = solana.Message.build(solana.ids.USDC, [solana.instructions.transfer(solana.ids.USDC, solana.ids.TOKEN, n)], solana.ids.SYSTEM)?
+    let t = solana.Transaction { signatures: [sig(n)], message }
+    "{\"jsonrpc\":\"2.0\",\"result\":{\"slot\":$slot,\"blockTime\":null,\"transaction\":[\"${t.to_base64()}\",\"base64\"],\"meta\":{\"err\":null,\"fee\":5000,\"logMessages\":[\"Program log: $n\"]}},\"id\":1}"
+}
+
+priv const NOTHING: str = r#"{"jsonrpc":"2.0","result":null,"id":1}"#
+
+priv fn open_healing(healing: Healing) -> HealingStream needs { Healers, std.sys.DnsTable } fails { StreamError } {
+    std.sys.DnsTable.set("solana.test", ["198.13.130.58"])
+    HealingStream.open(Endpoint.new(FAKE_URL), StreamOptions { local: true }, healing)?
+}
+
+/// What happened, in a few letters: `5` and `5*` for a transaction told live and fetched.
+priv fn short(x: Healed) -> str {
+    match x {
+        .Event { what: .Logs(t), fetched, .. } => "${t.lines[0]["Program log: ".len()..]}${if fetched { "*" } else { "" }}"
+        .Event { what: .Account(a), slot, fetched, .. } => "account ${a.lamports} at $slot${if fetched { "*" } else { "" }}"
+        .Event { what: .Signature { failed }, slot, fetched, .. } => "signature $failed at $slot${if fetched { "*" } else { "" }}"
+        .Event { what: .Slot { .. }, slot, .. } => "slot $slot"
+        .Reconnected { tries } => "back($tries)"
+        .Gap { why: .OnlyNewest, .. } => "gap:newest"
+        .Gap { why: .NotKept, .. } => "gap:slots"
+        .Gap { why: .TooMany, .. } => "gap:many"
+        .Gap { why: .Missing { signature }, .. } => "gap:missing ${std.bytes.load_u64_le(signature.bytes, 0)}"
+        .Gap { why: .Unavailable { .. }, .. } => "gap:unavailable"
+    }
+}
+
+/// Everything until nothing happens for this long, with commas between.
+priv fn all_for(mut h: HealingStream, ms: u64) -> str needs { Healers } fails { HealingError } {
+    let out: Vec<str> = []
+    while h.next(in_ms(ms))? is .Some(x) { out.push(short(x)) }
+    std.text.join(out, ",")
+}
+
+test "healing: what was missed is fetched in order, and nothing comes twice" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 100), live(7, 3, 101)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let w = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "2,3"
+        // 4 and 5 are missed. 5 and 6 come live once it is back.
+        drop_in(50)
+        plan([answer(1, 8), live(8, 5, 103), live(8, 6, 104), live(8, 6, 104)])
+        Turns.add(history([(5, 103), (4, 102), (3, 101), (2, 100)]))
+        Turns.add(landed(4, 102)?)
+        Turns.add(landed(5, 103)?)
+        assert all_for(mut h, 2_000)? == "back(1),4*,5*,6"
+        assert h.is_connected() && h.subscribe_logs(ADDRESS)? == w
+        // it looked from before the first event, because the newest ones may be told out of order
+        let asked = all_asked()
+        assert asked.len() == 4
+        assert asked[1] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignaturesForAddress\",\"params\":[\"$ADDRESS\",{\"until\":\"${sig(1)}\",\"limit\":1000,\"commitment\":\"confirmed\"}]}"
+    }
+}
+
+test "healing: a drop before the first event is mended from the newest transaction before it" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(50)
+        plan([answer(1, 8)])
+        Turns.add(history([(2, 95)]))
+        Turns.add(landed(2, 95)?)
+        assert all_for(mut h, 2_000)? == "back(1),2*"
+    }
+}
+
+test "healing: an address without a history is followed from its first transaction" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(50)
+        plan([answer(1, 8)])
+        Turns.add(history([(1, 95)]))
+        Turns.add(landed(1, 95)?)
+        assert all_for(mut h, 2_000)? == "back(1),1*"
+        assert !all_asked()[1].contains("until")
+    }
+}
+
+test "healing: with no start to go by, it looks from before the first news, which may not be told in order" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        // the question about the newest transaction gets a refusal, and 3 is told before 2
+        Turns.add(r#"{"error":{"code":-32005,"message":"busy"}}"#)
+        plan([answer(1, 7), live(7, 3, 102)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "3"
+        drop_in(0)
+        plan([answer(1, 8)])
+        Turns.add(history([(3, 102), (2, 101), (1, 60)]))
+        Turns.add(landed(2, 101)?)
+        assert all_for(mut h, 2_000)? == "back(1),2*"
+    }
+}
+
+test "healing: calls go to the web form of the stream's address" {
+    assert call_url("wss://solana.test/?api-key=KEY") == "https://solana.test/?api-key=KEY"
+    assert call_url("WS://solana.test:8900/a") == "http://solana.test:8900/a" && call_url(MAINNET) == MAINNET
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        let h = open_healing(Healing {})?
+        defer h.close()
+        plan([answer(1, 7)])
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert http.ClientStubCtrl.requests()[0].url == "http://solana.test/?api-key=SECRET"
+    }
+}
+
+test "healing: each wait is twice as long, up to the longest" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7)])
+        let h = open_healing(Healing { first_wait_ms: 500, longest_wait_ms: 3_000 })?
+        defer h.close()
+        let _ = h.subscribe_slots()?
+        drop_in(0)
+        refuse(5)
+        plan([answer(1, 8)])
+        assert all_for(mut h, 20_000)? == "back(6),gap:slots"
+        // from the drop: 500, then 1,000, 2,000 and 3,000 after each failure
+        assert dial_times() == [0, 500, 1_500, 3_500, 6_500, 9_500, 12_500]
+    }
+}
+
+test "healing: a server that drops every new connection is not asked without a pause" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        let h = open_healing(Healing { first_wait_ms: 500, longest_wait_ms: 60_000 })?
+        defer h.close()
+        for _ in 0..4 {
+            drop_in(0)
+            assert h.next(in_ms(100_000))? == .Some(.Reconnected { tries: 1 })
+        }
+        assert dial_times() == [0, 500, 1_500, 3_500, 7_500]
+        // after a long quiet time it starts from the shortest wait again
+        assert h.next(in_ms(59_000))?.is_none() && h.next(in_ms(59_000))?.is_none()
+        let before = dial_times()[4]
+        drop_in(0)
+        let _ = h.next(in_ms(100_000))?
+        assert dial_times()[5] - before < 119_000
+    }
+}
+
+test "healing: it gives up after the tries it may take, and goes on if asked again" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7)])
+        let h = open_healing(Healing { most_tries: 3 })?
+        defer h.close()
+        let _ = h.subscribe_slots()?
+        drop_in(0)
+        refuse(4)
+        plan([answer(1, 8), slot_event(9)])
+        let first = try h.next(in_ms(60_000))
+        assert first is .Err(.GaveUp { tries: 3, .. })
+        if first is .Err(e) { assert "$e".starts_with("gave up after 3 tries: ") && !"$e".contains("SECRET") }
+        assert !h.is_connected()
+        assert h.next(in_ms(60_000))? == .Some(.Reconnected { tries: 2 })
+    }
+}
+
+test "healing: nothing happens before the deadline while it waits" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        let h = open_healing(Healing { first_wait_ms: 5_000 })?
+        defer h.close()
+        drop_in(0)
+        let start = std.sys.Clock.now()
+        assert h.next(in_ms(1_000))?.is_none()
+        assert std.sys.Clock.now() - start == 1_000_000_000 && dial_times().len() == 1
+        // a caller that is always late still gets there
+        for _ in 0..3 { assert h.next(0)?.is_none() }
+        assert h.next(in_ms(5_000))? == .Some(.Reconnected { tries: 1 })
+    }
+}
+
+test "healing: everything is followed again, on the new connection" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([]))
+        plan([answer(1, 7)])
+        plan([answer(2, 8)])
+        plan([answer(3, 9)])
+        plan([answer(4, 10)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let a = h.subscribe_logs(ADDRESS)?
+        let b = h.subscribe_account(solana.ids.USDC)?
+        let c = h.subscribe_signature(sig(5), .Finalized)?
+        let d = h.subscribe_slots()?
+        assert a != b && b != c && c != d
+        let before = asked_for()
+        drop_in(0)
+        for i in 1..5 { plan([answer(i, 20 + i)]) }
+        assert h.next(in_ms(60_000))? == .Some(.Reconnected { tries: 1 })
+        let after = asked_for()
+        assert after.len() == 8
+        for i in 0..4 { assert after[4 + i] == before[i] }
+    }
+}
+
+priv fn account_reply(slot: u64, lamports: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"lamports\":$lamports,\"data\":[\"\",\"base64\"],\"owner\":\"${solana.ids.SYSTEM}\",\"executable\":false}},\"id\":1}"
+}
+
+priv fn account_event(id: u64, slot: u64, lamports: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"accountNotification\",\"params\":{\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"lamports\":$lamports,\"data\":[\"\",\"base64\"],\"owner\":\"${solana.ids.SYSTEM}\",\"executable\":false}},\"subscription\":$id}}"
+}
+
+test "healing: an account is read again, and older news of it is dropped" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7), account_event(7, 100, 5)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_account(ADDRESS)?
+        assert all_for(mut h, 100)? == "account 5 at 100"
+        drop_in(0)
+        // while it was away the account went to 8 at slot 110. News of 109 and 110 is no news.
+        plan([answer(1, 8), account_event(8, 109, 7), account_event(8, 110, 8), account_event(8, 110, 9), account_event(8, 111, 10)])
+        Turns.add(account_reply(110, 8))
+        assert all_for(mut h, 2_000)? == "back(1),account 8 at 110*,gap:newest,account 9 at 110,account 10 at 111"
+        // and an account that was closed meanwhile
+        drop_in(0)
+        plan([answer(1, 9)])
+        Turns.add(r#"{"jsonrpc":"2.0","result":{"context":{"slot":120},"value":null},"id":1}"#)
+        assert all_for(mut h, 5_000)? == "back(1),account 0 at 120*,gap:newest"
+    }
+}
+
+priv fn status_reply(level: str, slot: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":1},\"value\":[{\"slot\":$slot,\"confirmations\":null,\"err\":null,\"confirmationStatus\":\"$level\"}]},\"id\":1}"
+}
+
+test "healing: a signature that settled during a drop is told, once" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_signature(sig(5), .Confirmed)?
+        drop_in(0)
+        plan([answer(1, 8), report(8, 50, false)])
+        Turns.add(status_reply("finalized", 50))
+        assert all_for(mut h, 2_000)? == "back(1),signature false at 50*"
+    }
+}
+
+test "healing: a signature that is not settled yet is waited for again" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_signature(sig(5), .Finalized)?
+        drop_in(0)
+        plan([answer(1, 8)])
+        Turns.add(status_reply("confirmed", 50))
+        assert all_for(mut h, 2_000)? == "back(1)"
+        say(report(8, 50, true))
+        assert all_for(mut h, 100)? == "signature true at 50"
+        // unknown to the server
+        plan([answer(2, 9)])
+        let _ = h.subscribe_signature(sig(6), .Finalized)?
+        drop_in(0)
+        plan([answer(1, 10)])
+        Turns.add(r#"{"jsonrpc":"2.0","result":{"context":{"slot":1},"value":[null]},"id":1}"#)
+        assert all_for(mut h, 5_000)? == "back(1)"
+    }
+}
+
+test "healing: more than it may fetch leaves a gap, and the newest are fetched" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing { most_to_fetch: 2 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(0)
+        plan([answer(1, 8), live(8, 6, 96)])
+        Turns.add(history([(5, 95), (4, 94), (3, 93), (2, 92)]))
+        Turns.add(landed(4, 94)?)
+        Turns.add(landed(5, 95)?)
+        assert all_for(mut h, 2_000)? == "back(1),gap:many,4*,5*,6"
+    }
+}
+
+test "healing: a transaction the server does not have leaves a gap, and the others still come" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(0)
+        plan([answer(1, 8)])
+        Turns.add(history([(3, 93), (2, 92)]))
+        for _ in 0..4 { Turns.add(NOTHING) }
+        Turns.add(landed(3, 93)?)
+        assert all_for(mut h, 20_000)? == "back(1),gap:missing 2,3*"
+    }
+}
+
+test "healing: a server that will not say what was missed leaves a gap, and live events go on" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing { most_tries: 3 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(0)
+        plan([answer(1, 8), live(8, 6, 96)])
+        // no answers are left, so everything gets a 503
+        assert all_for(mut h, 20_000)? == "back(1),gap:unavailable,6"
+    }
+}
+
+test "healing: another transaction than the one asked for is not taken" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing { most_tries: 1 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(0)
+        plan([answer(1, 8)])
+        Turns.add(history([(2, 92)]))
+        Turns.add(landed(3, 92)?)
+        assert all_for(mut h, 20_000)? == "back(1),gap:unavailable"
+    }
+}
+
+test "healing: a drop while it fetches loses nothing and repeats nothing" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        drop_in(0)
+        // back, with 2 and 3 to fetch and 4 already told live. Then it drops again.
+        let second: Vec<u8> = []
+        for m in [answer(1, 8), live(8, 4, 94)] { second.push_bytes(text_frame(m)) }
+        plan_bytes(second)
+        Turns.add(history([(3, 93), (2, 92)]))
+        Turns.add(landed(2, 92)?)
+        assert h.next(in_ms(2_000))? == .Some(.Reconnected { tries: 1 })
+        drop_in(0)
+        plan([answer(1, 9), live(9, 6, 96)])
+        Turns.add(landed(3, 93)?)
+        Turns.add(history([(5, 95), (4, 94), (3, 93), (2, 92)]))
+        Turns.add(landed(5, 95)?)
+        assert all_for(mut h, 5_000)? == "back(1),2*,3*,4,5*,6"
+    }
+}
+
+test "healing: what is no longer followed is not told" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7)])
+        plan([answer(2, 6)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let w = h.subscribe_logs(ADDRESS)?
+        let _ = h.subscribe_slots()?
+        drop_in(0)
+        plan([answer(1, 8)])
+        plan([answer(2, 9)])
+        assert h.next(in_ms(2_000))? == .Some(.Reconnected { tries: 1 })
+        plan([r#"{"jsonrpc":"2.0","result":true,"id":3}"#, live(8, 6, 96), "{\"jsonrpc\":\"2.0\",\"method\":\"slotNotification\",\"params\":{\"result\":{\"slot\":97,\"parent\":96,\"root\":60},\"subscription\":9}}"])
+        h.unsubscribe(w)
+        assert asked_for()[4].contains("logsUnsubscribe")
+        assert all_for(mut h, 1_000)? == "gap:slots,slot 97"
+        h.unsubscribe(w)
+    }
+}
+
+test "healing: a wrong address fails at once, and a refusal is told" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        refuse(1)
+        match try open_healing(Healing {}) {
+            .Ok(h) => {
+                h.close()
+                fail NotFound {}
+            }
+            .Err(e) => { assert e is .Broken(_) }
+        }
+        let h = open_healing(Healing {})?
+        defer h.close()
+        plan([r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"no"},"id":1}"#])
+        assert (try h.subscribe_slots()) is .Err(.Refused { .. })
+        assert h.is_connected()
+    }
+}
+
+test "healing: a server that lists the same page for ever is not asked for ever" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 95)])
+        let h = open_healing(Healing { most_to_fetch: 10 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "2"
+        drop_in(0)
+        plan([answer(1, 8)])
+        let same: Vec<(u64, u64)> = []
+        for _ in 0..1_000 { same.push((2, 95)) }
+        let page = history(same)
+        for _ in 0..20 { Turns.add(page) }
+        assert all_for(mut h, 2_000)? == "back(1),gap:many"
+        assert all_asked().len() < 8
+    }
+}
+
+// ---- a whole pretend chain ----
+
+/// Transaction `n` landed in this slot at this time.
+@derive(Copy)
+priv struct Block { n: u64, slot: u64, at: u64 }
+
+priv shareable service Chain {
+    fn all() -> Vec<Block>
+    /// Whether to answer the next request at all.
+    fn works() -> bool
+}
+
+priv fn drop_count(move s: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move s) }
+
+/// A chain whose server fails about one request in eight.
+priv layer ChainOf(move blocks: Vec<Block>, seed: u64): Chain {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer drop_count(asked)
+    fn all() -> Vec<Block> { blocks.clone() }
+    fn works() -> bool {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex(asked) { mut c =>
+            c += 1
+            n = c
+        }
+        std.rand.splitmix_word(seed, n) % 8 != 0
+    }
+}
+
+/// Answers calls from the chain, as far as it has come by now.
+priv layer ChainServer: http.Client needs { http.Client, http.ClientStubCtrl, Chain, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.clear_routes()
+        let reply: Option<str> = .None
+        if Chain.works() && req.body is .Json(text) {
+            let found: Option<str> = try chain_reply(text)
+            reply = found
+        }
+        match reply {
+            .Some(text) => http.ClientStubCtrl.on(.Post, .Any, 200, text)
+            .None => http.ClientStubCtrl.on(.Post, .Any, 503, "")
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// The number of a pretend transaction, or 0.
+priv fn number_of(text: Option<str>) -> u64 fails { solana.base58.Error } {
+    let .Some(s) = text else { return 0 }
+    let bytes = solana.Signature.parse(s)?.bytes
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn chain_reply(request: str) -> str needs { Chain, std.sys.Clock } fails { std.json.Bad, solana.base58.Error, solana.BuildError } {
+    let c = std.json.Cursor.new(request)
+    let params = c.field("params")?
+    let now = std.sys.Clock.now()
+    if c.field("method")?.as_str()? == "getTransaction" {
+        let n = number_of(.Some(params.index(0)?.as_str()?))?
+        for b in Chain.all() {
+            if b.n == n && b.at <= now { return landed(n, b.slot)? }
+        }
+        return NOTHING
+    }
+    let options = params.index(1)?
+    let after = number_of(options.opt_str("until")?)?
+    let before = number_of(options.opt_str("before")?)?
+    let limit = options.field("limit")?.as_u64()?
+    let list: Vec<(u64, u64)> = []
+    let blocks = Chain.all()
+    for i in 0..blocks.len() {
+        let b = blocks[blocks.len() - 1 - i]
+        if b.at > now || (before != 0 && b.n >= before) { continue }
+        if b.n <= after || list.len() == limit { break }
+        list.push((b.n, b.slot))
+    }
+    history(list)
+}
+
+test "healing: whatever drops, every transaction comes exactly once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let blocks: Vec<Block> = []
+    let feed: Vec<(u64, str)> = []
+    let at: u64 = 1_000
+    let slot: u64 = 1_000
+    for n in 1..201 {
+        // sometimes several in one slot, and sometimes a quiet time
+        let pause = if rng.below(12) == 0 { rng.below(40) } else { rng.below(3) }
+        slot += pause
+        at += pause * 400_000_000 + 1_000
+        blocks.push(Block { n, slot, at })
+        // live news comes up to three seconds late, so not in order
+        feed.push((at + rng.below(3_000_000_000), live(7, n, slot)))
+    }
+    feed.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
+    let end = at + 4_000_000_000
+    provide { FakeHost, http.Client.Stub(.empty()), ChainOf(blocks, seed), ChainServer } {
+        let lasts: Vec<u64> = []
+        for _ in 0..30 { lasts.push(rng.below(20_000_000_000)) }
+        Fake.change { s =>
+            s.feed = feed.clone()
+            s.lasts = lasts.clone()
+        }
+        for _ in 0..40 { plan([answer(1, 7)]) }
+        let h = open_healing(Healing { longest_wait_ms: 4_000 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        let seen: Vec<u64> = []
+        for _ in 0..201 { seen.push(0) }
+        let drops: u64 = 0
+        let fetched: u64 = 0
+        while std.sys.Clock.now() < end + 60_000_000_000 {
+            if rng.below(300) == 0 { refuse(rng.below(4)) }
+            let .Some(x) = h.next(in_ms(rng.below(2_000)))? else { continue }
+            if x is .Reconnected { .. } { drops += 1 }
+            if x is .Gap { why, .. } {
+                // the one honest gap: the very first question failed, and it dropped before any news
+                let reason = if why is .Unavailable { reason: text } { text } else { "another gap" }
+                std.test.assert_eq("a gap", reason, "nothing had come before the drop to go on from")
+                assert !(seen.any { n => n > 0 })
+                continue
+            }
+            if x is .Event { what: .Logs(t), fetched: late, .. } {
+                let n = std.bytes.load_u64_le(t.signature.bytes, 0)
+                seen[n] += 1
+                if late { fetched += 1 }
+            }
+        }
+        // the first ones can be from before it looked, and then nobody asked for them
+        let missing: Vec<str> = []
+        let begun = false
+        for n in 1..201 {
+            if seen[n] > 0 { begun = true }
+            if seen[n] > 1 || (begun && seen[n] == 0) { missing.push("$n came ${seen[n]} times") }
+        }
+        let wrong = std.text.join(missing, ", ")
+        std.test.assert_eq("with $drops drops and $fetched fetched: $wrong", missing.len(), 0)
+        assert drops > 3 && fetched > 5
+    }
+}

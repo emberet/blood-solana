@@ -4,7 +4,7 @@
 /// whatever happens between two streams never arrives, and a server may also drop a reader that
 /// falls behind. A stream never reconnects on its own: every call fails once the connection is
 /// gone. After opening another, read the state again with `Endpoint.account`,
-/// `Endpoint.signatures_for` or `Endpoint.transaction` if a gap matters.
+/// `Endpoint.signatures_for` or `Endpoint.transaction` if a gap matters. `HealingStream` does all that.
 ///
 /// Like the rest of `solana.rpc` it only reads. Provide `solana.rpc.Host` in a program, which also
 /// makes streams prefer IPv4.

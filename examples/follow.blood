@@ -1,0 +1,54 @@
+/// Prints every transaction that mentions an address as it happens, and mends itself when the
+/// connection drops. It only reads.
+///
+///     blood run examples.follow.main -- ADDRESS SECONDS [STREAM_URL]
+///
+/// STREAM_URL is for a server that takes streams at another address, such as `ws://127.0.0.1:8900`.
+namespace examples.follow
+
+priv fn line(x: solana.rpc.Healed) -> str {
+    match x {
+        .Event { slot, what: .Logs(t), fetched, .. } => "$slot ${t.signature} ${if t.failed { "failed" } else { "ok" }}${if fetched { " (missed, and fetched)" } else { "" }}"
+        .Event { slot, .. } => "$slot"
+        .Reconnected { tries } => "-- back after a drop, on try $tries"
+        .Gap { why: .TooMany, .. } => "-- more was missed than it may fetch"
+        .Gap { why: .Missing { signature }, .. } => "-- $signature was missed, and the server does not have it"
+        .Gap { why: .Unavailable { reason }, .. } => "-- some may be missing: $reason"
+        .Gap { .. } => "-- some may be missing"
+    }
+}
+
+priv fn follow(address: solana.Pubkey, seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+    let options = solana.rpc.StreamOptions { local: if stream_url is .Some(u) { u.starts_with("ws://") } else { false } }
+    let healing = solana.rpc.Healing {}
+    let h = if stream_url is .Some(u) { solana.rpc.HealingStream.open_apart(server, solana.rpc.Endpoint.new(u), options, healing)? } else { solana.rpc.HealingStream.open(server, options, healing)? }
+    defer h.close()
+    let _ = h.subscribe_logs(address)?
+    let until = http.read_deadline(std.sys.Clock.now(), seconds.saturating_mul(1_000))
+    while std.sys.Clock.now() < until {
+        if h.next(until)? is .Some(x) { std.sys.Stdio.write_out("${line(x)}\n")? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let address: Option<solana.Pubkey> = if args.len() > 0 { try solana.Pubkey.parse(args[0]) } else { .None }
+    let seconds: Option<u64> = if args.len() > 1 { try std.num.parse_u64(args[1]) } else { .None }
+    let (.Some(a), .Some(s)) = (address, seconds) else {
+        std.sys.Stdio.eprintln("usage: follow ADDRESS SECONDS [STREAM_URL]")
+        return 2
+    }
+    let problem = try {
+        provide { solana.rpc.Host } { follow(a, s, args.get_cloned(2))? }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "cannot write: ${std.sys.IoError { path, kind }}"
+        solana.rpc.HealingError.Stream { error } => "$error"
+        solana.rpc.HealingError.GaveUp { tries, last } => "gave up after $tries tries: $last"
+        _ => "the stream could not be opened"
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(problem)
+    1
+}

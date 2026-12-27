@@ -1,0 +1,673 @@
+/// A stream that mends itself: after a drop it connects again, follows the same things, and fetches
+/// what it missed.
+///
+/// It needs HTTP as well as a WebSocket, so it takes more requests than `Stream`, which is still
+/// there and never reconnects. Like the rest of `solana.rpc` it only reads.
+namespace solana.rpc
+
+/// How hard a `HealingStream` tries.
+@derive(Copy, Eq)
+pub struct Healing {
+    /// The wait before the first try. Each one after that waits twice as long, up to
+    /// `longest_wait_ms`.
+    pub first_wait_ms: u64 = 500
+    pub longest_wait_ms: u64 = 30_000
+    /// How many tries in a row may fail before `next` fails with `.GaveUp`. The same goes for each
+    /// question about what was missed, and then there is a `.Gap`.
+    pub most_tries: u64 = 10
+    /// The most missed transactions to fetch for each address after a drop, at most 10,000. Each
+    /// takes a request of its own.
+    pub most_to_fetch: u64 = 500
+}
+
+/// Why a healing stream's call failed.
+pub enum HealingError {
+    /// The stream still works. This one message was no use, or the server refused the request.
+    Stream { error: StreamError }
+    /// `most_tries` tries to connect failed in a row, and this is how the last one did. Calling
+    /// `next` again starts over.
+    GaveUp { tries: u64, last: StreamError }
+}
+
+impl std.Show for HealingError {
+    fn show(x: HealingError, mut s: str) {
+        match x {
+            .Stream(error) => error.show(mut s)
+            .GaveUp { tries, last } => {
+                s.push("gave up after $tries tries: ")
+                last.show(mut s)
+            }
+        }
+    }
+}
+
+/// One thing a healing stream follows. It stays the same when the stream reconnects.
+@derive(Copy, Eq)
+pub struct Watch { priv id: u64 }
+
+@derive(Eq)
+pub enum Healed {
+    /// Something happened, as `Stream.next` would tell it. `fetched` says that it was missed and
+    /// asked for afterwards.
+    Event { watch: Watch, slot: u64, what: Update, fetched: bool }
+    /// The stream is back after a drop, on this try. What it missed comes next.
+    Reconnected { tries: u64 }
+    /// Something was missed, or may have been, and cannot be told.
+    Gap { watch: Watch, why: GapReason }
+}
+
+@derive(Eq)
+pub enum GapReason {
+    /// An account may have changed several times. Only what it is now could be fetched, and that
+    /// came just before this.
+    OnlyNewest
+    /// Slots are not kept, so the ones during the drop are gone.
+    NotKept
+    /// More than `most_to_fetch` transactions were missed. The newest ones follow, and the ones
+    /// before them were not fetched.
+    TooMany
+    /// The server lists this transaction but does not have it.
+    Missing { signature: solana.Signature }
+    /// The server did not say what was missed, after `most_tries` tries.
+    Unavailable { reason: str }
+}
+
+/// What a healing stream needs once it is open. `solana.rpc.Host` has all of it.
+pub bundle Healers = { Sockets, std.sys.TlsRoots, http.HostLookup, http.Client }
+
+@derive(Copy, Eq)
+priv enum Target {
+    Account { address: solana.Pubkey }
+    Logs { address: solana.Pubkey }
+    Signature { signature: solana.Signature, reaches: Commitment }
+    Slots
+}
+
+priv struct Watched {
+    watch: Watch
+    target: Target
+    /// Its number on the open connection.
+    subscription: Option<Subscription>
+    /// Transactions that were given or are about to be, oldest first.
+    known: std.VecDeque<Mark>
+    /// The newest transaction from before the ones in `known`, if there was one and it could be asked.
+    start: Option<Mark>
+    /// Whether the start is known. If so and there is none, the address had no history.
+    has_start: bool
+    /// What was fetched last of an account: its slot and the SHA-256 of its state.
+    fetched_slot: u64
+    fetched_state: [u8; 32]
+}
+
+/// Something to ask over HTTP.
+priv enum Task {
+    /// Find out what a watch missed.
+    Recover { watch: Watch }
+    /// Fetch one missed transaction.
+    Fetch { watch: Watch, signature: solana.Signature, slot: u64 }
+    /// Give out something that came live after what the tasks before this one fetch.
+    Give { what: Healed }
+}
+
+/// An open stream that mends itself. End it with `close`.
+pub struct HealingStream {
+    /// For calls.
+    priv endpoint: Endpoint
+    /// For the stream.
+    priv server: Endpoint
+    priv options: StreamOptions
+    priv healing: Healing
+    /// The stream, or nothing while it is down.
+    priv stream: Vec<Stream>
+    priv next_id: u64
+    priv watches: Vec<Watched>
+    /// To give out next.
+    priv ready: std.VecDeque<Healed>
+    priv tasks: std.VecDeque<Task>
+    /// How often the first task has failed, and when to try it again.
+    priv task_tries: u64
+    priv task_at: u64
+    /// What came live while there were tasks, and about how much memory it takes.
+    priv held: std.VecDeque<Healed>
+    priv held_bytes: u64
+    /// Failed tries to connect in a row, and when the next one is due.
+    priv tries: u64
+    priv connect_at: u64
+    /// How many waits there have been without a long quiet time, which sets the next one's length.
+    priv waits: u64
+    priv up_since: u64
+}
+
+/// How many transactions of an address to remember, beyond `most_to_fetch`.
+priv const REMEMBERED: u64 = 2_000
+
+/// How many slots before the newest event to look for missed ones. Transactions can be told out of
+/// order, so the newest one does not mean that all before it came.
+priv const LOOK_BACK: u64 = 32
+
+/// The most events to hold while fetching.
+priv const MOST_HELD: u64 = 10_000
+
+/// Connects to a server. If this first try fails, so does the call: the address may be wrong.
+///
+/// The same address is used for the stream and for calls, whether it says `https://` or `wss://`.
+pub fn HealingStream.open(e: Endpoint, options: StreamOptions, healing: Healing) -> HealingStream needs { Healers } fails { StreamError } {
+    HealingStream.open_apart(Endpoint { url: call_url(e.url), commitment: e.commitment }, e, options, healing)?
+}
+
+/// `open` for a server that takes calls and streams at two addresses, such as a validator on your
+/// own machine: `http://127.0.0.1:8899` and `ws://127.0.0.1:8900`. The commitment is that of `calls`.
+pub fn HealingStream.open_apart(calls: Endpoint, streams: Endpoint, options: StreamOptions, healing: Healing) -> HealingStream needs { Healers } fails { StreamError } {
+    let server = Endpoint { url: streams.url.clone(), commitment: calls.commitment }
+    let first = Stream.open(server, options)?
+    let held = Vec.new_linear<Stream>()
+    held.push_linear(move first)
+    HealingStream {
+        endpoint: Endpoint { url: calls.url.clone(), commitment: calls.commitment }
+        server
+        options
+        healing: Healing { most_to_fetch: std.num.min(healing.most_to_fetch, 10_000), ..healing }
+        stream: held
+        next_id: 1
+        watches: []
+        ready: std.VecDeque.new()
+        tasks: std.VecDeque.new()
+        task_tries: 0
+        task_at: 0
+        held: std.VecDeque.new()
+        held_bytes: 0
+        tries: 0
+        connect_at: 0
+        waits: 0
+        up_since: std.sys.Clock.now()
+    }
+}
+
+/// Follows an account. After a drop it gives the account as it is then, and a `.Gap`, because
+/// Solana does not keep what it was in between.
+///
+/// Following the same thing twice gives the same watch.
+pub fn HealingStream.subscribe_account(mut h: HealingStream, address: solana.Pubkey) -> Watch needs { Healers } fails { StreamError } {
+    h.follow(.Account { address })?
+}
+
+/// Follows every transaction that mentions an address, with its logs. After a drop it fetches the
+/// ones it missed, oldest first, and gives none of them twice.
+///
+/// It asks for the address's newest transaction first, to know where to go on from if the stream
+/// drops before anything happens. So the first ones after a drop can be from just before this call.
+pub fn HealingStream.subscribe_logs(mut h: HealingStream, mentions: solana.Pubkey) -> Watch needs { Healers } fails { StreamError } {
+    h.follow(.Logs { address: mentions })?
+}
+
+/// Waits for one transaction to be settled enough. There is a single event, and then the watch
+/// ends. It also ends if you stop caring: `unsubscribe`.
+pub fn HealingStream.subscribe_signature(mut h: HealingStream, signature: solana.Signature, reaches: Commitment) -> Watch needs { Healers } fails { StreamError } {
+    h.follow(.Signature { signature, reaches })?
+}
+
+/// Follows the slots the server works on. The ones during a drop are gone, and a `.Gap` says so.
+pub fn HealingStream.subscribe_slots(mut h: HealingStream) -> Watch needs { Healers } fails { StreamError } { h.follow(.Slots)? }
+
+/// The next thing that happened, or `.None` when `deadline` comes first, as for `Stream.next`.
+///
+/// While the stream is down this waits, tries to connect, and fetches what was missed. Each of those
+/// can take longer than the deadline by the time one connection or request takes. Call it often:
+/// nothing mends between calls.
+pub fn HealingStream.next(mut h: HealingStream, deadline: u64) -> Option<Healed> needs { Healers } fails { HealingError } {
+    let first = true
+    loop {
+        if h.ready.pop_front() is .Some(x) { return .Some(x) }
+        let now = std.sys.Clock.now()
+        // even a caller that is always late gets one step done
+        if now >= deadline && !first { return .None }
+        first = false
+        if h.is_down() {
+            if now < h.connect_at {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(h.connect_at, std.num.max(deadline, now)) - now))
+                continue
+            }
+            h.reconnect()?
+            continue
+        }
+        if h.tasks.is_empty() {
+            if h.held.pop_front() is .Some(x) {
+                h.held_bytes -= std.num.min(size_of(x), h.held_bytes)
+                if !h.is_old_news(x) { return .Some(x) }
+                continue
+            }
+            if h.listen(deadline)? is .Some(x) && !h.is_old_news(x) { return .Some(x) }
+            continue
+        }
+        if now >= h.task_at {
+            h.do_task()
+            // servers drop a reader that falls behind, so what came meanwhile is taken in at once
+            while h.can_hold() && h.has_heard()? {}
+        } else if h.can_hold() {
+            if h.listen(std.num.min(h.task_at, deadline))? is .Some(x) { h.hold(move x) }
+        } else {
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(h.task_at, std.num.max(deadline, now)) - now))
+        }
+    }
+}
+
+/// Stops following something. `next` gives nothing of it from here on.
+pub fn HealingStream.unsubscribe(mut h: HealingStream, watch: Watch) needs { Healers } {
+    let .Some(i) = h.watches.find_index { w => w.watch == watch } else { return }
+    let subscription = h.watches[i].subscription
+    h.forget_watch(watch)
+    if h.is_down() { return }
+    if subscription is .Some(s) {
+        // if it fails the stream has ended, and then it is not followed either
+        if (try h.stream[0].unsubscribe(s)) is .Err(_) && !h.stream[0].is_open() { h.go_down() }
+    }
+}
+
+/// Whether the stream is connected. While it is not, `next` works on that.
+pub fn HealingStream.is_connected(h: HealingStream) -> bool { !h.is_down() }
+
+/// Says goodbye and closes the connection. Takes up to a second.
+pub fn HealingStream.close(move h: HealingStream) needs { Sockets } {
+    let HealingStream { stream, .. } = move h
+    stream.drain_with() { move s => s.close() }
+}
+
+// ---- the connection ----
+
+/// The same address for calls.
+priv fn call_url(url: str) -> str {
+    let .Some(tls) = wants_tls(url) else { return url.clone() }
+    let web = if tls { "https" } else { "http" }
+    "$web${url[url.find("://") ?? 0..]}"
+}
+
+priv fn HealingStream.is_down(h: HealingStream) -> bool { h.stream.is_empty_linear() }
+
+/// How long to wait before the next try, twice as long each time.
+priv fn HealingStream.wait_ns(h: HealingStream, before: u64) -> u64 {
+    let ms = h.healing.first_wait_ms
+    for _ in 0..std.num.min(before, 40) {
+        if ms >= h.healing.longest_wait_ms { break }
+        ms = ms.saturating_mul(2)
+    }
+    std.num.min(ms, h.healing.longest_wait_ms).saturating_mul(1_000_000)
+}
+
+/// Lets go of a stream that ended, and sets the time of the first try.
+priv fn HealingStream.go_down(mut h: HealingStream) needs { Sockets } {
+    if (try h.stream.pop_linear()) is .Ok(s) { s.close() }
+    // what had already come keeps its place, after what is still to be fetched and before what this
+    // drop makes it miss
+    while h.held.pop_front() is .Some(x) { h.tasks.push_back(.Give { what: move x }) }
+    for w in mut h.watches { w.subscription = .None }
+    let now = std.sys.Clock.now()
+    // a server that drops each new connection must not be asked again and again without a pause
+    if now.saturating_sub(h.up_since) > h.healing.longest_wait_ms.saturating_mul(1_000_000) { h.waits = 0 }
+    h.connect_at = now.saturating_add(h.wait_ns(h.waits))
+    h.waits = h.waits.saturating_add(1)
+}
+
+/// One try to connect and to follow everything again.
+priv fn HealingStream.reconnect(mut h: HealingStream) needs { Healers } fails { HealingError } {
+    let failure: Option<StreamError> = .None
+    match try Stream.open(h.server, h.options) {
+        .Ok(s) => h.stream.push_linear(move s)
+        .Err(e) => failure = .Some(e)
+    }
+    if failure.is_none() {
+        for i in 0..h.watches.len() {
+            let target = h.watches[i].target
+            match try subscribe_to(mut h.stream[0], target) {
+                .Ok(s) => h.watches[i].subscription = .Some(s)
+                .Err(e) => {
+                    failure = .Some(e)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(why) = failure else {
+        h.ready.push_back(.Reconnected { tries: h.tries + 1 })
+        h.tries = 0
+        h.up_since = std.sys.Clock.now()
+        for i in 0..h.watches.len() { h.recover_later(h.watches[i].watch) }
+        return
+    }
+    h.tries += 1
+    h.up_since = std.sys.Clock.now()
+    h.go_down()
+    if h.tries >= h.healing.most_tries {
+        let tries = h.tries
+        h.tries = 0
+        fail .GaveUp { tries, last: why }
+    }
+}
+
+/// Once is enough, even if the stream dropped again before it was done.
+priv fn HealingStream.recover_later(mut h: HealingStream, watch: Watch) {
+    for i in 0..h.tasks.len() {
+        if h.tasks.get(i) is .Some(t) && t is .Recover { watch: w } && w == watch { return }
+    }
+    h.tasks.push_back(.Recover { watch })
+}
+
+priv fn subscribe_to(mut s: Stream, target: Target) -> Subscription needs { Sockets } fails { StreamError } {
+    match target {
+        .Account { address } => s.subscribe_account(address)?
+        .Logs { address } => s.subscribe_logs(address)?
+        .Signature { signature, reaches } => s.subscribe_signature(signature, reaches)?
+        .Slots => s.subscribe_slots()?
+    }
+}
+
+priv fn HealingStream.follow(mut h: HealingStream, target: Target) -> Watch needs { Healers } fails { StreamError } {
+    for w in h.watches {
+        if w.target == target { return w.watch }
+    }
+    let start: Option<Mark> = .None
+    let has_start = false
+    if target is .Logs { address } {
+        // without an answer a drop before the first event leaves a gap, which will be told then
+        if (try h.endpoint.signatures_for(address, 1)) is .Ok(found) {
+            has_start = true
+            if found.len() > 0 { start = .Some(Mark { signature: found[0].signature, slot: found[0].slot }) }
+        }
+    }
+    let subscription: Option<Subscription> = .None
+    if !h.is_down() {
+        match try subscribe_to(mut h.stream[0], target) {
+            .Ok(s) => subscription = .Some(s)
+            .Err(e) => {
+                // a refusal is about this request. Anything else ended the stream, and it will be
+                // followed when that is back.
+                if h.stream[0].is_open() { fail e }
+                h.go_down()
+            }
+        }
+    }
+    let watch = Watch { id: h.next_id }
+    h.next_id += 1
+    h.watches.push(Watched { watch, target, subscription, known: std.VecDeque.new(), start, has_start, fetched_slot: 0, fetched_state: [0; 32] })
+    watch
+}
+
+/// The next thing the open stream tells, without repeats. A stream that ends is let go of, and that
+/// is no failure.
+priv fn HealingStream.listen(mut h: HealingStream, until: u64) -> Option<Healed> needs { Sockets } fails { HealingError } {
+    while !h.is_down() {
+        match try h.stream[0].next(until) {
+            .Ok(.Some(event)) => {
+                if h.take(move event) is .Some(x) { return .Some(x) }
+            }
+            .Ok(.None) => return .None
+            .Err(error) => {
+                if h.stream[0].is_open() { fail .Stream { error } }
+                h.go_down()
+            }
+        }
+    }
+    .None
+}
+
+/// Takes in one thing that has already come. False if there is none.
+priv fn HealingStream.has_heard(mut h: HealingStream) -> bool needs { Sockets } fails { HealingError } {
+    let .Some(x) = h.listen(0)? else { return false }
+    h.hold(move x)
+    true
+}
+
+// ---- events ----
+
+priv fn HealingStream.can_hold(h: HealingStream) -> bool {
+    h.held.len() + h.tasks.len() < MOST_HELD + h.healing.most_to_fetch && h.held_bytes < h.options.max_message_bytes
+}
+
+priv fn HealingStream.hold(mut h: HealingStream, move x: Healed) {
+    h.held_bytes = h.held_bytes.saturating_add(size_of(x))
+    h.held.push_back(move x)
+}
+
+/// Whether this is about an account, from before it was fetched.
+priv fn HealingStream.is_old_news(h: HealingStream, x: Healed) -> bool {
+    let .Event { watch, slot, what: .Account(a), fetched: false } = x else { return false }
+    for w in h.watches {
+        if w.watch == watch { return slot < w.fetched_slot || (slot == w.fetched_slot && state_of(a) == w.fetched_state) }
+    }
+    false
+}
+
+/// About how much memory something takes.
+priv fn size_of(x: Healed) -> u64 {
+    let .Event { what, .. } = x else { return 200 }
+    match what {
+        .Account(a) => 200 + a.data.len()
+        .Logs(t) => {
+            let all: u64 = 200
+            for line in t.lines { all += 24 + line.len() }
+            all
+        }
+        _ => 200
+    }
+}
+
+/// An event as the caller gets it, or `.None` if it is a repeat or no longer wanted.
+priv fn HealingStream.take(mut h: HealingStream, move event: Event) -> Option<Healed> {
+    let Event { subscription, slot, what } = move event
+    let i = h.watches.find_index { w => w.subscription == .Some(subscription) }?
+    let watch = h.watches[i].watch
+    match what {
+        .Logs(t) => {
+            if is_known(h.watches[i].known, t.signature) { return .None }
+            h.remember(i, Mark { signature: t.signature, slot })
+        }
+        .Signature { .. } => h.forget_watch(watch)
+        .Account(_) | .Slot { .. } => ()
+    }
+    .Some(.Event { watch, slot, what, fetched: false })
+}
+
+priv fn HealingStream.remember(mut h: HealingStream, i: u64, mark: Mark) {
+    h.watches[i].known.push_back(mark)
+    while h.watches[i].known.len() > REMEMBERED + h.healing.most_to_fetch {
+        // the newest one that is forgotten is now the place to look from
+        if h.watches[i].known.pop_front() is .Some(old) {
+            h.watches[i].start = .Some(old)
+            h.watches[i].has_start = true
+        }
+    }
+}
+
+priv fn state_of(a: Account) -> [u8; 32] {
+    let all: Vec<u8> = []
+    all.push_u64_le(a.lamports)
+    all.push_bytes(a.owner.bytes)
+    all.push(if a.executable { 1 } else { 0 })
+    all.push_bytes(a.data)
+    std.crypto.sha256(all)
+}
+
+/// Drops a watch and everything still to be told about it.
+priv fn HealingStream.forget_watch(mut h: HealingStream, watch: Watch) {
+    h.watches.retain { w => w.watch != watch }
+    h.drop_tasks(watch)
+    drop_from(mut h.ready, watch)
+    drop_from(mut h.held, watch)
+}
+
+priv fn drop_from(mut list: std.VecDeque<Healed>, watch: Watch) {
+    let left: std.VecDeque<Healed> = std.VecDeque.new()
+    while list.pop_front() is .Some(x) {
+        if !is_about(x, watch) { left.push_back(move x) }
+    }
+    list = left
+}
+
+priv fn is_about(x: Healed, watch: Watch) -> bool {
+    match x {
+        .Event { watch: w, .. } | .Gap { watch: w, .. } => w == watch
+        .Reconnected { .. } => false
+    }
+}
+
+priv fn HealingStream.drop_tasks(mut h: HealingStream, watch: Watch) {
+    let left: std.VecDeque<Task> = std.VecDeque.new()
+    while h.tasks.pop_front() is .Some(t) {
+        let its = match t {
+            .Recover { watch: w } | .Fetch { watch: w, .. } => w == watch
+            .Give { what } => is_about(what, watch)
+        }
+        if !its { left.push_back(move t) }
+    }
+    h.tasks = left
+    h.task_tries = 0
+    h.task_at = 0
+}
+
+// ---- what was missed ----
+
+/// Does the first task. If it fails it stays first and is tried again later, or is given up with a
+/// `.Gap`.
+priv fn HealingStream.do_task(mut h: HealingStream) needs { Healers } {
+    let task = h.tasks.pop_front() ?? return
+    let watch = match task {
+        .Recover { watch: w } | .Fetch { watch: w, .. } => w
+        .Give { what } => {
+            h.held_bytes -= std.num.min(size_of(what), h.held_bytes)
+            if !h.is_old_news(what) { h.ready.push_back(what.clone()) }
+            return
+        }
+    }
+    let .Some(i) = h.watches.find_index { w => w.watch == watch } else { return }
+    let done: Result<bool, Error> = match task {
+        .Recover { .. } => try h.recover(i)
+        .Fetch { signature, slot, .. } => try h.fetch(watch, signature, slot)
+        .Give { .. } => .Ok(true)
+    }
+    let reason = match done {
+        .Ok(true) => {
+            h.task_tries = 0
+            h.task_at = 0
+            return
+        }
+        .Ok(false) => ""
+        .Err(e) => "$e"
+    }
+    h.task_tries += 1
+    // one that the server does not have right after it listed it is not worth a long wait
+    let most = if reason.is_empty() { std.num.min(h.healing.most_tries, 4) } else { h.healing.most_tries }
+    if h.task_tries < most {
+        h.task_at = std.sys.Clock.now().saturating_add(h.wait_ns(h.task_tries - 1))
+        h.tasks.push_front(move task)
+        return
+    }
+    h.task_tries = 0
+    h.task_at = 0
+    if task is .Fetch { signature, .. } && reason.is_empty() {
+        h.ready.push_back(.Gap { watch, why: .Missing { signature } })
+        return
+    }
+    // the server answers nothing now, so the rest for this watch would fare no better
+    h.drop_tasks(watch)
+    h.ready.push_back(.Gap { watch, why: .Unavailable { reason } })
+}
+
+/// Finds out what a watch missed. False if the server does not know yet.
+priv fn HealingStream.recover(mut h: HealingStream, i: u64) -> bool needs { Healers } fails { Error } {
+    let watch = h.watches[i].watch
+    match h.watches[i].target {
+        .Slots => h.ready.push_back(.Gap { watch, why: .NotKept })
+        .Account { address } => {
+            let (slot, account) = h.endpoint.account_now(address)?
+            h.watches[i].fetched_slot = slot
+            h.watches[i].fetched_state = state_of(account)
+            h.ready.push_back(.Event { watch, slot, what: .Account(account), fetched: true })
+            h.ready.push_back(.Gap { watch, why: .OnlyNewest })
+        }
+        .Signature { signature, reaches } => {
+            // it is followed again already, so if it is not settled yet the event will come
+            let .Some(s) = h.endpoint.signature_status(signature)? else { return true }
+            if level(s.reached) < level(reaches) { return true }
+            h.forget_watch(watch)
+            h.ready.push_back(.Event { watch, slot: s.slot, what: .Signature { failed: s.failed }, fetched: true })
+        }
+        .Logs { address } => {
+            let .Some(from) = h.watches[i].look_from() else {
+                h.ready.push_back(.Gap { watch, why: .Unavailable { reason: "nothing had come before the drop to go on from" } })
+                return true
+            }
+            // drops can follow each other faster than the fetching goes
+            let room = (2 * MOST_HELD).saturating_sub(h.tasks.len())
+            let missed = missed_since(h.endpoint, address, from.after, from.oldest, h.watches[i].known, std.num.min(h.healing.most_to_fetch, room))?
+            if !missed.whole { h.ready.push_back(.Gap { watch, why: .TooMany }) }
+            for s in missed.list {
+                // from here on a live event about it is a repeat
+                h.remember(i, Mark { signature: s.signature, slot: s.slot })
+                h.tasks.push_back(.Fetch { watch, signature: s.signature, slot: s.slot })
+            }
+        }
+    }
+    true
+}
+
+priv fn level(c: Commitment) -> u64 {
+    match c {
+        .Processed => 0
+        .Confirmed => 1
+        .Finalized => 2
+    }
+}
+
+/// Where to look for missed transactions from.
+priv struct LookFrom {
+    after: Option<solana.Signature>
+    oldest: u64
+}
+
+/// It is a while before the newest one, because they are not always told in order. `.None` if there
+/// is nothing to go by.
+priv fn Watched.look_from(w: Watched) -> Option<LookFrom> {
+    if w.known.is_empty() && !w.has_start { return .None }
+    let newest: u64 = 0
+    let oldest: u64 = std.u64.MAX
+    for i in 0..w.known.len() {
+        if w.known.get(i) is .Some(m) {
+            newest = std.num.max(newest, m.slot)
+            oldest = std.num.min(oldest, m.slot)
+        }
+    }
+    let i = w.known.len()
+    while i > 0 {
+        i -= 1
+        if w.known.get(i) is .Some(m) && m.slot.saturating_add(LOOK_BACK) <= newest { return .Some(LookFrom { after: .Some(m.signature), oldest: m.slot }) }
+    }
+    if w.start is .Some(m) { return .Some(LookFrom { after: .Some(m.signature), oldest: m.slot }) }
+    // an address without a history, or one that could not be asked about when the watch began. Then
+    // what came first need not have been the first, so this can reach back to before that.
+    .Some(LookFrom { after: .None, oldest: if w.has_start { 0 } else { oldest.saturating_sub(LOOK_BACK) } })
+}
+
+/// Fetches one missed transaction. False if the server does not have it.
+priv fn HealingStream.fetch(mut h: HealingStream, watch: Watch, signature: solana.Signature, slot: u64) -> bool needs { Healers } fails { Error } {
+    let .Some(t) = h.endpoint.transaction(signature)? else { return false }
+    if t.transaction.id() != .Some(signature) { fail .BadReply("another transaction than the one asked for") }
+    let what = Update.Logs(TransactionLogs { signature, failed: t.failed, lines: t.logs })
+    h.ready.push_back(.Event { watch, slot, what, fetched: true })
+    true
+}
+
+/// An account and the slot it was read at. One that does not exist has no lamports and no data, as
+/// in a stream's events.
+priv fn Endpoint.account_now(e: Endpoint, address: solana.Pubkey) -> (u64, Account) needs { http.Client } fails { Error } {
+    let body = call_server(e, "getAccountInfo", "[\"$address\",{\"encoding\":\"base64\",\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
+    read_account_now(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_account_now(body: [u8]) -> (u64, Account) fails { Error, std.json.Bad } {
+    let result = result_of(body)?
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let none = Account { lamports: 0, owner: solana.ids.SYSTEM, data: [], executable: false }
+    (slot, as_account(result.field("value")?)? ?? none)
+}

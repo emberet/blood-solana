@@ -10,6 +10,17 @@ priv struct Parcel { at: u64, bytes: Vec<u8> }
 priv struct FakeState {
     now: u64 = 1_000
     dialed: Vec<str> = []
+    /// When each connection was asked for.
+    dialed_at: Vec<u64> = []
+    /// How many of the next connections to refuse.
+    refuses: u64 = 0
+    /// Messages for whoever follows something at the time, each with its time. A new connection gets
+    /// only the ones that are still to come.
+    feed: Vec<(u64, str)> = []
+    /// How long each new connection lasts, in nanoseconds, oldest first. After these they last.
+    lasts: Vec<u64> = []
+    lasts_at: u64 = 0
+    drop_at: u64 = 0xFFFF_FFFF_FFFF_FFFF
     /// What the client sent that is not yet a whole request or frame.
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     upgraded: bool = false
@@ -92,6 +103,42 @@ priv fn counts() -> (u64, u64, u64) needs { Fake } {
     out
 }
 
+/// A new connection, which knows nothing of the one before. False if it is refused.
+priv fn FakeState.dial(mut s: FakeState, address: str) -> bool {
+    s.dialed.push(address.clone())
+    s.dialed_at.push(s.now)
+    if s.refuses > 0 {
+        s.refuses -= 1
+        return false
+    }
+    s.inbox = std.bytes.Bytes.new()
+    s.upgraded = false
+    s.parcels = []
+    s.parcel_at = 0
+    s.hangs_up = false
+    s.drop_at = std.u64.MAX
+    if s.lasts_at < s.lasts.len() {
+        s.drop_at = s.now + s.lasts[s.lasts_at]
+        s.lasts_at += 1
+    }
+    true
+}
+
+/// Drops the connection this many milliseconds from now, once what came before is read.
+priv fn drop_in(ms: u64) needs { Fake } { later(ms, []) }
+
+/// Refuses the next connections.
+priv fn refuse(count: u64) needs { Fake } { Fake.change { s => s.refuses = count } }
+
+/// When each connection was asked for, in milliseconds after the first one.
+priv fn dial_times() -> Vec<u64> needs { Fake } {
+    let out: Vec<u64> = []
+    Fake.change { s =>
+        for t in s.dialed_at { out.push((t - s.dialed_at[0]) / 1_000_000) }
+    }
+    out
+}
+
 /// Reads what the client sent, and queues what a server would answer.
 priv fn FakeState.answer(mut s: FakeState) {
     if !s.upgraded {
@@ -119,6 +166,11 @@ priv fn FakeState.answer(mut s: FakeState) {
                 s.planned_at += 1
                 s.send(move next)
             }
+            for i in 0..s.feed.len() {
+                let (at, message) = s.feed[i]
+                if at >= s.now && at < s.drop_at { s.parcels.push(Parcel { at, bytes: text_frame(message) }) }
+            }
+            if s.drop_at != std.u64.MAX { s.parcels.push(Parcel { at: s.drop_at, bytes: [] }) }
         } else if got.opcode == http.WS_OPCODE_PING {
             s.pings += 1
             if s.answers_pings { s.send(frame(http.WS_OPCODE_PONG, got.payload)) }
@@ -177,7 +229,7 @@ priv layer FakeClock: std.sys.Clock needs { Fake } {
     }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
-    fn sleep(_d: std.time.Duration) {}
+    fn sleep(d: std.time.Duration) { Fake.change { s => s.now += std.num.max(d.ns, 0).to_u64() } }
 }
 
 priv layer FakePoll: std.sys.Poll needs { Fake } {
@@ -199,11 +251,15 @@ priv fn unused() -> std.sys.IoError { std.sys.io(.Invalid, "a stream does not do
 
 priv layer FakeNet: std.sys.Net needs { Fake } {
     fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        Fake.change { s => s.dialed.push(addr.text()) }
+        let taken = false
+        Fake.change { s => taken = s.dial(addr.text()) }
+        if !taken { fail std.sys.io(.Other(61), "refused") }
         std.os.from_raw(1_000_000)
     }
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
-        Fake.change { s => s.dialed.push(addr.text()) }
+        let taken = false
+        Fake.change { s => taken = s.dial(addr.text()) }
+        if !taken { fail std.sys.io(.Other(61), "refused") }
         .Connected(std.os.from_raw(1_000_000))
     }
     fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
