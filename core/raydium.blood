@@ -1,0 +1,165 @@
+/// Raydium's own records of a trade, from its four trading programs.
+///
+/// The layouts are from github.com/raydium-io/raydium-idl, and for AMM v4 from `log.rs` in
+/// github.com/raydium-io/raydium-amm. Only trust a record that Raydium's program wrote:
+/// `solana.Receipt.trades` checks that.
+namespace solana.raydium
+
+/// The first 8 bytes of SHA-256("event:SwapEvent"). CPMM and CLMM both use this name, for
+/// different contents, so which program wrote it decides what it is.
+pub const SWAP_EVENT_TAG: [u8; 8] = [64, 198, 205, 232, 38, 8, 113, 226]
+
+/// What AMM v4 logs. It does not name the pool, the user or the tokens.
+@derive(Copy, Eq)
+pub struct AmmSwap {
+    pub amount_in: u64
+    pub amount_out: u64
+    /// Whether the pool's first token, the coin, went in.
+    pub coin_in: bool
+}
+
+/// Reads one line of a transaction's log, `Program log: ray_log: <base64>`.
+pub fn AmmSwap.from_log(line: str) -> Option<AmmSwap> {
+    let prefix = "Program log: ray_log: "
+    if !line.starts_with(prefix) { return .None }
+    let data = try std.enc.base64_decode_vec(std.bytes.of_str(line[prefix.len()..line.len()]), .Standard)
+    match data {
+        .Ok(bytes) => AmmSwap.parse(bytes)
+        .Err(_) => .None
+    }
+}
+
+/// Reads the bytes of such a line. `.None` for deposits, withdrawals and new pools.
+pub fn AmmSwap.parse(data: [u8]) -> Option<AmmSwap> {
+    let r = std.bytes.Reader.new(data)
+    let kind = r.u8()?
+    if kind != 3 && kind != 4 { return .None }
+    let first = r.u64_le()?
+    let second = r.u64_le()?
+    let coin_in = match r.u64_le()? {
+        1 => false
+        2 => true
+        _ => return .None
+    }
+    r.skip(8 * 3)? // what the user and the pool had
+    let result = r.u64_le()?
+    // 3 is a swap of an exact amount in, and 4 of an exact amount out
+    let (amount_in, amount_out) = if kind == 3 { (first, result) } else { (result, second) }
+    .Some(AmmSwap { amount_in, amount_out, coin_in })
+}
+
+/// A swap in a CPMM pool.
+@derive(Eq)
+pub struct CpmmSwap {
+    pub pool: solana.Pubkey
+    pub input_mint: solana.Pubkey
+    pub output_mint: solana.Pubkey
+    /// What reached the pool, after the input token's own transfer fee.
+    pub amount_in: u64
+    /// What left the pool, before the output token's own transfer fee.
+    pub amount_out: u64
+    pub input_transfer_fee: u64
+    pub output_transfer_fee: u64
+    /// For the pool and Raydium together, in the input token.
+    pub trade_fee: u64
+    pub creator_fee: u64
+    /// Whether `creator_fee` is in the input token.
+    pub creator_fee_on_input: bool
+}
+
+/// Reads CPMM's record from log data. `.None` for records from before it named the tokens.
+pub fn CpmmSwap.parse(data: [u8]) -> Option<CpmmSwap> {
+    let r = std.bytes.Reader.new(data)
+    if !std.slice.eq(r.take(8)?, SWAP_EVENT_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(8 * 2)?
+    let amount_in = r.u64_le()?
+    let amount_out = r.u64_le()?
+    let input_transfer_fee = r.u64_le()?
+    let output_transfer_fee = r.u64_le()?
+    r.skip(1)?
+    let input_mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let output_mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let trade_fee = r.u64_le()?
+    let creator_fee = r.u64_le()?
+    let creator_fee_on_input = flag(r.u8()?)?
+    .Some(CpmmSwap { pool, input_mint, output_mint, amount_in, amount_out, input_transfer_fee, output_transfer_fee, trade_fee, creator_fee, creator_fee_on_input })
+}
+
+/// A swap in a CLMM pool. Token 0 and token 1 are the pool's two tokens, in its own order.
+@derive(Eq)
+pub struct ClmmSwap {
+    pub pool: solana.Pubkey
+    pub sender: solana.Pubkey
+    pub token_account_0: solana.Pubkey
+    pub token_account_1: solana.Pubkey
+    pub amount_0: u64
+    pub transfer_fee_0: u64
+    pub amount_1: u64
+    pub transfer_fee_1: u64
+    /// Whether token 0 went in.
+    pub zero_for_one: bool
+}
+
+/// Reads CLMM's record from log data.
+pub fn ClmmSwap.parse(data: [u8]) -> Option<ClmmSwap> {
+    let r = std.bytes.Reader.new(data)
+    if !std.slice.eq(r.take(8)?, SWAP_EVENT_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    let sender = solana.Pubkey.from_slice(r.take(32)?)?
+    let token_account_0 = solana.Pubkey.from_slice(r.take(32)?)?
+    let token_account_1 = solana.Pubkey.from_slice(r.take(32)?)?
+    let amount_0 = r.u64_le()?
+    let transfer_fee_0 = r.u64_le()?
+    let amount_1 = r.u64_le()?
+    let transfer_fee_1 = r.u64_le()?
+    let zero_for_one = flag(r.u8()?)?
+    // CPMM's record has the same tag but is shorter than this: price, liquidity and tick follow
+    r.skip(16 + 16 + 4)?
+    .Some(ClmmSwap { pool, sender, token_account_0, token_account_1, amount_0, transfer_fee_0, amount_1, transfer_fee_1, zero_for_one })
+}
+
+/// A buy or a sell on LaunchLab. The base token is the new coin.
+@derive(Eq)
+pub struct LaunchTrade {
+    pub pool: solana.Pubkey
+    pub is_buy: bool
+    pub amount_in: u64
+    pub amount_out: u64
+    /// Fees are in the quote token.
+    pub protocol_fee: u64
+    /// For the app that launched the coin.
+    pub platform_fee: u64
+    pub creator_fee: u64
+    /// For whoever sent the trade, if the instruction asked for a share.
+    pub share_fee: u64
+}
+
+/// Reads LaunchLab's record from log data or from instruction data. Its tag is the same as that of
+/// pump.fun's `TradeEvent`.
+pub fn LaunchTrade.parse(data: [u8]) -> Option<LaunchTrade> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, solana.pump.EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, solana.pump.TRADE_EVENT_TAG) { return .None }
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(8 * 7)?
+    let amount_in = r.u64_le()?
+    let amount_out = r.u64_le()?
+    let protocol_fee = r.u64_le()?
+    let platform_fee = r.u64_le()?
+    let creator_fee = r.u64_le()?
+    let share_fee = r.u64_le()?
+    let is_buy = !flag(r.u8()?)?
+    r.skip(1 + 1)?
+    .Some(LaunchTrade { pool, is_buy, amount_in, amount_out, protocol_fee, platform_fee, creator_fee, share_fee })
+}
+
+/// A byte that must be 0 or 1.
+priv fn flag(b: u8) -> Option<bool> {
+    match b {
+        0 => .Some(false)
+        1 => .Some(true)
+        _ => .None
+    }
+}

@@ -1,0 +1,79 @@
+/// Jupiter's own records of a route.
+///
+/// The layouts are from the IDL that Jupiter keeps on chain, at
+/// `C88XWfp26heEmDkmfSzeXP7Fd7GQJ2j9dDTUsyiZbUTa`. The copy in github.com/jup-ag/instruction-parser
+/// lacks the `_v2` instructions and `SwapsEvent`. Only trust a record that Jupiter's program wrote:
+/// `solana.Receipt.trades` checks that.
+namespace solana.jupiter
+
+/// The first 8 bytes of SHA-256("event:SwapEvent").
+pub const SWAP_EVENT_TAG: [u8; 8] = [64, 198, 205, 232, 38, 8, 113, 226]
+
+/// The first 8 bytes of SHA-256("event:SwapsEvent").
+pub const SWAPS_EVENT_TAG: [u8; 8] = [152, 47, 78, 235, 192, 96, 110, 106]
+
+/// The first 8 bytes of SHA-256("event:FeeEvent").
+pub const FEE_EVENT_TAG: [u8; 8] = [73, 79, 78, 127, 184, 213, 13, 220]
+
+/// One step of a route.
+@derive(Eq)
+pub struct Hop {
+    /// The program it went through, not the pool.
+    pub program: solana.Pubkey
+    pub input_mint: solana.Pubkey
+    pub input_amount: u64
+    pub output_mint: solana.Pubkey
+    pub output_amount: u64
+}
+
+/// Jupiter's fee for whoever sent the route.
+@derive(Eq)
+pub struct RouteFee { pub account: solana.Pubkey, pub mint: solana.Pubkey, pub amount: u64 }
+
+/// The hops in one record. Older routes have a record for each hop, and newer ones have one for
+/// all. `.None` if it is something else.
+pub fn Hop.parse_all(data: [u8]) -> Option<Vec<Hop>> {
+    let r = std.bytes.Reader.new(data)
+    let tag = event_tag(mut r)?
+    if std.slice.eq(tag, SWAP_EVENT_TAG) {
+        let program = key(mut r)?
+        let input_mint = key(mut r)?
+        let input_amount = r.u64_le()?
+        let output_mint = key(mut r)?
+        let output_amount = r.u64_le()?
+        return .Some([Hop { program, input_mint, input_amount, output_mint, output_amount }])
+    }
+    if !std.slice.eq(tag, SWAPS_EVENT_TAG) { return .None }
+    let count = r.u32_le()?.to_u64()
+    // each one takes 112 bytes, so a false count cannot ask for more memory than was sent
+    if count > r.remaining() / 112 { return .None }
+    let out: Vec<Hop> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let input_mint = key(mut r)?
+        let input_amount = r.u64_le()?
+        let output_mint = key(mut r)?
+        let output_amount = r.u64_le()?
+        let program = key(mut r)?
+        out.push(Hop { program, input_mint, input_amount, output_mint, output_amount })
+    }
+    .Some(out)
+}
+
+/// `.None` if it is something else. The newer `_v2` routes do not send this record.
+pub fn RouteFee.parse(data: [u8]) -> Option<RouteFee> {
+    let r = std.bytes.Reader.new(data)
+    if !std.slice.eq(event_tag(mut r)?, FEE_EVENT_TAG) { return .None }
+    let account = key(mut r)?
+    let mint = key(mut r)?
+    .Some(RouteFee { account, mint, amount: r.u64_le()? })
+}
+
+priv fn event_tag(mut r: std.bytes.Reader) -> Option<[u8; 8]> {
+    let tag = r.take(8)?
+    if std.slice.eq(tag, solana.pump.EVENT_CALL_TAG) { tag = r.take(8)? }
+    let out: [u8; 8] = [0; 8]
+    let _ = std.slice.copy_bytes(mut out, tag)
+    .Some(out)
+}
+
+priv fn key(mut r: std.bytes.Reader) -> Option<solana.Pubkey> { solana.Pubkey.from_slice(r.take(32)?) }

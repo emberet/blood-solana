@@ -49,3 +49,98 @@ pub fn TradeEvent.from_log(line: str) -> Option<TradeEvent> {
         .Err(_) => .None
     }
 }
+
+/// The first 8 bytes of SHA-256("event:PostCompleteBuyEvent").
+pub const AFTER_CURVE_TAG: [u8; 8] = [111, 176, 109, 139, 49, 108, 213, 251]
+
+/// A `TradeEvent` with what pump.fun adds after it: the fees, and the token the coin is priced in.
+/// The layout is from `idl/pump.json` in github.com/pump-fun/pump-public-docs.
+@derive(Eq)
+pub struct CurveTrade {
+    pub event: TradeEvent
+    /// What the coin is priced in. `.None` is SOL.
+    pub quote_mint: Option<solana.Pubkey>
+    /// What went to or came from the curve, before fees. For SOL it is `event.lamports`.
+    pub quote_amount: u64
+    /// Fees come on top of a buy and off a sell, in what the coin is priced in.
+    pub protocol_fee: u64
+    /// Goes to the coin's creator, or is set aside for its holders.
+    pub creator_fee: u64
+    /// Goes back to the user, on coins that have it.
+    pub cashback: u64
+}
+
+/// Reads the same data as `TradeEvent.parse`. `.None` also for events from before pump.fun put the
+/// fees in them.
+pub fn CurveTrade.parse(data: [u8]) -> Option<CurveTrade> {
+    let event = TradeEvent.parse(data)?
+    let r = std.bytes.Reader.new(data)
+    if std.slice.eq(r.take(8)?, EVENT_CALL_TAG) { r.skip(8)? }
+    r.skip(EVENT_BYTES + 8 * 4 + 32 + 8)? // the curve's reserves, and who gets the fee
+    let protocol_fee = r.u64_le()?
+    let quote_amount = event.lamports
+    let trade = CurveTrade { event, quote_mint: .None, quote_amount, protocol_fee, creator_fee: 0, cashback: 0 }
+    // events from before each of these existed end here
+    if r.is_empty() { return .Some(trade) }
+    r.skip(32 + 8)?
+    trade.creator_fee = r.u64_le()?
+    if r.is_empty() { return .Some(trade) }
+    r.skip(1 + 8 * 4)? // volume tracking
+    if r.is_empty() { return .Some(trade) }
+    let name = r.u32_le()?
+    r.skip(name.to_u64())?
+    if r.is_empty() { return .Some(trade) }
+    r.skip(1)?
+    if r.is_empty() { return .Some(trade) }
+    r.skip(8)?
+    trade.cashback = r.u64_le()?
+    if r.is_empty() { return .Some(trade) }
+    r.skip(8 * 2)? // the part of the protocol fee that buys coins back
+    if r.is_empty() { return .Some(trade) }
+    let shareholders = r.u32_le()?
+    r.skip(shareholders.to_u64() * 34)?
+    if r.is_empty() { return .Some(trade) }
+    let mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let amount = r.u64_le()?
+    if mint != solana.ids.SYSTEM {
+        trade.quote_mint = .Some(mint)
+        trade.quote_amount = amount
+    }
+    .Some(trade)
+}
+
+/// The bytes of a `TradeEvent` up to its timestamp.
+priv const EVENT_BYTES: u64 = 32 + 8 + 8 + 1 + 32 + 8
+
+/// The second part of a buy that took the last coins on a curve: what it bought beyond them, at the
+/// price of the PumpSwap pool that opens next. The buyer's total is the `TradeEvent` and this.
+@derive(Eq)
+pub struct AfterCurve {
+    pub user: solana.Pubkey
+    pub mint: solana.Pubkey
+    pub curve: solana.Pubkey
+    pub tokens: u64
+    /// Before fees, in what the coin is priced in.
+    pub quote_amount: u64
+    pub protocol_fee: u64
+    pub creator_fee: u64
+}
+
+/// Reads an event from log data or from instruction data. `.None` if it is something else.
+pub fn AfterCurve.parse(data: [u8]) -> Option<AfterCurve> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, EVENT_CALL_TAG) { tag = r.take(8)? }
+    if !std.slice.eq(tag, AFTER_CURVE_TAG) { return .None }
+    let user = solana.Pubkey.from_slice(r.take(32)?)?
+    let mint = solana.Pubkey.from_slice(r.take(32)?)?
+    let curve = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(32 + 8)?
+    let tokens = r.u64_le()?
+    let quote_amount = r.u64_le()?
+    r.skip(8)?
+    let protocol_fee = r.u64_le()?
+    r.skip(8)?
+    let creator_fee = r.u64_le()?
+    .Some(AfterCurve { user, mint, curve, tokens, quote_amount, protocol_fee, creator_fee })
+}

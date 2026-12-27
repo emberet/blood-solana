@@ -73,8 +73,12 @@ pub fn encode(bytes: [u8]) -> str fails { Error } {
 }
 
 /// Base58 text to bytes.
-pub fn decode(text: str) -> Vec<u8> fails { Error } {
-    if text.len() > MAX_TEXT { fail .TooLong }
+pub fn decode(text: str) -> Vec<u8> fails { Error } { decode_within(text, MAX_TEXT)? }
+
+/// The same, for text of up to `max_text` characters. The work grows with the square of the length,
+/// so keep the limit low for text from outside.
+pub fn decode_within(text: str, max_text: u64) -> Vec<u8> fails { Error } {
+    if text.len() > max_text { fail .TooLong }
     let zeros: u64 = 0
     while zeros < text.len() && text.byte(zeros) == '1' { zeros += 1 }
 

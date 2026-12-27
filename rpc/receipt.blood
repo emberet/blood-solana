@@ -1,0 +1,143 @@
+/// Reading what the chain recorded about a transaction, and the trades in it.
+namespace solana.rpc
+
+/// The longest instruction data to read, as base58 text. Solana allows an instruction that a
+/// program runs 10 KiB, which is a little under this.
+priv const MAX_DATA_TEXT: u64 = 14_100
+
+/// The most instructions to read. Solana allows 64 in a transaction.
+priv const MAX_INNER: u64 = 256
+
+/// Everything the chain recorded about a transaction that landed, or `.None` if the server does not
+/// have it. `solana.Receipt.trades` reads the trades from it.
+pub fn Endpoint.receipt(e: Endpoint, signature: solana.Signature) -> Option<solana.Receipt> needs { http.Client } fails { Error } {
+    let body = call_server(e, "getTransaction", "[\"$signature\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
+    read_receipt(body)?
+}
+
+/// The trades in a transaction, or `.None` if the server does not have it. An empty list means that
+/// it failed, or that this library reads no trade in it.
+pub fn Endpoint.trades(e: Endpoint, signature: solana.Signature) -> Option<Vec<solana.Trade>> needs { http.Client } fails { Error } {
+    let .Some(r) = e.receipt(signature)? else { return .None }
+    .Some(r.trades())
+}
+
+/// Reads a server's whole reply to `getTransaction` with `"encoding": "base64"`, such as a saved
+/// one. `.None` if the server did not have the transaction. It uses no network.
+pub fn read_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error } {
+    parse_receipt(reply) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+/// Solana keeps no history for `.Processed`, so those calls ask for `.Confirmed` instead.
+priv fn settled_name(c: Commitment) -> str { if c is .Processed { "confirmed" } else { commitment_name(c) } }
+
+priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.json.Bad } {
+    let result = result_of(reply)?
+    if result.kind()? is .Null { return .None }
+    let slot = result.field("slot")?.as_u64()?
+    let transaction = solana.Transaction.parse(as_data(result.field("transaction")?)?) catch {
+        _ => fail Error.BadReply("a transaction this library cannot read")
+    }
+    let meta = result.field("meta")?
+    let failed = !(meta.field("err")?.kind()? is .Null)
+    let fee = meta.field("fee")?.as_u64()?
+    let loaded_writable: Vec<solana.Pubkey> = []
+    let loaded_readonly: Vec<solana.Pubkey> = []
+    if present(meta, "loadedAddresses")? is .Some(loaded) {
+        loaded_writable = as_keys(loaded.field("writable")?)?
+        loaded_readonly = as_keys(loaded.field("readonly")?)?
+    }
+    let inner: Vec<solana.InnerInstruction> = []
+    if present(meta, "innerInstructions")? is .Some(found) {
+        let groups = found
+        while groups.next_elem()? is .Some(group) {
+            let under = group.field("index")?.as_u64()?
+            let list = group.field("instructions")?
+            while list.next_elem()? is .Some(c) {
+                if inner.len() == MAX_INNER { fail Error.BadReply("more instructions than a transaction can run") }
+                inner.push(as_inner(c, under)?)
+            }
+        }
+    }
+    let logs: Vec<str> = []
+    if present(meta, "logMessages")? is .Some(found) {
+        let lines = found
+        while lines.next_elem()? is .Some(line) { logs.push(line.as_str()?) }
+    }
+    .Some(solana.Receipt {
+        transaction
+        slot
+        failed
+        fee
+        loaded_writable
+        loaded_readonly
+        inner
+        logs
+        tokens_before: as_balances(meta, "preTokenBalances")?
+        tokens_after: as_balances(meta, "postTokenBalances")?
+        lamports_before: as_numbers(meta.field("preBalances")?)?
+        lamports_after: as_numbers(meta.field("postBalances")?)?
+    })
+}
+
+/// A field that is there and is not null.
+priv fn present(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { c } fails { std.json.Bad } {
+    let .Some(found) = c.opt_field(name)? else { return .None }
+    if found.kind()? is .Null { .None } else { .Some(found) }
+}
+
+priv fn as_keys(c: std.json.Cursor) -> Vec<solana.Pubkey> fails { Error, std.json.Bad } {
+    let out: Vec<solana.Pubkey> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { out.push(as_key(x)?) }
+    out
+}
+
+priv fn as_numbers(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { out.push(x.as_u64()?) }
+    out
+}
+
+/// A number that fits one byte, such as an account's place in a transaction.
+priv fn as_byte(c: std.json.Cursor) -> u8 fails { Error, std.json.Bad } {
+    let n = c.as_u64()?
+    if n > 255 { fail Error.BadReply("$n does not fit one byte") }
+    n.to_u8()
+}
+
+priv fn as_inner(c: std.json.Cursor, under: u64) -> solana.InnerInstruction fails { Error, std.json.Bad } {
+    let program_index = as_byte(c.field("programIdIndex")?)?
+    let accounts: Vec<u8> = []
+    let list = c.field("accounts")?
+    while list.next_elem()? is .Some(x) { accounts.push(as_byte(x)?) }
+    let data = solana.base58.decode_within(c.field("data")?.as_str()?, MAX_DATA_TEXT) catch {
+        _ => fail Error.BadReply("instruction data is not base58, or is too long")
+    }
+    // servers leave the depth out for transactions from before Solana recorded it
+    let depth = if present(c, "stackHeight")? is .Some(h) { h.as_u64()? } else { 0 }
+    solana.InnerInstruction { under, depth, instruction: solana.CompiledInstruction { program_index, accounts, data } }
+}
+
+priv fn as_balances(meta: std.json.Cursor, name: str) -> Vec<solana.TokenBalance> fails { Error, std.json.Bad } {
+    let out: Vec<solana.TokenBalance> = []
+    let .Some(found) = present(meta, name)? else { return out }
+    let list = found
+    while list.next_elem()? is .Some(c) {
+        let held = c.field("uiTokenAmount")?
+        let amount = std.num.parse_u64(held.field("amount")?.as_str()?) catch { _ => fail Error.BadReply("a token amount is not a whole number") }
+        let owner: Option<solana.Pubkey> = if present(c, "owner")? is .Some(o) { .Some(as_key(o)?) } else { .None }
+        out.push(solana.TokenBalance {
+            account: as_byte(c.field("accountIndex")?)?.to_u64()
+            mint: as_key(c.field("mint")?)?
+            owner
+            amount
+            decimals: as_byte(held.field("decimals")?)?
+        })
+    }
+    out
+}

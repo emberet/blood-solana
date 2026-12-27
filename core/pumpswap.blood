@@ -1,0 +1,74 @@
+/// PumpSwap's own records of a trade in one of its pools.
+///
+/// The layouts are from `idl/pump_amm.json` in github.com/pump-fun/pump-public-docs. The program
+/// sends each record to itself as an instruction, and logs it too. Only trust one that PumpSwap's
+/// program wrote: `solana.Receipt.trades` checks that.
+namespace solana.pumpswap
+
+/// The first 8 bytes of SHA-256("event:BuyEvent").
+pub const BUY_EVENT_TAG: [u8; 8] = [103, 244, 82, 31, 44, 245, 119, 119]
+
+/// The first 8 bytes of SHA-256("event:SellEvent").
+pub const SELL_EVENT_TAG: [u8; 8] = [62, 47, 55, 10, 165, 3, 220, 42]
+
+/// A buy or a sell. The base token is the coin, and the quote token is what it is priced in, which
+/// is usually wrapped SOL.
+@derive(Eq)
+pub struct PoolTrade {
+    pub is_buy: bool
+    pub pool: solana.Pubkey
+    pub user: solana.Pubkey
+    /// The coin, in its smallest unit.
+    pub base_amount: u64
+    /// The trade before fees or after them, depending on the instruction. For what the user paid or
+    /// got, use `solana.Receipt.trades`.
+    pub quote_amount: u64
+    /// Fees are in the quote token.
+    pub pool_fee: u64
+    pub protocol_fee: u64
+    /// Goes to the coin's creator, or is set aside for its holders.
+    pub creator_fee: u64
+    /// Goes back to the user, on coins that have it.
+    pub cashback: u64
+    /// Unix time in seconds.
+    pub timestamp: i64
+}
+
+/// Reads a record from log data or from instruction data. `.None` if it is something else. Fields
+/// that PumpSwap adds at the end later are ignored.
+pub fn PoolTrade.parse(data: [u8]) -> Option<PoolTrade> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.take(8)?
+    if std.slice.eq(tag, solana.pump.EVENT_CALL_TAG) { tag = r.take(8)? }
+    let is_buy = std.slice.eq(tag, BUY_EVENT_TAG)
+    if !is_buy && !std.slice.eq(tag, SELL_EVENT_TAG) { return .None }
+    let timestamp = r.i64_le()?
+    let base_amount = r.u64_le()?
+    r.skip(8 * 5)? // the user's limit, and what the user and the pool had
+    let quote_amount = r.u64_le()?
+    r.skip(8)?
+    let pool_fee = r.u64_le()?
+    r.skip(8)?
+    let protocol_fee = r.u64_le()?
+    r.skip(8 * 2)?
+    let pool = solana.Pubkey.from_slice(r.take(32)?)?
+    let user = solana.Pubkey.from_slice(r.take(32)?)?
+    r.skip(32 * 4)? // the token accounts and who gets the protocol fee
+    let trade = PoolTrade { is_buy, pool, user, base_amount, quote_amount, pool_fee, protocol_fee, creator_fee: 0, cashback: 0, timestamp }
+    // records from before each of these existed end here
+    if r.is_empty() { return .Some(trade) }
+    r.skip(32 + 8)?
+    trade.creator_fee = r.u64_le()?
+    if r.is_empty() { return .Some(trade) }
+    if is_buy {
+        r.skip(1 + 8 * 4)? // volume tracking
+        if r.is_empty() { return .Some(trade) }
+        r.skip(8)?
+        let name = r.u32_le()?
+        r.skip(name.to_u64())?
+        if r.is_empty() { return .Some(trade) }
+    }
+    r.skip(8)?
+    trade.cashback = r.u64_le()?
+    .Some(trade)
+}

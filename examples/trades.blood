@@ -1,0 +1,88 @@
+/// Prints the trades in transactions that landed, one a line. It only reads.
+///
+///     blood run examples.trades.main -- SIGNATURE [SIGNATURE ...]
+///
+/// With `--saved`, it reads server replies from files instead, one on each line, and uses no
+/// network:
+///
+///     blood run examples.trades.main -- --saved testdata/trades/*.jsonl
+namespace examples.trades
+
+priv fn kind_name(k: solana.FeeKind) -> str {
+    match k {
+        .Pool => "pool"
+        .Protocol => "protocol"
+        .Creator => "creator"
+        .Cashback => "cashback"
+        .Platform => "platform"
+        .Token => "token"
+    }
+}
+
+/// Signature, venue, pool, trader, what went in and came out with their mints, and fees, with tabs
+/// between. Amounts are in each token's smallest unit.
+pub fn line(t: solana.Trade) -> str {
+    let pool = if t.pool is .Some(p) { "$p" } else { "-" }
+    let fees: Vec<str> = []
+    for f in t.fees { fees.push("${kind_name(f.kind)}:${f.mint}:${f.amount}") }
+    let all = if fees.is_empty() { "-" } else { std.text.join(fees, ",") }
+    "${t.signature}\t${t.slot}\t${t.venue}\t$pool\t${t.trader}\t${t.token_in}\t${t.amount_in}\t${t.token_out}\t${t.amount_out}\t$all\n"
+}
+
+test "trades: a trade is one line" {
+    let t = solana.Trade {
+        venue: .Jupiter, pool: .None, trader: solana.ids.SYSTEM
+        token_in: solana.ids.WRAPPED_SOL, token_out: solana.ids.USDC, amount_in: 5, amount_out: 7
+        fees: [solana.TradeFee { kind: .Platform, mint: solana.ids.USDC, amount: 1 }]
+        slot: 9, signature: solana.Signature { bytes: [0; 64] }
+    }
+    assert line(t).ends_with("\t9\tJupiter\t-\t11111111111111111111111111111111\tSo11111111111111111111111111111111111111112\t5\tEPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v\t7\tplatform:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v:1\n")
+}
+
+/// Something to tell the person who ran this.
+priv struct Problem { text: str }
+
+priv fn saved(path: str) -> Vec<solana.Trade> needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
+    let out: Vec<solana.Trade> = []
+    for reply in std.text.split_views(text, "\n") {
+        if reply.is_empty() { continue }
+        let found = solana.rpc.read_receipt(std.bytes.of_str(reply)) catch { e => fail Problem { text: "$path: $e" } }
+        if found is .Some(r) {
+            for t in move r.trades() { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn landed(text: str) -> Vec<solana.Trade> needs { http.Client } fails { Problem } {
+    let signature = solana.Signature.parse(text) catch { _ => fail Problem { text: "$text: not a signature" } }
+    let found = solana.rpc.Endpoint.new(solana.rpc.MAINNET).trades(signature) catch { e => fail Problem { text: "$text: $e" } }
+    if found is .Some(trades) { trades } else { fail Problem { text: "$text: the server does not have it" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let from_files = args.len() > 0 && args[0] == "--saved"
+    let first: u64 = if from_files { 1 } else { 0 }
+    if args.len() == first {
+        std.sys.Stdio.eprintln("usage: trades SIGNATURE... or trades --saved FILE...")
+        return 2
+    }
+    try {
+        for i in first..args.len() {
+            let trades = provide { solana.rpc.Host } { if from_files { saved(args[i])? } else { landed(args[i])? } }
+            for t in trades { std.sys.Stdio.write_out(line(t))? }
+        }
+        0
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("cannot write: ${std.sys.IoError { path, kind }}")
+            1
+        }
+    }
+}

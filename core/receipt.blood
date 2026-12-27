@@ -1,0 +1,354 @@
+/// What the chain recorded about a transaction that landed: what it asked for, every instruction
+/// that ran, and what each account had before and after.
+///
+/// `solana.rpc.Endpoint.receipt` fetches one. Nothing here uses the network.
+namespace solana
+
+/// An instruction that another one ran.
+@derive(Eq)
+pub struct InnerInstruction {
+    /// Which of the message's instructions it ran under, from 0.
+    pub under: u64
+    /// 2 for one that the message's own instruction ran, 3 for one that that one ran, and so on. 0 if the
+    /// server does not know, as for transactions of a few years ago. `Receipt.trades` is empty then.
+    pub depth: u64
+    pub instruction: CompiledInstruction
+}
+
+/// What a token account held before or after. An account that did not exist then is not listed.
+@derive(Eq)
+pub struct TokenBalance {
+    /// The account's place in `Receipt.key`.
+    pub account: u64
+    pub mint: Pubkey
+    /// The wallet or program that controls the account, when the server knows it.
+    pub owner: Option<Pubkey>
+    /// In the token's smallest unit.
+    pub amount: u64
+    pub decimals: u8
+}
+
+@derive(Eq)
+pub struct Receipt {
+    pub transaction: Transaction
+    pub slot: u64
+    /// It landed and paid its fee, but its instructions were undone.
+    pub failed: bool
+    /// In lamports.
+    pub fee: u64
+    /// Addresses from lookup tables. They follow the message's own, writable ones first.
+    pub loaded_writable: Vec<Pubkey>
+    pub loaded_readonly: Vec<Pubkey>
+    /// In the order they ran.
+    pub inner: Vec<InnerInstruction>
+    pub logs: Vec<str>
+    pub tokens_before: Vec<TokenBalance>
+    pub tokens_after: Vec<TokenBalance>
+    /// Lamports of each account, in the order of `Receipt.key`.
+    pub lamports_before: Vec<u64>
+    pub lamports_after: Vec<u64>
+}
+
+/// Account number `i`, counting the addresses from lookup tables.
+pub fn Receipt.key(r: Receipt, i: u64) -> Option<Pubkey> {
+    let own = r.transaction.message.keys.len()
+    if i < own { return r.transaction.message.keys.get_cloned(i) }
+    let writable = r.loaded_writable.len()
+    if i - own < writable { return r.loaded_writable.get_cloned(i - own) }
+    r.loaded_readonly.get_cloned(i - own - writable)
+}
+
+/// The most instructions to look at. Solana allows 64 in a transaction, so more is not a real one.
+priv const MAX_STEPS: u64 = 256
+
+/// The same with each part of a batch counted as an instruction.
+priv const MAX_PARTS: u64 = 1_024
+
+/// One instruction that ran, with its program. `accounts` are places in `Receipt.key`.
+priv struct Step {
+    depth: u64
+    program: Pubkey
+    accounts: [u8]
+    data: [u8]
+    /// A part of a batch, which writes no line of its own in the logs.
+    in_batch: bool
+}
+
+/// Every instruction in the order it started. `.None` if the parts do not fit together.
+priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
+    let own = r.transaction.message.instructions
+    if own.len() + r.inner.len() > MAX_STEPS { return .None }
+    let out: Vec<Step> = []
+    let next: u64 = 0
+    for i in 0..own.len() {
+        add_step(mut out, 1, r.key(own[i].program_index.to_u64())?, own[i].accounts, own[i].data)?
+        let above: u64 = 1
+        while next < r.inner.len() && r.inner[next].under == i {
+            let x = r.inner[next]
+            // each one runs under the one before it or beside something above
+            if x.depth < 2 || x.depth > above + 1 { return .None }
+            above = x.depth
+            add_step(mut out, x.depth, r.key(x.instruction.program_index.to_u64())?, x.instruction.accounts, x.instruction.data)?
+            next += 1
+        }
+    }
+    if next == r.inner.len() { .Some(out) } else { .None }
+}
+
+/// Adds a step. Both token programs can run a batch of their instructions as one, number 255, and
+/// its parts are added under it. Each part has two bytes, the number of accounts and the length of
+/// the data, and then the data. `.None` if a batch does not add up.
+priv fn add_step(mut out: Vec<Step>, depth: u64, program: Pubkey, accounts: [u8], data: [u8]) -> Option<()> {
+    out.push(Step { depth, program, accounts, data, in_batch: false })
+    let is_token = program == ids.TOKEN || program == ids.TOKEN_2022
+    if !is_token || data.is_empty() || data[0] != 255 { return .Some(()) }
+    let at: u64 = 1
+    let from: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 2 { return .None }
+        let count = data[at].to_u64()
+        let length = data[at + 1].to_u64()
+        at += 2
+        if length > data.len() - at || count > accounts.len() - from || out.len() >= MAX_PARTS { return .None }
+        out.push(Step { depth: depth + 1, program, accounts: accounts[from..from + count], data: data[at..at + length], in_batch: true })
+        at += length
+        from += count
+    }
+    .Some(())
+}
+
+/// The end of what ran under step `at`.
+priv fn end_of(steps: [Step], at: u64) -> u64 {
+    let end = at + 1
+    while end < steps.len() && steps[end].depth > steps[at].depth { end += 1 }
+    end
+}
+
+/// The mint of a token account, if it is listed. `.None` also if it is listed with two.
+priv fn Receipt.mint_of(r: Receipt, account: u64) -> Option<Pubkey> {
+    let found: Option<Pubkey> = .None
+    for b in r.tokens_before {
+        if b.account == account { found = .Some(b.mint) }
+    }
+    for b in r.tokens_after {
+        if b.account == account {
+            if found is .Some(before) && before != b.mint { return .None }
+            found = .Some(b.mint)
+        }
+    }
+    found
+}
+
+/// What a token account held, which is nothing if it is not listed.
+priv fn held(balances: [TokenBalance], account: u64) -> u64 {
+    for b in balances {
+        if b.account == account { return b.amount }
+    }
+    0
+}
+
+/// Tokens that an instruction moved, made or burned, or plain SOL that it wrapped or unwrapped.
+priv struct Move {
+    /// `.None` for tokens that did not exist before.
+    source: Option<u64>
+    /// `.None` for tokens that no longer exist.
+    dest: Option<u64>
+    /// `.None` if all of `source` moved, because the instruction does not say how much that was.
+    amount: Option<u64>
+    mint: Option<u64>
+    is_sol: bool
+    /// Whether the token itself may have kept part of it, without the instruction saying so.
+    may_be_taxed: bool
+}
+
+/// The move that step `i` made, if its program is one of the two token programs.
+priv fn move_in(steps: [Step], i: u64) -> Option<Move> {
+    let step = steps[i]
+    let extended = step.program == ids.TOKEN_2022
+    if !extended && step.program != ids.TOKEN { return .None }
+    let none = Move { source: .None, dest: .None, amount: .None, mint: .None, is_sol: false, may_be_taxed: extended }
+    let first = account_at(step, 0)
+    let second = account_at(step, 1)
+    let r = std.bytes.Reader.new(step.data)
+    match r.u8()? {
+        // Transfer, TransferChecked
+        3 => .Some(Move { amount: .Some(r.u64_le()?), source: first, dest: second, ..none })
+        12 => .Some(Move { amount: .Some(r.u64_le()?), source: first, mint: second, dest: account_at(step, 2), ..none })
+        // MintTo, MintToChecked
+        7 | 14 => .Some(Move { amount: .Some(r.u64_le()?), mint: first, dest: second, may_be_taxed: false, ..none })
+        // Burn, BurnChecked
+        8 | 15 => .Some(Move { amount: .Some(r.u64_le()?), source: first, mint: second, ..none })
+        // the transfer fee extension. Its number 1 is a transfer that states its fee.
+        26 if extended => {
+            if r.u8()? != 1 { return .None }
+            .Some(Move { amount: .Some(r.u64_le()?), source: first, mint: second, dest: account_at(step, 2), ..none })
+        }
+        // SyncNative: the account now counts the SOL that the step before sent it
+        17 if !extended && i > 0 => .Some(Move { amount: .Some(sol_sent_to(steps[i - 1], first?)?), dest: first, is_sol: true, ..none })
+        // UnwrapLamports: some or all of a wrapped SOL account leaves it as plain SOL
+        45 if !extended => {
+            let amount: Option<u64> = if r.u8()? == 1 { .Some(r.u64_le()?) } else { .None }
+            .Some(Move { amount, source: first, is_sol: true, ..none })
+        }
+        _ => .None
+    }
+}
+
+/// The lamports a step sent to this account, if it is a plain transfer to it.
+priv fn sol_sent_to(step: Step, account: u64) -> Option<u64> {
+    if step.program != ids.SYSTEM || step.data.len() != 12 || account_at(step, 1) != .Some(account) { return .None }
+    let r = std.bytes.Reader.new(step.data)
+    if r.u32_le()? != 2 { return .None }
+    r.u64_le()
+}
+
+priv fn account_at(step: Step, i: u64) -> Option<u64> {
+    if i < step.accounts.len() { .Some(step.accounts[i].to_u64()) } else { .None }
+}
+
+/// `.None` if it does not fit, which no real amounts do.
+priv fn sum(a: u64, b: u64) -> Option<u64> { if a > std.u64.MAX - b { .None } else { .Some(a + b) } }
+
+/// What one side of a swap comes to.
+@derive(Copy)
+priv struct Leg { mint: Pubkey, amount: u64 }
+
+/// What a token account paid during these steps, less what came back to it. With `round_trip`, what
+/// came to it is the other side of the trade, and is not taken off.
+priv fn paid_from(r: Receipt, steps: [Step], source: u64, round_trip: bool) -> Option<Leg> {
+    let out: u64 = 0
+    let back: u64 = 0
+    let mint = r.mint_of(source)
+    for i in 0..steps.len() {
+        let .Some(m) = move_in(steps, i) else { continue }
+        if m.source == .Some(source) {
+            out = sum(out, m.amount?)?
+            if mint.is_none() { mint = r.mint_of_move(m) }
+        } else if m.dest == .Some(source) && !round_trip {
+            back = sum(back, m.amount?)?
+        }
+    }
+    if out <= back { return .None }
+    .Some(Leg { mint: mint?, amount: out - back })
+}
+
+/// What a token account got during these steps, after a fee that the token itself keeps, less what
+/// went out of it again unless this is a `round_trip`. `all` is every step of the transaction.
+priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bool) -> Option<Leg> {
+    let amount: u64 = 0
+    let out: u64 = 0
+    let taxed = false
+    let mint = r.mint_of(dest)
+    for i in 0..steps.len() {
+        let .Some(m) = move_in(steps, i) else { continue }
+        if m.source == .Some(dest) && !round_trip { out = sum(out, m.amount?)? }
+        if m.dest != .Some(dest) { continue }
+        amount = sum(amount, m.amount?)?
+        if m.may_be_taxed { taxed = true }
+        if mint.is_none() { mint = r.mint_of_move(m) }
+    }
+    if taxed { amount = r.after_tax(all, dest, amount)? }
+    if amount <= out { return .None }
+    .Some(Leg { mint: mint?, amount: amount - out })
+}
+
+/// Both sides of a swap that ran from step `at` to `end`, between two token accounts. If they are
+/// one account, all that left it is one side and all that came is the other.
+priv fn both_sides(r: Receipt, all: [Step], at: u64, end: u64, source: u64, dest: u64) -> Option<(Leg, Leg)> {
+    let round_trip = source == dest
+    .Some((paid_from(r, all[at..end], source, round_trip)?, got_in(r, all, all[at..end], dest, round_trip)?))
+}
+
+/// The mint of what moved, as the instruction or the account at either end tells it.
+priv fn Receipt.mint_of_move(r: Receipt, m: Move) -> Option<Pubkey> {
+    if m.is_sol { return .Some(ids.WRAPPED_SOL) }
+    if m.mint is .Some(i) { return r.key(i) }
+    if m.source is .Some(i) && r.mint_of(i) is .Some(mint) { return .Some(mint) }
+    if m.dest is .Some(i) { return r.mint_of(i) }
+    .None
+}
+
+/// A Token-2022 token can keep a part of each transfer, and the instruction does not say so. The
+/// account's balance does: if it grew by less than what was sent, the token kept the rest. That
+/// names the amount only if a single transfer brought all of it, so anything else is `.None`.
+priv fn Receipt.after_tax(r: Receipt, all: [Step], account: u64, sent: u64) -> Option<u64> {
+    let came: u64 = 0
+    let left: u64 = 0
+    let times: u64 = 0
+    for i in 0..all.len() {
+        let .Some(m) = move_in(all, i) else { continue }
+        if m.dest == .Some(account) {
+            came = sum(came, m.amount?)?
+            times += 1
+        }
+        if m.source == .Some(account) { left = sum(left, m.amount?)? }
+    }
+    let end = sum(held(r.tokens_after, account), left)?
+    let start = held(r.tokens_before, account)
+    if end < start { return .None }
+    let kept = end - start
+    if kept == came { return .Some(sent) }
+    if times == 1 && kept < came { .Some(kept) } else { .None }
+}
+
+/// The records that each step logged, `Program data: ...`, in the order of `steps`. Empty for the
+/// steps after a cut in the logs, and `.None` if the logs belong to something else.
+///
+/// Every program that starts writes a line, so the lines pair up with the steps one by one. What a
+/// program itself logs starts with `Program log:` or `Program data:`, so it cannot fake one.
+priv fn records_of(r: Receipt, steps: [Step]) -> Option<Vec<Vec<Vec<u8>>>> {
+    let out: Vec<Vec<Vec<u8>>> = []
+    for _ in steps { out.push([]) }
+    let next: u64 = 0
+    let running: Vec<u64> = []
+    for line in r.logs {
+        if line == "Log truncated" { return .Some(out) }
+        if line.starts_with("Program data: ") {
+            if running.is_empty() { return .None }
+            let now = running[running.len() - 1]
+            let text: view str = line[14..]
+            if (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)) is .Ok(data) { out[now].push(data) }
+            continue
+        }
+        if !line.starts_with("Program ") { continue }
+        let rest: view str = line[8..]
+        let space = rest.find(" ") ?? continue
+        let program: view str = rest[..space]
+        if program.is_empty() || program.ends_with(":") { continue }
+        let what: view str = rest[space + 1..]
+        if what.starts_with("invoke [") {
+            while next < steps.len() && (steps[next].in_batch || is_silent(steps[next].program)) { next += 1 }
+            if next == steps.len() || steps[next].depth != running.len() + 1 { return .None }
+            if "${steps[next].program}" != program { return .None }
+            running.push(next)
+            next += 1
+        } else if what == "success" || what.starts_with("failed: ") {
+            if running.is_empty() { return .None }
+            running.truncate(running.len() - 1)
+        }
+    }
+    .Some(out)
+}
+
+/// The programs that check signatures run outside the machine that writes logs.
+priv fn is_silent(program: Pubkey) -> bool {
+    program == ED25519_CHECK || program == SECP256K1_CHECK || program == SECP256R1_CHECK
+}
+
+/// `Ed25519SigVerify111111111111111111111111111`
+priv const ED25519_CHECK: Pubkey = Pubkey { bytes: [
+    3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255,
+    5, 112, 116, 73, 39, 244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0,
+] }
+
+/// `KeccakSecp256k11111111111111111111111111111`
+priv const SECP256K1_CHECK: Pubkey = Pubkey { bytes: [
+    4, 198, 252, 32, 240, 80, 204, 240, 85, 132, 215, 33, 28, 159, 140, 245,
+    158, 193, 71, 133, 187, 22, 106, 30, 40, 48, 232, 18, 32, 0, 0, 0,
+] }
+
+/// `Secp256r1SigVerify1111111111111111111111111`
+priv const SECP256R1_CHECK: Pubkey = Pubkey { bytes: [
+    6, 146, 13, 236, 47, 234, 113, 181, 183, 35, 129, 77, 116, 45, 169, 3,
+    28, 131, 231, 95, 219, 121, 93, 86, 142, 117, 71, 128, 32, 0, 0, 0,
+] }

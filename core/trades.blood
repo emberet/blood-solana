@@ -1,0 +1,612 @@
+/// Trades in a transaction that landed, in one form for every venue.
+///
+/// Amounts come from the token transfers that ran, and for plain SOL from the venue's own record.
+/// A trade with any part that cannot be told for sure is left out.
+namespace solana
+
+@derive(Copy, Eq)
+pub enum Venue { PumpFun, PumpSwap, RaydiumAmm, RaydiumCpmm, RaydiumClmm, RaydiumLaunchLab, Jupiter }
+
+impl std.Show for Venue {
+    fn show(v: Venue, mut s: str) {
+        s.push(match v {
+            .PumpFun => "pump.fun"
+            .PumpSwap => "PumpSwap"
+            .RaydiumAmm => "Raydium AMM v4"
+            .RaydiumCpmm => "Raydium CPMM"
+            .RaydiumClmm => "Raydium CLMM"
+            .RaydiumLaunchLab => "Raydium LaunchLab"
+            .Jupiter => "Jupiter"
+        })
+    }
+}
+
+/// Who a fee is for.
+@derive(Copy, Eq)
+pub enum FeeKind {
+    /// The pool, and so whoever put tokens in it. Raydium's own part of a CPMM fee is in this too.
+    Pool
+    /// The venue.
+    Protocol
+    /// The coin's creator or its holders.
+    Creator
+    /// Back to the trader later, on some pump.fun coins.
+    Cashback
+    /// The app that the trade or the coin came from.
+    Platform
+    /// Kept by the token itself on each transfer.
+    Token
+}
+
+@derive(Copy, Eq)
+pub struct TradeFee { pub kind: FeeKind, pub mint: Pubkey, pub amount: u64 }
+
+@derive(Eq)
+pub struct Trade {
+    pub venue: Venue
+    /// The pool or the bonding curve. `.None` for a route through more than one, and for a Jupiter
+    /// route through a venue that is not in `Venue`.
+    pub pool: Option<Pubkey>
+    /// Whose tokens were spent. For a trade that a program made for itself, that program's account.
+    pub trader: Pubkey
+    /// SOL counts as wrapped SOL here, `solana.ids.WRAPPED_SOL`. A Jupiter route can end in the token
+    /// it started with, to gain from a difference in prices, and then both are the same.
+    pub token_in: Pubkey
+    pub token_out: Pubkey
+    /// What the trader paid, fees included, in the token's smallest unit.
+    pub amount_in: u64
+    /// What the trader got, after all fees.
+    pub amount_out: u64
+    /// The fees that the venue states. They are part of the amounts above. An empty list does not
+    /// mean the trade was free: Raydium's AMM v4 and CLMM do not state their pool fee.
+    pub fees: Vec<TradeFee>
+    pub slot: u64
+    pub signature: Signature
+}
+
+/// Every trade in the transaction, in the order they ran. None if it failed, because then none
+/// happened.
+///
+/// A route counts once, from its first token to its last. That holds for Jupiter and for
+/// PumpSwap's `multi_hop_swap`, and what a route did inside a pool is not listed again. Other
+/// apps' routes are listed as the separate trades they make.
+pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
+    if r.failed { return [] }
+    r.find_trades() ?? []
+}
+
+priv fn Receipt.find_trades(r: Receipt) -> Option<Vec<Trade>> {
+    let signature = r.transaction.id()?
+    let steps = steps_of(r)?
+    let records = Records { logged: records_of(r, steps) ?? [] }
+    let out: Vec<Trade> = []
+    let at: u64 = 0
+    while at < steps.len() {
+        let end = end_of(steps, at)
+        let step = steps[at]
+        if is_route(steps[at..end]) {
+            let found = if step.program == ids.JUPITER { r.jupiter_trade(steps, at, end, records) } else { r.pump_route(steps, at, end) }
+            if found is .Some(f) { out.push(f.at(r.slot, signature)) }
+            at = end
+            continue
+        }
+        if r.pool_trade(steps, at, end, records) is .Some(f) { out.push(f.at(r.slot, signature)) }
+        at += 1
+    }
+    .Some(out)
+}
+
+/// What each step logged. Empty if the logs could not be matched to the steps.
+priv struct Records { logged: Vec<Vec<Vec<u8>>> }
+
+/// A trade without its slot and signature.
+priv struct Found {
+    venue: Venue
+    pool: Option<Pubkey>
+    trader: Pubkey
+    paid: Leg
+    got: Leg
+    fees: Vec<TradeFee>
+}
+
+priv fn Found.at(f: Found, slot: u64, signature: Signature) -> Trade {
+    Trade {
+        venue: f.venue
+        pool: f.pool
+        trader: f.trader
+        token_in: f.paid.mint
+        token_out: f.got.mint
+        amount_in: f.paid.amount
+        amount_out: f.got.amount
+        fees: f.fees.clone()
+        slot
+        signature
+    }
+}
+
+/// Leaves out a fee of nothing.
+priv fn add_fee(mut fees: Vec<TradeFee>, kind: FeeKind, mint: Pubkey, amount: u64) {
+    if amount > 0 { fees.push(TradeFee { kind, mint, amount }) }
+}
+
+priv fn Receipt.account(r: Receipt, step: Step, i: u64) -> Option<Pubkey> { r.key(account_at(step, i)?) }
+
+/// Where an instruction keeps the accounts that matter, from 0. `pool` of a pump.fun trade is its
+/// bonding curve.
+@derive(Copy)
+priv struct Layout {
+    pool: u64
+    trader: u64
+    /// The coin's side and the side it is priced in.
+    base_account: u64
+    quote_account: u64
+    base_mint: u64
+    quote_mint: u64
+    is_buy: bool
+}
+
+/// Whether data starts with these eight bytes, which name an instruction.
+priv fn is_call(data: [u8], tag: [u8; 8]) -> bool { data.len() >= 8 && std.slice.eq(data[..8], tag) }
+
+priv fn is_any(data: [u8], tags: [[u8; 8]]) -> bool {
+    for tag in tags {
+        if is_call(data, tag) { return true }
+    }
+    false
+}
+
+/// Whether the first step is a route, whose own swaps must not be counted. That includes a Jupiter
+/// instruction this library does not know, if Jupiter recorded swaps under it.
+priv fn is_route(steps: [Step]) -> bool {
+    let first = steps[0]
+    if first.program == ids.PUMP_SWAP { return is_call(first.data, PUMP_ROUTE) }
+    if first.program != ids.JUPITER { return false }
+    if jupiter_layout(first.data).is_some() { return true }
+    for i in 1..steps.len() {
+        if steps[i].program == ids.JUPITER && jupiter.Hop.parse_all(steps[i].data).is_some() { return true }
+    }
+    false
+}
+
+/// The records a program sent to itself while this step ran. Only the program can do that, because
+/// it signs for them with an address of its own.
+priv fn sent_to_itself(steps: [Step], at: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in at + 1..end {
+        let same = steps[i].program == steps[at].program && steps[i].depth == steps[at].depth + 1
+        if same && is_call(steps[i].data, pump.EVENT_CALL_TAG) { out.push(i) }
+    }
+    out
+}
+
+/// A trade in one pool or curve, if step `at` is one.
+priv fn Receipt.pool_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let program = steps[at].program
+    if program == ids.PUMP_FUN { return r.curve_trade(steps, at, end) }
+    if program == ids.PUMP_SWAP { return r.pump_pool_trade(steps, at, end) }
+    if program == ids.RAYDIUM_AMM { return r.amm_trade(steps, at, end) }
+    if program == ids.RAYDIUM_CPMM { return r.cpmm_trade(steps, at, end, records) }
+    if program == ids.RAYDIUM_CLMM { return r.clmm_trade(steps, at, end, records) }
+    if program == ids.RAYDIUM_LAUNCHLAB { return r.launch_trade(steps, at, end) }
+    .None
+}
+
+// ---- pump.fun ----
+
+const CURVE_BUYS_1: [[u8; 8]; 2] = [[102, 6, 61, 18, 1, 218, 235, 234], [56, 252, 116, 8, 158, 223, 205, 95]]
+const CURVE_BUYS_2: [[u8; 8]; 2] = [[184, 23, 238, 97, 103, 197, 211, 61], [194, 171, 28, 70, 104, 77, 91, 47]]
+const CURVE_BUYS_3: [[u8; 8]; 2] = [[7, 5, 29, 196, 245, 23, 101, 80], [225, 247, 80, 30, 213, 179, 132, 136]]
+const SELL_1: [u8; 8] = [51, 230, 133, 164, 1, 127, 131, 173]
+const SELL_2: [u8; 8] = [93, 246, 130, 60, 231, 233, 64, 178]
+const SELL_3: [u8; 8] = [28, 146, 222, 119, 38, 196, 105, 213]
+
+priv fn curve_layout(data: [u8]) -> Option<Layout> {
+    // the first instructions are only for coins priced in SOL, so they have no account for it
+    let first = Layout { pool: 3, trader: 6, base_account: 5, quote_account: 6, base_mint: 2, quote_mint: 2, is_buy: true }
+    let second = Layout { pool: 10, trader: 13, base_account: 14, quote_account: 15, base_mint: 1, quote_mint: 2, is_buy: true }
+    let third = Layout { pool: 5, trader: 8, base_account: 9, quote_account: 10, base_mint: 1, quote_mint: 2, is_buy: true }
+    if is_any(data, CURVE_BUYS_1) { return .Some(first) }
+    if is_any(data, CURVE_BUYS_2) { return .Some(second) }
+    if is_any(data, CURVE_BUYS_3) { return .Some(third) }
+    if is_call(data, SELL_1) { return .Some(Layout { is_buy: false, ..first }) }
+    if is_call(data, SELL_2) { return .Some(Layout { is_buy: false, ..second }) }
+    if is_call(data, SELL_3) { return .Some(Layout { is_buy: false, ..third }) }
+    .None
+}
+
+/// What pump.fun recorded about one trade, with both parts of a buy that finished its curve.
+priv struct Curve { trade: pump.CurveTrade, quote: Leg, fees: Vec<TradeFee> }
+
+/// Reads the records at these steps. There must be exactly one trade.
+priv fn read_curve(steps: [Step], places: [u64]) -> Option<Curve> {
+    let found: Option<pump.CurveTrade> = .None
+    let after: Option<pump.AfterCurve> = .None
+    for i in places {
+        if pump.CurveTrade.parse(steps[i].data) is .Some(t) {
+            if found.is_some() { return .None }
+            found = .Some(t)
+        }
+        if pump.AfterCurve.parse(steps[i].data) is .Some(a) {
+            if after.is_some() { return .None }
+            after = .Some(a)
+        }
+    }
+    let trade = found?
+    let mint = trade.quote_mint ?? ids.WRAPPED_SOL
+    let amount = trade.quote_amount
+    let protocol = trade.protocol_fee
+    let creator = trade.creator_fee
+    if after is .Some(a) {
+        if a.mint != trade.event.mint || !trade.event.is_buy { return .None }
+        amount = sum(amount, a.quote_amount)?
+        protocol = sum(protocol, a.protocol_fee)?
+        creator = sum(creator, a.creator_fee)?
+    }
+    let all_fees = sum(sum(protocol, creator)?, trade.cashback)?
+    let total = if trade.event.is_buy { sum(amount, all_fees)? } else if amount > all_fees { amount - all_fees } else { return .None }
+    let fees: Vec<TradeFee> = []
+    add_fee(mut fees, .Protocol, mint, protocol)
+    add_fee(mut fees, .Creator, mint, creator)
+    add_fee(mut fees, .Cashback, mint, trade.cashback)
+    .Some(Curve { trade, quote: Leg { mint, amount: total }, fees })
+}
+
+priv fn Receipt.curve_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Option<Found> {
+    let step = steps[at]
+    let at_ = curve_layout(step.data)?
+    let curve = read_curve(steps, sent_to_itself(steps, at, end))?
+    let event = curve.trade.event
+    if event.is_buy != at_.is_buy || event.mint != r.account(step, at_.base_mint)? { return .None }
+    let inside = steps[at..end]
+    let base_account = account_at(step, at_.base_account)?
+    // SOL moves without a token transfer, so the record is the only place that has the amount
+    let is_sol = curve.trade.quote_mint.is_none()
+    let quote_account = account_at(step, at_.quote_account)?
+    let (paid, got) = if at_.is_buy {
+        (if is_sol { curve.quote } else { paid_from(r, inside, quote_account, false)? }, got_in(r, steps, inside, base_account, false)?)
+    } else {
+        (paid_from(r, inside, base_account, false)?, if is_sol { curve.quote } else { got_in(r, steps, inside, quote_account, false)? })
+    }
+    r.checked(.PumpFun, step, at_, event.user, paid, got, curve.fees)
+}
+
+/// Puts a trade together if its parts agree on the tokens.
+priv fn Receipt.checked(r: Receipt, venue: Venue, step: Step, at: Layout, trader: Pubkey, paid: Leg, got: Leg, fees: [TradeFee]) -> Option<Found> {
+    let base = if at.is_buy { got.mint } else { paid.mint }
+    if base != r.account(step, at.base_mint)? || paid.mint == got.mint { return .None }
+    .Some(Found { venue, pool: .Some(r.account(step, at.pool)?), trader, paid, got, fees: fees.to_vec() })
+}
+
+// ---- PumpSwap ----
+
+const POOL_BUYS: [[u8; 8]; 4] = [
+    [102, 6, 61, 18, 1, 218, 235, 234], [198, 46, 21, 82, 180, 217, 232, 112]
+    [184, 23, 238, 97, 103, 197, 211, 61], [194, 171, 28, 70, 104, 77, 91, 47]
+]
+const POOL_SELLS: [[u8; 8]; 2] = [[51, 230, 133, 164, 1, 127, 131, 173], [93, 246, 130, 60, 231, 233, 64, 178]]
+
+/// `multi_hop_swap`: a buy or a sell through several pools and curves in a row.
+const PUMP_ROUTE: [u8; 8] = [43, 100, 73, 19, 233, 246, 111, 148]
+
+priv fn Receipt.pump_pool_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Option<Found> {
+    let step = steps[at]
+    let is_buy = is_any(step.data, POOL_BUYS)
+    if !is_buy && !is_any(step.data, POOL_SELLS) { return .None }
+    let at_ = Layout { pool: 0, trader: 1, base_account: 5, quote_account: 6, base_mint: 3, quote_mint: 4, is_buy }
+    let found: Option<pumpswap.PoolTrade> = .None
+    for i in sent_to_itself(steps, at, end) {
+        if pumpswap.PoolTrade.parse(steps[i].data) is .Some(t) {
+            if found.is_some() { return .None }
+            found = .Some(t)
+        }
+    }
+    let event = found?
+    if event.is_buy != is_buy || event.pool != r.account(step, 0)? { return .None }
+    let (paid, got) = r.sides(steps, at, end, at_)?
+    let fees: Vec<TradeFee> = []
+    add_pool_fees(mut fees, event, r.account(step, at_.quote_mint)?)
+    r.checked(.PumpSwap, step, at_, event.user, paid, got, fees)
+}
+
+priv fn add_pool_fees(mut fees: Vec<TradeFee>, event: pumpswap.PoolTrade, mint: Pubkey) {
+    add_fee(mut fees, .Pool, mint, event.pool_fee)
+    add_fee(mut fees, .Protocol, mint, event.protocol_fee)
+    add_fee(mut fees, .Creator, mint, event.creator_fee)
+    add_fee(mut fees, .Cashback, mint, event.cashback)
+}
+
+/// Both sides of a trade between the trader's two token accounts.
+priv fn Receipt.sides(r: Receipt, steps: [Step], at: u64, end: u64, place: Layout) -> Option<(Leg, Leg)> {
+    let base = account_at(steps[at], place.base_account)?
+    let quote = account_at(steps[at], place.quote_account)?
+    let (source, dest) = if place.is_buy { (quote, base) } else { (base, quote) }
+    both_sides(r, steps, at, end, source, dest)
+}
+
+/// One hop of a pump route, from its record.
+priv struct PumpHop {
+    is_buy: bool
+    user: Pubkey
+    pool: Pubkey
+    /// What the user paid or got, if the hop is on a curve that is priced in SOL.
+    sol: Option<Leg>
+    fees: Vec<TradeFee>
+}
+
+/// `multi_hop_swap` lists five accounts for each hop after its own sixteen: the coin's mint, the
+/// mint it is priced in, the pool or curve, and that one's two token accounts.
+priv fn Receipt.pump_route(r: Receipt, steps: [Step], at: u64, end: u64) -> Option<Found> {
+    let step = steps[at]
+    let listed = step.accounts.len().checked_sub(16) ?? return .None
+    if listed == 0 || listed % 5 != 0 { return .None }
+    let count = listed / 5
+    let hops: Vec<PumpHop> = []
+    let places: Vec<u64> = []
+    for i in at + 1..end {
+        let own = steps[i].program == ids.PUMP_SWAP || steps[i].program == ids.PUMP_FUN
+        if own && is_call(steps[i].data, pump.EVENT_CALL_TAG) { places.push(i) }
+    }
+    let k: u64 = 0
+    while k < places.len() {
+        let i = places[k]
+        k += 1
+        if steps[i].program == ids.PUMP_SWAP {
+            let .Some(event) = pumpswap.PoolTrade.parse(steps[i].data) else { continue }
+            let mint = r.account(step, 16 + 5 * hops.len() + 1)?
+            let fees: Vec<TradeFee> = []
+            add_pool_fees(mut fees, event, mint)
+            hops.push(PumpHop { is_buy: event.is_buy, user: event.user, pool: event.pool, sol: .None, fees })
+        } else if pump.CurveTrade.parse(steps[i].data).is_some() {
+            // the second part of a buy that finishes the curve follows before the next hop's record
+            let last = k
+            while last < places.len() && pump.CurveTrade.parse(steps[places[last]].data).is_none() && steps[places[last]].program == ids.PUMP_FUN { last += 1 }
+            let curve = read_curve(steps, places[k - 1..last])?
+            k = last
+            let pool = r.account(step, 16 + 5 * hops.len() + 2)?
+            if r.account(step, 16 + 5 * hops.len()) != .Some(curve.trade.event.mint) { return .None }
+            let sol: Option<Leg> = if curve.trade.quote_mint.is_none() { .Some(curve.quote) } else { .None }
+            hops.push(PumpHop { is_buy: curve.trade.event.is_buy, user: curve.trade.event.user, pool, sol, fees: curve.fees.clone() })
+        }
+        if hops.len() > count { return .None }
+    }
+    if hops.len() != count { return .None }
+    let fees: Vec<TradeFee> = []
+    for i in 0..count {
+        // every hop of a route goes the same way, for the same user, through the pool it lists
+        if hops[i].is_buy != hops[0].is_buy || hops[i].user != hops[0].user { return .None }
+        if r.account(step, 16 + 5 * i + 2) != .Some(hops[i].pool) { return .None }
+        for f in hops[i].fees { fees.push(f) }
+    }
+    let inside = steps[at..end]
+    let last = count - 1
+    let first_sol: Option<Leg> = if hops[0].is_buy { hops[0].sol } else { .None }
+    let last_sol: Option<Leg> = if hops[last].is_buy { .None } else { hops[last].sol }
+    let paid = if first_sol is .Some(leg) { leg } else { paid_from(r, inside, account_at(step, 1)?, false)? }
+    let got = if last_sol is .Some(leg) { leg } else { got_in(r, steps, inside, account_at(step, 2)?, false)? }
+    // the ends of the route, as its hops list them
+    let (from, to) = if hops[0].is_buy { (17u64, 16 + 5 * last) } else { (16u64, 16 + 5 * last + 1) }
+    if r.account(step, from) != .Some(paid.mint) || r.account(step, to) != .Some(got.mint) { return .None }
+    let pool: Option<Pubkey> = if count == 1 { .Some(hops[0].pool) } else { .None }
+    .Some(Found { venue: .PumpSwap, pool, trader: hops[0].user, paid, got, fees })
+}
+
+// ---- Raydium ----
+
+/// AMM v4 names its instructions with one byte. 9 and 11 swap an exact amount in or out, and 16 and
+/// 17 do the same without the order book's accounts.
+priv fn Receipt.amm_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Option<Found> {
+    let step = steps[at]
+    // one byte and two amounts
+    if step.data.len() < 17 { return .None }
+    let count = step.accounts.len()
+    let source: u64 = match step.data[0] {
+        9 | 11 if count == 17 => 14
+        9 | 11 if count == 18 => 15
+        16 | 17 => 5
+        _ => return .None
+    }
+    let (paid, got) = both_sides(r, steps, at, end, account_at(step, source)?, account_at(step, source + 1)?)?
+    if paid.mint == got.mint { return .None }
+    .Some(Found { venue: .RaydiumAmm, pool: .Some(r.account(step, 1)?), trader: r.account(step, source + 2)?, paid, got, fees: [] })
+}
+
+const CPMM_SWAPS: [[u8; 8]; 2] = [[143, 190, 90, 218, 196, 30, 51, 222], [55, 217, 98, 86, 163, 74, 180, 173]]
+const CLMM_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200]
+const CLMM_SWAP_2: [u8; 8] = [43, 4, 237, 11, 26, 201, 30, 98]
+
+priv fn Receipt.cpmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let step = steps[at]
+    if !is_any(step.data, CPMM_SWAPS) { return .None }
+    let (paid, got) = both_sides(r, steps, at, end, account_at(step, 4)?, account_at(step, 5)?)?
+    if r.account(step, 10)? != paid.mint || r.account(step, 11)? != got.mint { return .None }
+    let pool = r.account(step, 3)?
+    let fees: Vec<TradeFee> = []
+    if at < records.logged.len() {
+        for data in records.logged[at] {
+            let .Some(e) = raydium.CpmmSwap.parse(data) else { continue }
+            if e.pool != pool || e.input_mint != paid.mint || e.output_mint != got.mint { continue }
+            add_fee(mut fees, .Pool, paid.mint, e.trade_fee)
+            add_fee(mut fees, .Creator, if e.creator_fee_on_input { paid.mint } else { got.mint }, e.creator_fee)
+            add_fee(mut fees, .Token, paid.mint, e.input_transfer_fee)
+            add_fee(mut fees, .Token, got.mint, e.output_transfer_fee)
+            break
+        }
+    }
+    .Some(Found { venue: .RaydiumCpmm, pool: .Some(pool), trader: r.account(step, 0)?, paid, got, fees })
+}
+
+priv fn Receipt.clmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let step = steps[at]
+    let newer = is_call(step.data, CLMM_SWAP_2)
+    if !newer && !is_call(step.data, CLMM_SWAP) { return .None }
+    let (paid, got) = both_sides(r, steps, at, end, account_at(step, 3)?, account_at(step, 4)?)?
+    if paid.mint == got.mint { return .None }
+    if newer && (r.account(step, 11)? != paid.mint || r.account(step, 12)? != got.mint) { return .None }
+    let pool = r.account(step, 2)?
+    let fees: Vec<TradeFee> = []
+    if at < records.logged.len() {
+        for data in records.logged[at] {
+            let .Some(e) = raydium.ClmmSwap.parse(data) else { continue }
+            if e.pool != pool { continue }
+            let (fee_in, fee_out) = if e.zero_for_one { (e.transfer_fee_0, e.transfer_fee_1) } else { (e.transfer_fee_1, e.transfer_fee_0) }
+            add_fee(mut fees, .Token, paid.mint, fee_in)
+            add_fee(mut fees, .Token, got.mint, fee_out)
+            break
+        }
+    }
+    .Some(Found { venue: .RaydiumClmm, pool: .Some(pool), trader: r.account(step, 0)?, paid, got, fees })
+}
+
+const LAUNCH_BUYS: [[u8; 8]; 2] = [[250, 234, 13, 123, 213, 156, 19, 236], [24, 211, 116, 40, 105, 3, 153, 56]]
+const LAUNCH_SELLS: [[u8; 8]; 2] = [[149, 39, 222, 155, 211, 124, 152, 26], [95, 200, 71, 34, 8, 9, 11, 166]]
+
+priv fn Receipt.launch_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Option<Found> {
+    let step = steps[at]
+    let is_buy = is_any(step.data, LAUNCH_BUYS)
+    if !is_buy && !is_any(step.data, LAUNCH_SELLS) { return .None }
+    let at_ = Layout { pool: 4, trader: 0, base_account: 5, quote_account: 6, base_mint: 9, quote_mint: 10, is_buy }
+    let (paid, got) = r.sides(steps, at, end, at_)?
+    let quote = r.account(step, at_.quote_mint)?
+    if (if is_buy { paid.mint } else { got.mint }) != quote { return .None }
+    let fees: Vec<TradeFee> = []
+    for i in sent_to_itself(steps, at, end) {
+        let .Some(e) = raydium.LaunchTrade.parse(steps[i].data) else { continue }
+        if e.is_buy != is_buy || e.pool != r.account(step, at_.pool)? { return .None }
+        add_fee(mut fees, .Protocol, quote, e.protocol_fee)
+        add_fee(mut fees, .Platform, quote, e.platform_fee)
+        add_fee(mut fees, .Creator, quote, e.creator_fee)
+        add_fee(mut fees, .Platform, quote, e.share_fee)
+        break
+    }
+    r.checked(.RaydiumLaunchLab, step, at_, r.account(step, 0)?, paid, got, fees)
+}
+
+// ---- Jupiter ----
+
+/// Where a Jupiter route keeps its accounts and its platform fee.
+priv struct RouteLayout {
+    trader: u64
+    source: u64
+    dest: u64
+    /// Where the output goes instead, if the caller chose another account. The program's own
+    /// address stands for none.
+    other_dest: Option<u64>
+    /// Not every instruction names what goes in.
+    mint_in: Option<u64>
+    mint_out: u64
+    /// Where the platform fee is in the data, in hundredths of a percent. The older instructions
+    /// have a record for the fee instead.
+    fee_at: Option<u64>
+}
+
+priv fn jupiter_layout(data: [u8]) -> Option<RouteLayout> {
+    // route, route_with_token_ledger
+    if is_any(data, [[229, 23, 203, 151, 122, 227, 173, 42], [150, 86, 71, 116, 167, 93, 14, 104]]) {
+        return .Some(RouteLayout { trader: 1, source: 2, dest: 3, other_dest: .Some(4), mint_in: .None, mint_out: 5, fee_at: .None })
+    }
+    // exact_out_route
+    if is_call(data, [208, 51, 239, 151, 123, 43, 237, 92]) {
+        return .Some(RouteLayout { trader: 1, source: 2, dest: 3, other_dest: .Some(4), mint_in: .Some(5), mint_out: 6, fee_at: .None })
+    }
+    // shared_accounts_route, with_token_ledger, exact_out_route
+    if is_any(data, [[193, 32, 155, 51, 65, 214, 156, 129], [230, 121, 143, 80, 119, 159, 106, 170], [176, 209, 105, 168, 154, 125, 69, 62]]) {
+        return .Some(RouteLayout { trader: 2, source: 3, dest: 6, other_dest: .None, mint_in: .Some(7), mint_out: 8, fee_at: .None })
+    }
+    // route_v2, exact_out_route_v2, route_with_attestation
+    if is_any(data, [[187, 100, 250, 204, 49, 196, 175, 20], [157, 138, 184, 82, 21, 244, 243, 36], [160, 117, 44, 52, 220, 77, 81, 64]]) {
+        return .Some(RouteLayout { trader: 0, source: 1, dest: 2, other_dest: .Some(7), mint_in: .Some(3), mint_out: 4, fee_at: .Some(26) })
+    }
+    // shared_accounts_route_v2, exact_out_route_v2, route_with_attestation
+    if is_any(data, [[209, 152, 83, 147, 124, 254, 216, 233], [53, 96, 229, 202, 216, 187, 250, 24], [37, 46, 249, 126, 201, 162, 56, 202]]) {
+        return .Some(RouteLayout { trader: 1, source: 2, dest: 5, other_dest: .None, mint_in: .Some(6), mint_out: 7, fee_at: .Some(27) })
+    }
+    .None
+}
+
+priv fn Receipt.jupiter_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let step = steps[at]
+    let at_ = jupiter_layout(step.data)?
+    let hops: Vec<jupiter.Hop> = []
+    let stated: Vec<jupiter.RouteFee> = []
+    for i in sent_to_itself(steps, at, end) {
+        if jupiter.Hop.parse_all(steps[i].data) is .Some(more) {
+            for h in move more { hops.push(h) }
+        } else if jupiter.RouteFee.parse(steps[i].data) is .Some(fee) {
+            stated.push(fee)
+        }
+    }
+    if hops.is_empty() { return .None }
+    let dest = account_at(step, at_.dest)?
+    if at_.other_dest is .Some(i) && r.account(step, i)? != ids.JUPITER { dest = account_at(step, i)? }
+    let source = account_at(step, at_.source)?
+    let (paid, got) = both_sides(r, steps, at, end, source, dest)?
+    if r.account(step, at_.mint_out)? != got.mint { return .None }
+    if at_.mint_in is .Some(i) && r.account(step, i)? != paid.mint { return .None }
+    // the first hop can only spend what the trader brought
+    if hops[0].input_mint != paid.mint { return .None }
+    // a route back to its first token must not pass through that token on the way, because then the
+    // two sides cannot be told from what went on between them
+    if paid.mint == got.mint && comes_back_early(hops, paid.mint) { return .None }
+    let fees: Vec<TradeFee> = []
+    for f in stated { add_fee(mut fees, .Platform, f.mint, f.amount) }
+    if at_.fee_at is .Some(i) { add_platform_fee(mut fees, step.data, i, hops, paid, got) }
+    .Some(Found { venue: .Jupiter, pool: r.only_pool(steps, at, end, hops.len(), records), trader: r.account(step, at_.trader)?, paid, got, fees })
+}
+
+/// Whether a hop spends a token that an earlier hop had brought back.
+priv fn comes_back_early(hops: [jupiter.Hop], mint: Pubkey) -> bool {
+    let back = false
+    for h in hops {
+        if back && h.input_mint == mint { return true }
+        if h.output_mint == mint { back = true }
+    }
+    false
+}
+
+/// The newer routes take their fee without a record of it. It is what the trader paid beyond the
+/// first swaps, or what the last ones gave beyond what the trader got. It counts only if it is what
+/// the instruction's rate comes to.
+priv fn add_platform_fee(mut fees: Vec<TradeFee>, data: [u8], at: u64, hops: [jupiter.Hop], paid: Leg, got: Leg) {
+    if data.len() < at + 2 || paid.mint == got.mint { return }
+    let rate = std.bytes.load_u16_le(data, at).to_u64()
+    if rate == 0 || rate > 10_000 { return }
+    if net(hops, paid.mint, true) is .Some(used) && used < paid.amount && is_share(paid.amount - used, paid.amount, rate) {
+        add_fee(mut fees, .Platform, paid.mint, paid.amount - used)
+    }
+    if net(hops, got.mint, false) is .Some(made) && made > got.amount && is_share(made - got.amount, made, rate) {
+        add_fee(mut fees, .Platform, got.mint, made - got.amount)
+    }
+}
+
+/// What the hops used of a token beyond what they made of it, or made beyond what they used.
+priv fn net(hops: [jupiter.Hop], mint: Pubkey, used: bool) -> Option<u64> {
+    let went: u64 = 0
+    let came: u64 = 0
+    for h in hops {
+        if h.input_mint == mint { went = sum(went, h.input_amount)? }
+        if h.output_mint == mint { came = sum(came, h.output_amount)? }
+    }
+    let (more, less) = if used { (went, came) } else { (came, went) }
+    if more < less { .None } else { .Some(more - less) }
+}
+
+/// Whether `part` is `rate` hundredths of a percent of `whole`, rounded either way.
+priv fn is_share(part: u64, whole: u64, rate: u64) -> bool {
+    // in two parts, so that the product fits
+    let rest = whole % 10_000 * rate
+    let low = whole / 10_000 * rate + rest / 10_000
+    part == low || (rest % 10_000 != 0 && part == low + 1)
+}
+
+/// The pool of a route with one hop, if it is in a venue that this library reads.
+priv fn Receipt.only_pool(r: Receipt, steps: [Step], at: u64, end: u64, hops: u64, records: Records) -> Option<Pubkey> {
+    if hops != 1 { return .None }
+    let pool: Option<Pubkey> = .None
+    for i in at + 1..end {
+        if r.pool_trade(steps, i, end_of(steps, i), records) is .Some(f) {
+            if pool.is_some() { return .None }
+            pool = f.pool
+        }
+    }
+    pool
+}

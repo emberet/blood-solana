@@ -1,4 +1,5 @@
-/// Well-known mainnet addresses. `ids_tests.blood` checks each one against its base58 text.
+/// Well-known mainnet addresses. `ids_tests.blood` and `venue_ids_tests.blood` check each one
+/// against its base58 text.
 namespace solana.ids
 
 /// The System program: creates accounts and moves SOL. `11111111111111111111111111111111`
@@ -49,3 +50,38 @@ pub const PUMP_FUN: solana.Pubkey = solana.Pubkey { bytes: [
     81, 137, 203, 151, 245, 210, 255, 59, 101, 93, 43, 182, 253, 109, 24, 176,
 ] }
 
+/// pump.fun's PumpSwap pools, where coins trade after the bonding curve. `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA`
+pub const PUMP_SWAP: solana.Pubkey = solana.Pubkey { bytes: [
+    12, 20, 222, 252, 130, 94, 198, 118, 148, 37, 8, 24, 187, 101, 64, 101,
+    244, 41, 141, 49, 86, 213, 113, 180, 212, 248, 9, 12, 24, 233, 168, 99,
+] }
+
+/// Raydium's standard pools, AMM v4. `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`
+pub const RAYDIUM_AMM: solana.Pubkey = solana.Pubkey { bytes: [
+    75, 217, 73, 196, 54, 2, 195, 63, 32, 119, 144, 237, 22, 163, 82, 76,
+    161, 185, 151, 92, 241, 33, 162, 169, 12, 255, 236, 125, 248, 182, 138, 205,
+] }
+
+/// Raydium's newer standard pools, CPMM. `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C`
+pub const RAYDIUM_CPMM: solana.Pubkey = solana.Pubkey { bytes: [
+    169, 42, 90, 139, 79, 41, 89, 82, 132, 37, 80, 170, 147, 253, 91, 149,
+    181, 172, 230, 168, 235, 146, 12, 147, 148, 46, 67, 105, 12, 32, 236, 115,
+] }
+
+/// Raydium's concentrated pools, CLMM. `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK`
+pub const RAYDIUM_CLMM: solana.Pubkey = solana.Pubkey { bytes: [
+    165, 213, 202, 158, 4, 207, 93, 181, 144, 183, 20, 186, 47, 227, 44, 177,
+    89, 19, 63, 193, 193, 146, 183, 34, 87, 253, 7, 211, 156, 176, 64, 30,
+] }
+
+/// Raydium LaunchLab, where new coins trade on a curve. `LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj`
+pub const RAYDIUM_LAUNCHLAB: solana.Pubkey = solana.Pubkey { bytes: [
+    5, 4, 59, 149, 77, 202, 38, 225, 239, 145, 181, 44, 79, 143, 137, 175,
+    138, 111, 90, 200, 198, 33, 86, 241, 113, 207, 15, 33, 172, 81, 201, 34,
+] }
+
+/// Jupiter's swap program, version 6. `JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4`
+pub const JUPITER: solana.Pubkey = solana.Pubkey { bytes: [
+    4, 121, 213, 91, 242, 49, 192, 110, 238, 116, 197, 110, 206, 104, 21, 7,
+    253, 177, 178, 222, 163, 244, 142, 81, 2, 177, 205, 162, 86, 188, 19, 143,
+] }

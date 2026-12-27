@@ -105,6 +105,9 @@ priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { 
     good.body
 }
 
+/// `Endpoint.send` for the other files of this package.
+priv fn call_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Error } { e.send(method, params)? }
+
 priv fn refusal(body: [u8]) -> Option<Error> {
     let found = try read_refusal(body)
     match found {

@@ -1,0 +1,190 @@
+/// Real mainnet transactions, saved in `testdata/trades` by `tools/trade_data.py`. That tool also
+/// proved each expected trade against the balances the chain recorded.
+namespace solana.rpc
+
+priv const VENUES: [str; 7] = ["pump_fun", "pump_swap", "raydium_amm", "raydium_cpmm", "raydium_clmm", "raydium_launchlab", "jupiter"]
+
+/// Tests run from the top of the repository or from this package's folder.
+priv fn trade_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/trades/$name"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+}
+
+priv fn receipts(name: str) -> Vec<solana.Receipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let out: Vec<solana.Receipt> = []
+    let text = trade_data("$name.jsonl")?
+    for line in std.text.split_views(text, "\n") {
+        if line.is_empty() { continue }
+        if read_receipt(std.bytes.of_str(line))? is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// Everything in a trade, in the form of `expected.tsv`.
+priv fn trade_line(t: solana.Trade) -> str {
+    let pool = if t.pool is .Some(p) { "$p" } else { "-" }
+    let out = "${t.signature}\t${t.slot}\t${t.venue}\t$pool\t${t.trader}\t${t.token_in}\t${t.amount_in}\t${t.token_out}\t${t.amount_out}\t"
+    if t.fees.is_empty() { out.push("-") }
+    for i in 0..t.fees.len() {
+        let f = t.fees[i]
+        if i > 0 { out.push(",") }
+        let kind = match f.kind {
+            .Pool => "pool"
+            .Protocol => "protocol"
+            .Creator => "creator"
+            .Cashback => "cashback"
+            .Platform => "platform"
+            .Token => "token"
+        }
+        out.push("$kind:${f.mint}:${f.amount}")
+    }
+    out
+}
+
+test "trades: every saved mainnet trade reads exactly as expected" {
+    provide { std.sys.Host } {
+        let expected = trade_data("expected.tsv")?
+        let want: Set<str> = .new()
+        for line in std.text.split_views(expected, "\n") {
+            if !line.is_empty() { let _ = want.insert(line.to_owned()) }
+        }
+        let seen: Set<str> = .new()
+        for name in VENUES {
+            let all = receipts(name)?
+            assert all.len() >= 20
+            for r in all {
+                let trades = r.trades()
+                assert !trades.is_empty()
+                for t in trades {
+                    let line = trade_line(t)
+                    std.test.assert_eq("this trade is expected: $line", want.contains(line), true)
+                    let _ = seen.insert(move line)
+                }
+            }
+        }
+        assert seen.len() == want.len()
+    }
+}
+
+test "trades: what AMM v4 logs agrees with what its transfers moved" {
+    provide { std.sys.Host } {
+        let compared: u64 = 0
+        for r in receipts("raydium_amm")? {
+            let logged: Vec<solana.raydium.AmmSwap> = []
+            for line in r.logs {
+                if solana.raydium.AmmSwap.from_log(line) is .Some(s) { logged.push(s) }
+            }
+            let trades: Vec<solana.Trade> = []
+            for t in move r.trades() {
+                if t.venue is .RaydiumAmm { trades.push(t) }
+            }
+            // a swap inside a Jupiter route is logged but is not a trade of its own
+            if logged.len() != trades.len() { continue }
+            for i in 0..trades.len() {
+                assert logged[i].amount_in == trades[i].amount_in && logged[i].amount_out == trades[i].amount_out
+                compared += 1
+            }
+        }
+        assert compared >= 20
+    }
+}
+
+/// Changes one thing at random in what a server said about a transaction.
+priv fn damage(mut r: solana.Receipt, mut rng: std.rand.Rng) {
+    let n = r.inner.len()
+    if n == 0 { return }
+    let i = rng.below(n)
+    let value = rng.below(256).to_u8()
+    match rng.below(12) {
+        0 => r.inner[i].depth = rng.below(12)
+        1 => r.inner[i].under = rng.below(12)
+        2 => r.inner[i].instruction.program_index = value
+        3 => {
+            let size = r.inner[i].instruction.accounts.len()
+            if size > 0 { r.inner[i].instruction.accounts[rng.below(size)] = value }
+        }
+        4 | 5 => {
+            let size = r.inner[i].instruction.data.len()
+            if size > 0 { r.inner[i].instruction.data[rng.below(size)] = value }
+        }
+        6 => r.inner[i].instruction.data.truncate(rng.below(40))
+        7 => r.inner[i].instruction.accounts.truncate(rng.below(8))
+        8 => r.inner.truncate(i)
+        9 => {
+            let size = r.logs.len()
+            if size > 0 { r.logs[rng.below(size)] = "Program data: ////" }
+        }
+        10 => {
+            let size = r.tokens_after.len()
+            if size > 0 { r.tokens_after[rng.below(size)].amount = rng.next() }
+        }
+        _ => {
+            let own = r.transaction.message.instructions.len()
+            let at = rng.below(own)
+            r.transaction.message.instructions[at].accounts.truncate(rng.below(20))
+        }
+    }
+}
+
+test "trades: damaged records never crash it" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        for name in VENUES {
+            for r in receipts(name)? {
+                for _ in 0..12 {
+                    let bad = r.clone()
+                    for _ in 0..rng.below(4) + 1 { damage(mut bad, mut rng) }
+                    let _ = bad.trades()
+                }
+            }
+        }
+    }
+}
+
+test "receipt: damaged replies are an error or a receipt, never a crash" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let text = trade_data("pump_fun.jsonl")?
+        for line in std.text.split_views(text, "\n") {
+            if line.is_empty() { continue }
+            for _ in 0..6 {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(std.bytes.of_str(line))
+                for _ in 0..rng.below(3) + 1 { bytes[rng.below(bytes.len())] = rng.below(256).to_u8() }
+                if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len())) }
+                if (try read_receipt(bytes)) is .Ok(.Some(r)) { let _ = r.trades() }
+            }
+        }
+    }
+}
+
+test "receipt: it asks for the transaction, and null means the server does not have it" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":null,"id":1}"#)
+        let id = solana.Signature { bytes: [7; 64] }
+        let e = Endpoint { commitment: .Processed, ..Endpoint.new(MAINNET) }
+        assert e.receipt(id)?.is_none() && e.trades(id)?.is_none()
+        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$id\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"confirmed\"}]}"
+    }
+}
+
+test "receipt: a refusal and a strange reply are errors" {
+    assert (try read_receipt(std.bytes.of_str(r#"{"error":{"code":-32004,"message":"not yet"}}"#))) is .Err(.Refused { .. })
+    assert (try read_receipt(std.bytes.of_str(r#"{"result":{"slot":1,"transaction":["AA==","base64"],"meta":null}}"#))) is .Err(.BadReply(_))
+    assert (try read_receipt([])) is .Err(.BadReply(_))
+}
+
+/// The first saved pump.fun reply, with one piece of its text changed.
+priv fn changed(from: str, to: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = trade_data("pump_fun.jsonl")?
+    let line = std.text.split_views(text, "\n")[0].to_owned()
+    assert line.contains(from)
+    std.text.replace(line, from, to)
+}
+
+test "receipt: depths a server left out are unknown, and then no trade is read" {
+    provide { std.sys.Host } {
+        let .Some(r) = read_receipt(std.bytes.of_str(changed("\"stackHeight\":2", "\"stackHeight\":null")?))? else { fail NotFound {} }
+        assert (r.inner.any { x => x.depth == 0 }) && r.trades().is_empty()
+    }
+}

@@ -1,0 +1,376 @@
+/// Made-up transactions for what real ones cannot be relied on to have. `rpc/trades_tests.blood`
+/// has the real ones.
+namespace solana
+
+/// Account number `n` of the pretend transactions, unless it is one of the programs below.
+priv fn addr(n: u8) -> Pubkey { Pubkey { bytes: std.crypto.sha256([n]) } }
+
+// where the pretend transactions keep each account
+const TRADER: u8 = 0
+const POOL: u8 = 1
+const MINT_A: u8 = 2
+const MINT_B: u8 = 3
+const TRADER_A: u8 = 4
+const TRADER_B: u8 = 5
+const POOL_A: u8 = 6
+const POOL_B: u8 = 7
+const OTHER: u8 = 8
+const CPMM: u8 = 9
+const TOKEN_1: u8 = 10
+const TOKEN_2: u8 = 11
+const JUP: u8 = 12
+const STRANGER: u8 = 13
+const PUMP: u8 = 14
+
+priv fn keys() -> Vec<Pubkey> {
+    let out: Vec<Pubkey> = []
+    for i in 0..9 { out.push(addr(i.to_u8())) }
+    out.push(ids.RAYDIUM_CPMM)
+    out.push(ids.TOKEN)
+    out.push(ids.TOKEN_2022)
+    out.push(ids.JUPITER)
+    out.push(addr(13))
+    out.push(ids.PUMP_FUN)
+    out
+}
+
+priv fn ran(program: u8, accounts: [u8], data: [u8]) -> CompiledInstruction {
+    CompiledInstruction { program_index: program, accounts: accounts.to_vec(), data: data.to_vec() }
+}
+
+priv fn inner(depth: u64, program: u8, accounts: [u8], data: [u8]) -> InnerInstruction {
+    InnerInstruction { under: 0, depth, instruction: ran(program, accounts, data) }
+}
+
+/// A plain transfer.
+priv fn sends(amount: u64) -> Vec<u8> {
+    let out: Vec<u8> = [3]
+    out.push_u64_le(amount)
+    out
+}
+
+priv fn holds(account: u8, mint: u8, amount: u64) -> TokenBalance {
+    TokenBalance { account: account.to_u64(), mint: addr(mint), owner: .None, amount, decimals: 6 }
+}
+
+priv fn receipt(move first: CompiledInstruction, move under: Vec<InnerInstruction>, move before: Vec<TokenBalance>, move after: Vec<TokenBalance>) -> Receipt {
+    let header = Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
+    let message = Message { version: .Legacy, header, keys: keys(), recent_blockhash: addr(200), instructions: [first], lookups: [], config: Config {} }
+    Receipt {
+        transaction: Transaction { signatures: [Signature { bytes: [7; 64] }], message }
+        slot: 5
+        failed: false
+        fee: 5_000
+        loaded_writable: []
+        loaded_readonly: []
+        inner: under
+        logs: []
+        tokens_before: before
+        tokens_after: after
+        lamports_before: []
+        lamports_after: []
+    }
+}
+
+/// CPMM's `swap_base_input`, with only the accounts that are read.
+priv fn cpmm_swap() -> CompiledInstruction {
+    ran(CPMM, [TRADER, OTHER, OTHER, POOL, TRADER_A, TRADER_B, POOL_A, POOL_B, TOKEN_1, TOKEN_1, MINT_A, MINT_B, OTHER], [143, 190, 90, 218, 196, 30, 51, 222])
+}
+
+/// 100 of A for 40 of B.
+priv fn plain_swap() -> Receipt {
+    receipt(cpmm_swap(), [
+        inner(2, TOKEN_1, [TRADER_A, POOL_A, TRADER], sends(100))
+        inner(2, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))
+    ], [holds(TRADER_A, MINT_A, 100), holds(POOL_B, MINT_B, 900)], [holds(POOL_A, MINT_A, 100), holds(TRADER_B, MINT_B, 40), holds(POOL_B, MINT_B, 860)])
+}
+
+test "trades: a swap has both sides, the pool and the trader" {
+    let got = plain_swap().trades()
+    assert got.len() == 1
+    let t = got[0]
+    assert t.venue == .RaydiumCpmm && t.pool == .Some(addr(POOL)) && t.trader == addr(TRADER)
+    assert t.token_in == addr(MINT_A) && t.amount_in == 100 && t.token_out == addr(MINT_B) && t.amount_out == 40
+    assert t.fees.is_empty() && t.slot == 5 && t.signature == Signature { bytes: [7; 64] }
+}
+
+test "trades: none in a transaction that failed" {
+    let r = plain_swap()
+    r.failed = true
+    assert r.trades().is_empty()
+}
+
+test "trades: a swap with a side missing is left out" {
+    let r = plain_swap()
+    let _ = r.inner.pop()?
+    assert r.trades().is_empty()
+}
+
+test "trades: a swap whose accounts name other tokens is left out" {
+    let r = plain_swap()
+    r.transaction.message.instructions[0].accounts[11] = MINT_A
+    assert r.trades().is_empty()
+}
+
+test "trades: instructions whose depth is unknown or impossible give nothing" {
+    for depth in [0u64, 1, 3, 9] {
+        let r = plain_swap()
+        r.inner[0].depth = depth
+        assert r.trades().is_empty()
+    }
+    // and one that ran under an instruction that is not there
+    let r = plain_swap()
+    r.inner[1].under = 1
+    assert r.trades().is_empty()
+}
+
+test "trades: transfers in a batch count like others" {
+    // 255, then for each: accounts, bytes, data
+    let batch: Vec<u8> = [255, 3, 9]
+    batch.push_bytes(sends(100))
+    batch.push(3)
+    batch.push(9)
+    batch.push_bytes(sends(40))
+    let r = plain_swap()
+    r.inner = [inner(2, TOKEN_1, [TRADER_A, POOL_A, TRADER, POOL_B, TRADER_B, POOL], batch)]
+    assert r.trades() == plain_swap().trades()
+    // a batch that does not add up makes the whole transaction unreadable
+    for cut in [1u64, 8, 11, 12] {
+        let broken = r.clone()
+        broken.inner[0].instruction.data.truncate(batch.len() - cut)
+        assert broken.trades().is_empty()
+    }
+    let short = r.clone()
+    let _ = short.inner[0].instruction.accounts.pop()?
+    assert short.trades().is_empty()
+}
+
+test "trades: what a token keeps of a transfer is not counted as received" {
+    // the pool sent 40 of B, and only 36 arrived
+    let r = plain_swap()
+    r.inner[1].instruction.program_index = TOKEN_2
+    r.tokens_after[1].amount = 36
+    assert r.trades()[0].amount_out == 36
+    // with a second transfer in, nobody can say which of them lost how much
+    r.inner.push(inner(2, TOKEN_2, [OTHER, TRADER_B, OTHER], sends(10)))
+    r.tokens_after[1].amount = 45
+    assert r.trades().is_empty()
+    // unless nothing was lost
+    r.tokens_after[1].amount = 50
+    assert r.trades()[0].amount_out == 50
+}
+
+test "trades: change that comes back is not counted as paid" {
+    let r = plain_swap()
+    r.inner.push(inner(2, TOKEN_1, [POOL_A, TRADER_A, POOL], sends(30)))
+    assert r.trades()[0].amount_in == 70
+}
+
+// ---- Jupiter ----
+
+const EVENT: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d]
+
+/// Jupiter's record of these hops: what went in and came out, with their amounts.
+priv fn hops(list: [(u8, u64, u8, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(EVENT)
+    out.push_bytes(jupiter.SWAPS_EVENT_TAG)
+    out.push_u32_le(list.len().to_u32())
+    for h in list {
+        let (from, paid, to, got) = h
+        out.push_bytes(addr(from).bytes)
+        out.push_u64_le(paid)
+        out.push_bytes(addr(to).bytes)
+        out.push_u64_le(got)
+        out.push_bytes(ids.RAYDIUM_CPMM.bytes)
+    }
+    out
+}
+
+/// `route_v2` from `source` to `dest`, taking `fee` hundredths of a percent.
+priv fn route(source: u8, dest: u8, mint_in: u8, mint_out: u8, fee: u16) -> CompiledInstruction {
+    let data: Vec<u8> = [187, 100, 250, 204, 49, 196, 175, 20]
+    data.push_u64_le(100)
+    data.push_u64_le(40)
+    data.push_u16_le(50)
+    data.push_u16_le(fee)
+    ran(JUP, [TRADER, source, dest, mint_in, mint_out, TOKEN_1, TOKEN_1, JUP, OTHER, JUP], data)
+}
+
+/// The plain swap again, but run by a Jupiter route.
+priv fn routed(fee: u16, record: [u8]) -> Receipt {
+    let r = plain_swap()
+    let swap = r.transaction.message.instructions[0].clone()
+    r.transaction.message.instructions = [route(TRADER_A, TRADER_B, MINT_A, MINT_B, fee)]
+    r.inner = [
+        InnerInstruction { under: 0, depth: 2, instruction: swap }
+        inner(3, TOKEN_1, [TRADER_A, POOL_A, TRADER], sends(100))
+        inner(3, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))
+        inner(2, JUP, [OTHER], record)
+    ]
+    r
+}
+
+test "trades: a Jupiter route counts once, and the pool inside it is not listed again" {
+    let got = routed(0, hops([(MINT_A, 100, MINT_B, 40)])).trades()
+    assert got.len() == 1
+    assert got[0].venue == .Jupiter && got[0].amount_in == 100 && got[0].amount_out == 40 && got[0].fees.is_empty()
+    // a single hop through a venue this library reads names its pool
+    assert got[0].pool == .Some(addr(POOL))
+    let two = routed(0, hops([(MINT_A, 100, OTHER, 7), (OTHER, 7, MINT_B, 40)])).trades()
+    assert two.len() == 1 && two[0].pool.is_none()
+}
+
+test "trades: a route that cannot be read hides its pools too, so they are not counted as trades" {
+    // no record of the hops
+    assert routed(0, [1, 2, 3]).trades().is_empty()
+    // hops that start with another token
+    assert routed(0, hops([(OTHER, 100, MINT_B, 40)])).trades().is_empty()
+    // an instruction Jupiter may add one day
+    let r = routed(0, hops([(MINT_A, 100, MINT_B, 40)]))
+    r.transaction.message.instructions[0].data[0] = 1
+    assert r.trades().is_empty()
+}
+
+test "trades: a program that only pretends to be Jupiter hides nothing" {
+    let r = routed(0, hops([(MINT_A, 100, MINT_B, 40)]))
+    r.transaction.message.instructions[0].program_index = STRANGER
+    let got = r.trades()
+    assert got.len() == 1 && got[0].venue == .RaydiumCpmm
+}
+
+test "trades: a platform fee is listed only if it is what the route's rate comes to" {
+    // the last hop gave 41, the fee took 1 of it, and that is 2.5% rounded
+    let one = routed(250, hops([(MINT_A, 100, MINT_B, 41)])).trades()
+    assert one[0].amount_out == 40 && one[0].fees == [TradeFee { kind: .Platform, mint: addr(MINT_B), amount: 1 }]
+    // taken from what the trader paid
+    let two = routed(300, hops([(MINT_A, 97, MINT_B, 40)])).trades()
+    assert two[0].amount_in == 100 && two[0].fees == [TradeFee { kind: .Platform, mint: addr(MINT_A), amount: 3 }]
+    // some other difference is not called a fee
+    let three = routed(300, hops([(MINT_A, 90, MINT_B, 40)])).trades()
+    assert three[0].amount_in == 100 && three[0].fees.is_empty()
+}
+
+test "trades: a fee taken back out of the trader's account comes off what it got" {
+    let r = routed(0, hops([(MINT_A, 100, MINT_B, 40)]))
+    r.inner.push(inner(2, TOKEN_1, [TRADER_B, OTHER, TRADER], sends(4)))
+    assert r.trades()[0].amount_out == 36
+}
+
+/// A to B and back to A, with one account at both ends.
+priv fn round_trip(record: [u8]) -> Receipt {
+    receipt(route(TRADER_A, TRADER_A, MINT_A, MINT_A, 0), [
+        inner(2, TOKEN_1, [TRADER_A, POOL_A, TRADER], sends(100))
+        inner(2, TOKEN_1, [POOL_A, TRADER_A, POOL], sends(103))
+        inner(2, JUP, [OTHER], record)
+    ], [holds(TRADER_A, MINT_A, 100)], [holds(TRADER_A, MINT_A, 103)])
+}
+
+test "trades: a route back to its first token has both sides" {
+    let got = round_trip(hops([(MINT_A, 100, MINT_B, 40), (MINT_B, 40, MINT_A, 103)])).trades()
+    assert got.len() == 1 && got[0].amount_in == 100 && got[0].amount_out == 103 && got[0].token_in == got[0].token_out
+}
+
+test "trades: a route that passes through its first token on the way back is left out" {
+    let through = hops([(MINT_A, 100, MINT_B, 40), (MINT_B, 40, MINT_A, 101), (MINT_A, 101, OTHER, 9), (OTHER, 9, MINT_A, 103)])
+    assert round_trip(through).trades().is_empty()
+}
+
+test "jupiter: a record that claims more hops than it has is refused" {
+    let r = hops([(MINT_A, 1, MINT_B, 2)])
+    assert jupiter.Hop.parse_all(r) is .Some(one) && one.len() == 1
+    for n in [2u8, 255] {
+        let more = r.clone()
+        more[16] = n
+        assert jupiter.Hop.parse_all(more).is_none()
+    }
+    let huge = r.clone()
+    for i in 16..20 { huge[i] = 255 }
+    assert jupiter.Hop.parse_all(huge).is_none()
+}
+
+// ---- pump.fun ----
+
+/// `TradeEvent` with every field up to the fees, and `extra` after them.
+priv fn curve_event(is_buy: bool, fee: u64, creator_fee: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(EVENT)
+    out.push_bytes(pump.TRADE_EVENT_TAG)
+    out.push_bytes(addr(MINT_B).bytes)
+    out.push_u64_le(1_000)
+    out.push_u64_le(40)
+    out.push(if is_buy { 1 } else { 0 })
+    out.push_bytes(addr(TRADER).bytes)
+    out.push_u64_le(77)
+    for _ in 0..4 { out.push_u64_le(0) }
+    out.push_bytes(addr(OTHER).bytes)
+    out.push_u64_le(95)
+    out.push_u64_le(fee)
+    out.push_bytes(addr(OTHER).bytes)
+    out.push_u64_le(30)
+    out.push_u64_le(creator_fee)
+    out
+}
+
+priv fn after_event(tokens: u64, quote: u64, fee: u64, creator_fee: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(EVENT)
+    out.push_bytes(pump.AFTER_CURVE_TAG)
+    out.push_bytes(addr(TRADER).bytes)
+    out.push_bytes(addr(MINT_B).bytes)
+    out.push_bytes(addr(POOL).bytes)
+    out.push_bytes(ids.SYSTEM.bytes)
+    for n in [77u64, tokens, quote, 95, fee, 30, creator_fee, 0, 0, 0, 0, 0, 0] { out.push_u64_le(n) }
+    out
+}
+
+/// `buy`, which spends SOL without a token transfer.
+priv fn curve_buy() -> Receipt {
+    receipt(ran(PUMP, [OTHER, OTHER, MINT_B, POOL, POOL_B, TRADER_B, TRADER, OTHER], [102, 6, 61, 18, 1, 218, 235, 234]), [
+        inner(2, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))
+        inner(2, PUMP, [OTHER], curve_event(true, 10, 3))
+    ], [holds(POOL_B, MINT_B, 900)], [holds(TRADER_B, MINT_B, 40), holds(POOL_B, MINT_B, 860)])
+}
+
+test "trades: fees come on top of a pump.fun buy" {
+    let got = curve_buy().trades()
+    assert got.len() == 1
+    let t = got[0]
+    assert t.venue == .PumpFun && t.pool == .Some(addr(POOL)) && t.token_in == ids.WRAPPED_SOL && t.amount_in == 1_013 && t.amount_out == 40
+    assert t.fees == [TradeFee { kind: .Protocol, mint: ids.WRAPPED_SOL, amount: 10 }, TradeFee { kind: .Creator, mint: ids.WRAPPED_SOL, amount: 3 }]
+}
+
+test "trades: a buy that finishes a curve counts both of its parts" {
+    let r = curve_buy()
+    r.inner.push(inner(2, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(8)))
+    r.inner.push(inner(2, PUMP, [OTHER], after_event(8, 200, 2, 1)))
+    let t = r.trades()[0]
+    assert t.amount_in == 1_013 + 203 && t.amount_out == 48
+    assert t.fees == [TradeFee { kind: .Protocol, mint: ids.WRAPPED_SOL, amount: 12 }, TradeFee { kind: .Creator, mint: ids.WRAPPED_SOL, amount: 4 }]
+}
+
+test "trades: a record that the venue did not send is not believed" {
+    // sent by another program
+    let r = curve_buy()
+    r.inner[1].instruction.program_index = STRANGER
+    assert r.trades().is_empty()
+    // a sale's record under a buy
+    let other = curve_buy()
+    other.inner[1].instruction.data = curve_event(false, 10, 3)
+    assert other.trades().is_empty()
+    // amounts too large to add up
+    let huge = curve_buy()
+    huge.inner[1].instruction.data = curve_event(true, std.u64.MAX, 3)
+    assert huge.trades().is_empty()
+}
+
+test "pump: a record from before the fees is a TradeEvent but not a CurveTrade" {
+    let whole = curve_event(true, 10, 3)
+    let old = whole[..16 + 89 + 32]
+    assert pump.TradeEvent.parse(old).is_some() && pump.CurveTrade.parse(old).is_none()
+    // before creators had a fee
+    let .Some(later) = pump.CurveTrade.parse(whole[..whole.len() - 48]) else { fail NotFound {} }
+    assert later.protocol_fee == 10 && later.creator_fee == 0
+    // cut in the middle of a field
+    assert pump.CurveTrade.parse(whole[..whole.len() - 1]).is_none()
+}
