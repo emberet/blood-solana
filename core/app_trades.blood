@@ -1,0 +1,165 @@
+/// The trades of a wallet, with the ones that an app made for it.
+namespace solana
+
+priv fn wallet_trades(r: Receipt, wallet: Pubkey) -> Vec<Trade> {
+    let out: Vec<Trade> = []
+    if r.failed { return out }
+    let steps = steps_of(r) ?? return out
+    let all = trades_at(r, steps) ?? return out
+    let at: u64 = 0
+    let next: u64 = 0
+    // one instruction of the message after another
+    while at < steps.len() {
+        let end = end_of(steps, at)
+        let group: Vec<Trade> = []
+        let is_own = false
+        while next < all.len() && all[next].at < end {
+            if all[next].trade.trader == wallet { is_own = true }
+            group.push(all[next].trade.clone())
+            next += 1
+        }
+        if is_own {
+            for t in group { if t.trader == wallet { out.push(t.clone()) } }
+        } else if !group.is_empty() {
+            if made_for(r, steps, at, end, wallet, group) is .Some(made) {
+                for t in move made { out.push(t) }
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// The trades of one instruction as `wallet` made them, if an app made them for it.
+priv fn made_for(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey, trades: [Trade]) -> Option<Vec<Trade>> {
+    // what all the trades together used and made: one token each
+    let of_trades = Balance { sums: [] }
+    for t in trades {
+        if t.token_in == t.token_out { return .None }
+        of_trades.add(t.token_in, t.amount_in, false)
+        of_trades.add(t.token_out, t.amount_out, true)
+    }
+    let (used, made) = of_trades.exchange()?
+    // and what the wallet gave and got: the same two
+    let (gave, got) = wallet_flows(r, steps, at, end, wallet)?.exchange()?
+    if gave.mint != used.mint || got.mint != made.mint || gave.amount < used.amount || got.amount > made.amount { return .None }
+    let out: Vec<Trade> = []
+    for t in trades { out.push(Trade { trader: wallet, ..t.clone() }) }
+    let first = out.find_index { t => t.token_in == used.mint }?
+    let last = out.len() - 1
+    while out[last].token_out != made.mint { last -= 1 }
+    let paid = gave.amount - used.amount
+    let kept = made.amount - got.amount
+    if kept >= out[last].amount_out { return .None }
+    out[first].amount_in = sum(out[first].amount_in, paid)?
+    add_fee(mut out[first].fees, .Platform, used.mint, paid)
+    out[last].amount_out -= kept
+    add_fee(mut out[last].fees, .Platform, made.mint, kept)
+    .Some(out)
+}
+
+/// What came and went, for each token.
+priv struct Balance { sums: Vec<Moved> }
+
+priv fn Balance.add(mut b: Balance, mint: Pubkey, amount: u64, came: bool) {
+    for m in mut b.sums {
+        if m.mint != mint { continue }
+        if m.came == came {
+            m.amount = m.amount.saturating_add(amount)
+        } else if m.amount >= amount {
+            m.amount -= amount
+        } else {
+            m.amount = amount - m.amount
+            m.came = came
+        }
+        return
+    }
+    b.sums.push(Moved { mint, amount, came })
+}
+
+/// The one token that went and the one that came, if that is all there was.
+priv fn Balance.exchange(b: Balance) -> Option<(Moved, Moved)> {
+    let gave: Option<Moved> = .None
+    let got: Option<Moved> = .None
+    for m in b.sums {
+        if m.amount == 0 { continue }
+        if m.came {
+            if got.is_some() { return .None }
+            got = .Some(m)
+        } else {
+            if gave.is_some() { return .None }
+            gave = .Some(m)
+        }
+    }
+    .Some((gave?, got?))
+}
+
+/// The tokens that passed between the wallet and others during these steps, as the instructions say.
+/// Plain SOL counts if it was wrapped on the way in, or came as such on the way out. `.None` if an
+/// amount cannot be told.
+priv fn wallet_flows(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubkey) -> Option<Balance> {
+    let own = wallet_accounts(r, wallet)
+    // accounts that were opened and closed again are in no list of balances
+    for step in steps { if opened_for(step, r, wallet) is .Some(i) && !(own.any { x => x == i }) { own.push(i) } }
+    let out = Balance { sums: [] }
+    for i in at..end {
+        let step = steps[i]
+        if step.program == ids.SYSTEM {
+            // SOL from someone else's account to the wallet
+            let to = account_at(step, 1) ?? continue
+            let from = account_at(step, 0) ?? continue
+            if r.key(to) == .Some(wallet) && r.key(from) != .Some(wallet) && !(own.any { x => x == from }) && sol_sent_to(step, to) is .Some(n) { out.add(ids.WRAPPED_SOL, n, true) }
+            continue
+        }
+        let is_token = step.program == ids.TOKEN || step.program == ids.TOKEN_2022
+        if !is_token || step.data.is_empty() { continue }
+        if step.data[0] == 9 || step.data[0] == 45 {
+            // a wrapped SOL account of someone else, closed or unwrapped to the wallet
+            let from = account_at(step, 0)?
+            if account_at(step, 1) is .Some(to) && r.key(to) == .Some(wallet) && !(own.any { x => x == from }) {
+                let has = tokens_at(r, steps, i, from)?
+                let amount = if step.data[0] == 45 && move_in(steps, i) is .Some(m) && m.amount is .Some(n) { n } else { has }
+                out.add(ids.WRAPPED_SOL, amount, true)
+            }
+            continue
+        }
+        let .Some(m) = move_in(steps, i) else { continue }
+        if m.source == m.dest { continue }
+        let from_wallet = if m.is_sol && m.source.is_none() {
+            // wrapping: the step before sent the SOL
+            i > 0 && account_at(steps[i - 1], 0) is .Some(payer) && r.key(payer) == .Some(wallet)
+        } else {
+            m.source is .Some(s) && own.any { x => x == s }
+        }
+        let to_wallet = m.dest is .Some(d) && own.any { x => x == d }
+        if from_wallet == to_wallet { continue }
+        let mint = mint_of_move(r, m)?
+        let amount = m.amount?
+        if to_wallet { out.add(mint, if m.may_be_taxed { arrived(r, steps, m.dest?, amount)? } else { amount }, true) } else { out.add(mint, amount, false) }
+    }
+    .Some(out)
+}
+
+/// The account that this step opened for `wallet`, if it did.
+priv fn opened_for(step: Step, r: Receipt, wallet: Pubkey) -> Option<u64> {
+    if (step.program != ids.TOKEN && step.program != ids.TOKEN_2022) || step.data.is_empty() { return .None }
+    let is_for = match step.data[0] {
+        // InitializeAccount names the owner by its account, and the two after it in their data
+        1 => r.key(account_at(step, 2)?) == .Some(wallet)
+        16 | 18 => step.data.len() >= 33 && std.slice.eq(step.data[1..33], wallet.bytes)
+        _ => false
+    }
+    if is_for { account_at(step, 0) } else { .None }
+}
+
+/// The tokens that an account held just before step `at`.
+priv fn tokens_at(r: Receipt, steps: [Step], at: u64, account: u64) -> Option<u64> {
+    let came = held(r.tokens_before, account)
+    let left: u64 = 0
+    for i in 0..at {
+        let .Some(m) = move_in(steps, i) else { continue }
+        if m.dest == .Some(account) { came = sum(came, m.amount?)? }
+        if m.source == .Some(account) { left = sum(left, m.amount?)? }
+    }
+    if left > came { .None } else { .Some(came - left) }
+}

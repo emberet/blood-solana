@@ -197,6 +197,9 @@ priv fn move_in(steps: [Step], i: u64) -> Option<Move> {
     }
 }
 
+/// `Receipt.after_tax` for other files.
+priv fn arrived(r: Receipt, all: [Step], account: u64, sent: u64) -> Option<u64> { r.after_tax(all, account, sent) }
+
 /// The lamports a step sent to this account, if it is a plain transfer to it.
 priv fn sol_sent_to(step: Step, account: u64) -> Option<u64> {
     if step.program != ids.SYSTEM || step.data.len() != 12 || account_at(step, 1) != .Some(account) { return .None }
@@ -283,6 +286,9 @@ priv fn Receipt.mint_of_move(r: Receipt, m: Move) -> Option<Pubkey> {
     if m.dest is .Some(i) { return r.mint_of(i) }
     .None
 }
+
+/// `Receipt.mint_of_move` for other files.
+priv fn mint_of_move(r: Receipt, m: Move) -> Option<Pubkey> { r.mint_of_move(m) }
 
 /// A Token-2022 token can keep a part of each transfer, and the instruction does not say so. The
 /// account's balance does: if it grew by less than what was sent, the token kept the rest. That

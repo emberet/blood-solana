@@ -1,0 +1,161 @@
+/// Saves every trade a wallet made as a CSV file. It only reads.
+///
+///     blood run examples.history.main -- WALLET trades.csv [PROGRESS_FILE]
+///
+/// With a progress file it can be stopped at any time, and goes on from there when it is run again.
+/// Run it again after it has finished, and it adds what happened since.
+///
+/// It uses Solana's public server, which answers a few requests a second, and each transaction takes
+/// one. To use a provider, put its address in SOLANA_RPC_URL. It is not printed or saved, because it
+/// can hold a key.
+namespace examples.history
+
+/// How many requests to make between two saves.
+priv const SAVE_EVERY: u64 = 200
+
+/// An amount with its decimals, such as `1.500000` for 1,500,000 and 6. Without them, the plain number
+/// of smallest units and what it is.
+pub fn amount_text(units: u64, decimals: Option<u8>) -> str {
+    if decimals is .Some(d) { examples.wallet.amount(units, d) } else { "$units units" }
+}
+
+/// `2026-12-28 01:20:33` in UTC. Nothing for a time before 1970, which no transaction has.
+pub fn time_text(seconds: i64) -> str {
+    if seconds < 0 { return "" }
+    let rest = seconds % 86_400
+    // the date from the days since 1970, by way of 400-year eras that start in March
+    let days = seconds / 86_400 + 719_468
+    let era = days / 146_097
+    let of_era = days % 146_097
+    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let shifted = (5 * of_year + 2) / 153
+    let date = of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let shown = year + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$shown-${two(month)}-${two(date)} ${two(rest / 3_600)}:${two(rest / 60 % 60)}:${two(rest % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "history: times are in UTC" {
+    assert time_text(0) == "1970-01-01 00:00:00" && time_text(1_798_379_893) == "2026-12-27 13:58:13"
+    assert time_text(951_782_400) == "2000-02-29 00:00:00" && time_text(-1) == ""
+}
+
+priv fn decimals_of(a: solana.WalletActivity, mint: solana.Pubkey) -> Option<u8> {
+    for d in a.decimals { if d.mint == mint { return .Some(d.decimals) } }
+    .None
+}
+
+priv fn fee_name(k: solana.FeeKind) -> str {
+    match k {
+        .Pool => "pool"
+        .Protocol => "protocol"
+        .Creator => "creator"
+        .Cashback => "cashback"
+        .Platform => "platform"
+        .Token => "token"
+    }
+}
+
+/// The trades as CSV. No field can hold a comma or a quote: they are addresses, numbers and names from
+/// this library. SOL is shown by the mint of wrapped SOL.
+pub fn csv(all: [solana.WalletActivity]) -> str {
+    let out = "time_utc,venue,token_in,amount_in,token_out,amount_out,fees,signature\n"
+    for a in all {
+        for t in a.trades {
+            let fees: Vec<str> = []
+            for f in t.fees { fees.push("${fee_name(f.kind)} ${amount_text(f.amount, decimals_of(a, f.mint))} ${f.mint}") }
+            let time = if a.time is .Some(s) { time_text(s) } else { "" }
+            out.push("$time,${t.venue},${t.token_in},${amount_text(t.amount_in, decimals_of(a, t.token_in))},${t.token_out},${amount_text(t.amount_out, decimals_of(a, t.token_out))},${std.text.join(fees, "; ")},${t.signature}\n")
+        }
+    }
+    out
+}
+
+/// One line about something that could not be read.
+pub fn unread_text(x: solana.rpc.Unread) -> str {
+    match x {
+        .Transaction { signature, why, .. } => "transaction $signature: $why"
+        .Stretch { account, mint, after, before } => {
+            let from = if after is .Some(s) { "after $s" } else { "from the start" }
+            "account $account of $mint changed $from and before $before, in something that is missing"
+        }
+        .Exchange { signature, gave, got, .. } => "transaction $signature: ${gave.amount} of ${gave.mint} went and ${got.amount} of ${got.mint} came, but not by a trade this library reads"
+        .Order { slot } => "slot $slot: the order of its transactions is not known"
+    }
+}
+
+/// Something to tell the person who ran this.
+priv struct Problem { text: str }
+
+priv fn save(h: solana.rpc.WalletHistory, path: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.write_text(path, h.save()) catch { _ => fail Problem { text: "$path: cannot write this file" } }
+}
+
+priv fn start(wallet: solana.Pubkey, path: Option<str>) -> solana.rpc.WalletHistory needs { std.sys.Fs } fails { Problem } {
+    let .Some(p) = path else { return solana.rpc.WalletHistory.new(wallet) }
+    let exists = std.sys.Fs.exists(p) catch { _ => false }
+    if !exists { return solana.rpc.WalletHistory.new(wallet) }
+    let text = std.sys.Fs.read_text(p) catch { _ => fail Problem { text: "$p: cannot read this file" } }
+    let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$p: $e" } }
+    if h.wallet() != wallet { fail Problem { text: "$p is of another wallet" } }
+    // one that had finished looks for what is new
+    h.refresh()
+    h
+}
+
+priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
+    let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+    let server = solana.rpc.Endpoint.new(url)
+    let h = start(wallet, path)?
+    let count: u64 = 0
+    loop {
+        let more = h.step(server, solana.rpc.HistoryOptions {}) catch {
+            e => {
+                if path is .Some(p) { save(h, p)? }
+                // the address can hold a key
+                fail Problem { text: std.text.replace("stopped: $e", url, "the server") }
+            }
+        }
+        count += 1
+        if count % SAVE_EVERY == 0 || !more {
+            if path is .Some(p) { save(h, p)? }
+            let p = h.progress()
+            std.sys.Stdio.eprintln("${p.accounts_listed} of ${p.accounts} accounts listed, ${p.transactions_read} of ${p.transactions} transactions read")
+        }
+        if !more { break }
+    }
+    let all = h.activity()
+    std.sys.write_text(target, csv(all)) catch { _ => fail Problem { text: "$target: cannot write this file" } }
+    let trades: u64 = 0
+    for a in all { trades += a.trades.len() }
+    let unread = h.unread()
+    std.sys.Stdio.eprintln("$trades trades in $target, and ${unread.len()} things that could not be read")
+    for x in unread { std.sys.Stdio.eprintln("  ${unread_text(x)}") }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 {
+        std.sys.Stdio.eprintln("usage: history WALLET FILE.csv [PROGRESS_FILE]")
+        return 2
+    }
+    let wallet = solana.Pubkey.parse(args[0]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("${args[0]}: not an address")
+            return 2
+        }
+    }
+    let path: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
+    try {
+        provide { solana.rpc.Host } { run(wallet, args[1], path)? }
+        0
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+    }
+}

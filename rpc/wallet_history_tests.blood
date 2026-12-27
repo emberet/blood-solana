@@ -1,0 +1,374 @@
+/// `WalletHistory` against a pretend chain and a server that is slow, forgetful or wrong.
+namespace solana.rpc
+
+/// Address number `n` of the pretend chain. 0 is the wallet, and 1 to 9 are its token accounts.
+priv fn who(n: u64) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n.to_u8(), 77]) } }
+
+priv const STRANGER: u64 = 99
+
+/// A transaction that mentions some addresses, and changes token accounts from one amount to another.
+priv struct FakeTx {
+    n: u64
+    slot: u64
+    mentions: Vec<u64>
+    changes: Vec<(u64, u64, u64)>
+    failed: bool
+}
+
+/// What the pretend server does wrong.
+@derive(Copy)
+priv struct Faults {
+    /// One request in this many gets 429, 503, or no transaction. 0 for never.
+    one_in: u64 = 0
+    /// It never lists this transaction.
+    hides: u64 = 0
+    /// It lists this transaction but does not have it.
+    forgot: u64 = 0
+    /// It has no blocks.
+    no_blocks: bool = false
+    /// It never answers anything but 429.
+    is_closed: bool = false
+}
+
+priv struct ChainState { chain: Vec<FakeTx>, open: Vec<u64>, landed: u64, faults: Faults, rng: std.rand.Rng, asked: u64 }
+
+priv shareable service FakeChain {
+    /// Starts over with these transactions, all of which have happened, and these open accounts.
+    fn start(chain: Vec<FakeTx>, open: Vec<u64>, seed: u64)
+    fn reply(method: str, params: str) -> (u16, str)
+    /// Lets the first `n` transactions have happened.
+    fn land(n: u64)
+    fn set(faults: Faults)
+    fn count() -> u64
+}
+
+priv fn drop_chain(move s: std.sync.Shared<std.sync.Mutex<ChainState>>) { std.sync.Shared.release_mutex(move s) }
+
+priv layer Remembers: FakeChain {
+    let state: std.sync.Shared<std.sync.Mutex<ChainState>> = std.sync.Shared.new_mutex(ChainState { chain: [], open: [], landed: 0, faults: Faults {}, rng: std.rand.seeded(1), asked: 0 })
+    defer drop_chain(state)
+    fn start(chain: Vec<FakeTx>, open: Vec<u64>, seed: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.landed = chain.len()
+            s.chain = chain.clone()
+            s.open = open.clone()
+            s.faults = Faults {}
+            s.rng = std.rand.seeded(seed)
+        }
+    }
+    fn reply(method: str, params: str) -> (u16, str) {
+        let out: (u16, str) = (500, "")
+        std.sync.Shared.with_mutex(state) { mut s => out = fake_reply(mut s, method, params) }
+        out
+    }
+    fn land(n: u64) { std.sync.Shared.with_mutex(state) { mut s => s.landed = n } }
+    fn set(faults: Faults) { std.sync.Shared.with_mutex(state) { mut s => s.faults = faults } }
+    fn count() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex(state) { mut s => n = s.asked }
+        n
+    }
+}
+
+priv fn result_text(value: str) -> (u16, str) { (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$value}") }
+
+priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
+    s.asked += 1
+    if s.faults.is_closed { return (429, "") }
+    if s.faults.one_in > 0 && s.rng.below(s.faults.one_in) == 0 {
+        match s.rng.below(4) {
+            0 => return (429, "")
+            1 => return (429, r#"{"jsonrpc":"2.0","error":{"code":429,"message":"Too many requests"},"id":1}"#)
+            2 => return (503, "")
+            _ => if method == "getTransaction" { return result_text("null") }
+        }
+    }
+    if method == "getTokenAccountsByOwner" {
+        let list: Vec<str> = []
+        if params.contains("${solana.ids.TOKEN}") {
+            for a in s.open { list.push("{\"pubkey\":\"${who(a)}\",\"account\":{\"lamports\":2039280,\"owner\":\"${solana.ids.TOKEN}\",\"executable\":false,\"data\":[\"${std.enc.base64_str(who(0).bytes, .Standard)}\",\"base64\"]}}") }
+        }
+        return result_text("{\"context\":{\"slot\":1},\"value\":[${std.text.join(list, ",")}]}")
+    }
+    if method == "getSignaturesForAddress" {
+        let limit = number_after(params, "\"limit\":")
+        let list: Vec<str> = []
+        let is_past = !params.contains("\"before\"")
+        let i = s.landed
+        while i > 0 && list.len() < limit {
+            i -= 1
+            let t = s.chain[i]
+            let name = "${sig(t.n)}"
+            if params.contains("\"until\":\"$name\"") { break }
+            let shown = is_past && t.n != s.faults.hides && (t.mentions.any { a => params.contains("${who(a)}") })
+            if shown { list.push("{\"signature\":\"$name\",\"slot\":${t.slot},\"err\":${if t.failed { "{}" } else { "null" }},\"blockTime\":${1_700_000_000 + t.slot}}") }
+            if params.contains("\"before\":\"$name\"") { is_past = true }
+        }
+        return result_text("[${std.text.join(list, ",")}]")
+    }
+    if method == "getBlock" {
+        if s.faults.no_blocks { return (200, r#"{"jsonrpc":"2.0","error":{"code":-32001,"message":"Block cleaned up"},"id":1}"#) }
+        let slot = number_after(params, "[")
+        let list: Vec<str> = []
+        for t in s.chain { if t.slot == slot { list.push("\"${sig(t.n)}\"") } }
+        return result_text("{\"signatures\":[${std.text.join(list, ",")}]}")
+    }
+    for t in s.chain {
+        if params.contains("${sig(t.n)}") { return if t.n == s.faults.forgot { result_text("null") } else { result_text(fake_receipt(t)) } }
+    }
+    result_text("null")
+}
+
+/// The number that follows a piece of text.
+priv fn number_after(text: str, mark: str) -> u64 {
+    let from = (text.find(mark) ?? return 0) + mark.len()
+    let n: u64 = 0
+    for b in std.bytes.of_str(text)[from..] {
+        if b < 48 || b > 57 { break }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n
+}
+
+/// The transaction as `getTransaction` gives it. A stranger pays, unless the wallet is there.
+priv fn fake_receipt(t: FakeTx) -> str {
+    let keys: Vec<solana.Pubkey> = []
+    if !(t.mentions.any { a => a == 0 }) { keys.push(who(STRANGER)) }
+    for a in t.mentions { keys.push(who(a)) }
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let mint = solana.ids.USDC
+    for c in t.changes {
+        let (account, old, new) = c
+        let at = keys.find_index { k => k == who(account) } ?? 0
+        let line = "{\"accountIndex\":$at,\"mint\":\"$mint\",\"owner\":\"${who(0)}\",\"uiTokenAmount\":{\"decimals\":6,\"amount\":\""
+        if old > 0 { before.push("$line$old\"}}") }
+        if new > 0 { after.push("$line$new\"}}") }
+    }
+    let lamports: Vec<str> = []
+    for _ in keys { lamports.push("1000000") }
+    let header = solana.Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
+    let message = solana.Message { version: .Legacy, header, keys, recent_blockhash: who(200), instructions: [], lookups: [], config: solana.Config {} }
+    let text = solana.Transaction { signatures: [sig(t.n)], message }.to_base64()
+    let held = std.text.join(lamports, ",")
+    "{\"slot\":${t.slot},\"blockTime\":null,\"transaction\":[\"$text\",\"base64\"],\"meta\":{\"err\":null,\"fee\":5000,\"preBalances\":[$held],\"postBalances\":[$held],\"preTokenBalances\":[${std.text.join(before, ",")}],\"postTokenBalances\":[${std.text.join(after, ",")}]}}"
+}
+
+/// Hands each request to the pretend chain.
+priv layer AsksChain: http.Client needs { http.Client, http.ClientStubCtrl, FakeChain } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text: str = match req.body {
+            .Json(data) => data.clone()
+            _ => ""
+        }
+        let from = (text.find("\"method\":\"") ?? 0) + 10
+        let rest = text[from..]
+        let method = rest[..rest.find("\"") ?? 0]
+        let params = rest[(rest.find("\"params\":") ?? 0) + 9..]
+        let (status, reply) = FakeChain.reply(method.clone(), params.clone())
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, status, reply)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// A random history: accounts open, change and close, and some transactions mention only them. Gives
+/// the transactions in order, and the accounts that are open in the end.
+priv fn made_up(mut rng: std.rand.Rng, count: u64) -> (Vec<FakeTx>, Vec<u64>) {
+    let chain: Vec<FakeTx> = []
+    let held: [u64; 10] = [0; 10]
+    let slot: u64 = 100
+    for n in 1..count + 1 {
+        // about every third one is in the same block as the one before
+        if rng.below(3) > 0 { slot += 1 + rng.below(3) }
+        let mentions: Vec<u64> = []
+        let changes: Vec<(u64, u64, u64)> = []
+        for _ in 0..rng.below(3) {
+            let a = 1 + rng.below(9)
+            if (mentions.any { x => x == a }) { continue }
+            let new = if rng.below(4) == 0 { 0 } else { 1 + rng.below(1_000) }
+            // an account opens and closes only in transactions that mention the wallet
+            if (held[a] == 0 || new == 0) && !(mentions.any { x => x == 0 }) { mentions.push(0) }
+            mentions.push(a)
+            if held[a] != new { changes.push((a, held[a], new)) }
+            held[a] = new
+        }
+        if mentions.is_empty() { mentions.push(0) }
+        // a failed one changes nothing
+        chain.push(FakeTx { n, slot, mentions, changes, failed: changes.is_empty() && rng.below(2) == 0 })
+    }
+    let open: Vec<u64> = []
+    for a in 1..10 { if held[a] > 0 { open.push(a) } }
+    (chain, open)
+}
+
+/// The numbers of the transactions that changed something, as the chain has them and as a history does.
+priv fn wanted(chain: [FakeTx], landed: u64) -> str {
+    let out = ""
+    for t in chain[..landed] { if !t.changes.is_empty() { out.push("${t.n} ") } }
+    out
+}
+
+priv fn found(h: WalletHistory) -> str {
+    let out = ""
+    for a in h.activity() { out.push("${std.bytes.load_u64_le(a.signature.bytes, 0)} ") }
+    out
+}
+
+priv const HERE: Endpoint = Endpoint { url: "https://solana.test" }
+
+test "history: every transaction comes once and in order, whatever the server does" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..12 {
+        let count = 5 + rng.below(60)
+        let (chain, open) = made_up(mut rng, count)
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+            FakeChain.start(chain, open, rng.next())
+            FakeChain.set(Faults { one_in: 2 + rng.below(8) })
+            let first = rng.below(count + 1)
+            FakeChain.land(first)
+            let h = WalletHistory.new(who(0))
+            h.page_size = 1 + rng.below(9)
+            // stopped, saved and read back at any point, and then again when it has finished
+            for _ in 0..2 {
+                while h.step(HERE, HistoryOptions { most_tries: 60 })? {
+                    if rng.below(5) == 0 {
+                        let size = h.page_size
+                        let text = h.save()
+                        h = WalletHistory.load(text)?
+                        assert h.save() == text
+                        h.page_size = size
+                    }
+                }
+                h.refresh()
+                if first == count { break }
+                first = count
+                FakeChain.land(count)
+            }
+            h.read(HERE, HistoryOptions { most_tries: 60 })?
+            // what the server denied having is reported, and a later round gets it
+            for _ in 0..30 {
+                if h.unread().is_empty() { break }
+                h.refresh()
+                h.read(HERE, HistoryOptions { most_tries: 60 })?
+            }
+            assert h.progress().is_complete
+            std.test.assert_eq("all of them", found(h), wanted(chain, count))
+            assert h.unread().is_empty()
+        }
+    }
+}
+
+/// Account 1 goes 0, 5, 9, 4, one transaction each.
+priv fn short_chain() -> Vec<FakeTx> {
+    [
+        FakeTx { n: 1, slot: 100, mentions: [0, 1], changes: [(1, 0, 5)], failed: false }
+        FakeTx { n: 2, slot: 101, mentions: [1], changes: [(1, 5, 9)], failed: false }
+        FakeTx { n: 3, slot: 102, mentions: [0, 1], changes: [(1, 9, 4)], failed: false }
+    ]
+}
+
+test "history: a transaction that the server never lists is noticed" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.set(Faults { hides: 2 })
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert found(h) == "1 3 " && h.unread() == [Unread.Stretch { account: who(1), mint: solana.ids.USDC, after: .Some(sig(1)), before: sig(3) }]
+        // and one from the start of an account
+        FakeChain.set(Faults { hides: 1 })
+        let other = WalletHistory.new(who(0))
+        other.read(HERE, HistoryOptions {})?
+        assert other.unread() == [Unread.Stretch { account: who(1), mint: solana.ids.USDC, after: .None, before: sig(2) }]
+    }
+}
+
+test "history: a transaction that the server lists but does not have is reported" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.set(Faults { forgot: 3 })
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert h.progress().is_complete && found(h) == "1 2 "
+        assert h.unread() == [Unread.Transaction { signature: sig(3), slot: 102, time: .Some(1_700_000_102), why: "the server does not have it" }]
+    }
+}
+
+test "history: a server that stays away ends the call, and nothing is lost" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        let h = WalletHistory.new(who(0))
+        for _ in 0..5 { let _ = h.step(HERE, HistoryOptions {})? }
+        FakeChain.set(Faults { is_closed: true })
+        let asked = FakeChain.count()
+        let start = std.sys.Clock.now()
+        assert (try h.read(HERE, HistoryOptions { first_wait_ms: 100, longest_wait_ms: 400, most_tries: 5 })) is .Err(.Http(_))
+        // five tries, with waits of at least 100, 200, 400 and 400 between them
+        assert FakeChain.count() == asked + 5 && std.sys.Clock.now() - start >= 1_100_000_000
+        FakeChain.set(Faults {})
+        h.read(HERE, HistoryOptions {})?
+        assert found(h) == "1 2 3 " && h.unread().is_empty()
+    }
+}
+
+test "history: blocks are asked for only when the lists do not tell the order" {
+    // two in one block that no address is in both of
+    let chain: Vec<FakeTx> = [
+        FakeTx { n: 1, slot: 100, mentions: [0, 1, 2], changes: [(1, 0, 5), (2, 0, 5)], failed: false }
+        FakeTx { n: 2, slot: 101, mentions: [2], changes: [(2, 5, 6)], failed: false }
+        FakeTx { n: 3, slot: 101, mentions: [1], changes: [(1, 5, 7)], failed: false }
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(chain, [1, 2], 1)
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert found(h) == "1 2 3 " && h.unread().is_empty()
+        FakeChain.set(Faults { no_blocks: true })
+        let other = WalletHistory.new(who(0))
+        other.read(HERE, HistoryOptions {})?
+        assert other.progress().is_complete && other.unread() == [Unread.Order { slot: 101 }]
+    }
+}
+
+test "history: damaged saved text is refused, never a crash" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        let text = h.save()
+        for _ in 0..400 {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(std.bytes.of_str(text))
+            for _ in 0..rng.below(3) + 1 { bytes[rng.below(bytes.len())] = 32 + rng.below(94).to_u8() }
+            if rng.below(3) == 0 { bytes.truncate(rng.below(bytes.len())) }
+            let broken = std.text.from_utf8(bytes) catch { _ => continue }
+            match try WalletHistory.load(broken) {
+                .Ok(x) => {
+                    let _ = x.activity()
+                    let _ = x.unread()
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+/// Tests run from the top of the repository or from this package's folder.
+test "activity: a real route by an app is the wallet's, from the SOL it gave to the coin it got" {
+    provide { std.sys.Host } {
+        let path = "testdata/app_route.jsonl"
+        let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+        let .Some(r) = read_receipt(std.bytes.of_str(text))? else { fail NotFound {} }
+        let wallet = solana.Pubkey.parse("GQ5WYdNVaboMAcqmZddsPiJZZ1qTMynTwHqBi2ko2kvc")?
+        assert r.trades().len() == 2 && !(r.trades().any { t => t.trader == wallet })
+        let a = r.activity(wallet, .None)
+        assert a.trades.len() == 2 && a.trades[0].venue == .MeteoraDlmm && a.trades[1].venue == .RaydiumCpmm
+        // the app took 240,000 of the 80,000,000 lamports before the first pool
+        assert a.trades[0].token_in == solana.ids.WRAPPED_SOL && a.trades[0].amount_in == 80_000_000 && a.trades[1].amount_out == 318_901_261
+        assert a.trades[0].fees.any { f => f == solana.TradeFee { kind: .Platform, mint: solana.ids.WRAPPED_SOL, amount: 240_000 } }
+        // all that is left is SOL for deposits and tips
+        for m in a.other_moves() { assert m.mint == solana.ids.WRAPPED_SOL && !m.came && m.amount < SMALL_SOL }
+    }
+}

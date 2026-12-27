@@ -54,6 +54,11 @@ priv fn Endpoint.signatures_between(e: Endpoint, address: solana.Pubkey, after: 
     }
 }
 
+/// A page of `signatures_between` for the other files of this package.
+priv fn signatures_page(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, before: Option<solana.Signature>, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
+    e.signatures_between(address, after, before, limit)?
+}
+
 /// A transaction's place in an address's history.
 @derive(Copy)
 priv struct Mark { signature: solana.Signature, slot: u64 }

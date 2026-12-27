@@ -1,0 +1,108 @@
+/// What made-up transactions do for a wallet, with the pretend accounts of `trades_tests.blood`.
+namespace solana
+
+/// The wallet whose app trades from an account of its own, `TRADER`, and its two token accounts.
+const WALLET: u8 = 8
+const WALLET_A: u8 = 12
+const WALLET_B: u8 = 14
+
+priv fn owns(move b: TokenBalance, owner: u8) -> TokenBalance {
+    b.owner = .Some(addr(owner))
+    b
+}
+
+/// The wallet gives an app `gives` of A. The app swaps 100 of it for 40 of B, and hands over `gets`.
+priv fn app_swap(gives: u64, gets: u64) -> Receipt {
+    let r = receipt(ran(STRANGER, [WALLET], [1]), [
+        inner(2, TOKEN_1, [WALLET_A, TRADER_A, WALLET], sends(gives))
+        InnerInstruction { under: 0, depth: 2, instruction: cpmm_swap() }
+        inner(3, TOKEN_1, [TRADER_A, POOL_A, TRADER], sends(100))
+        inner(3, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))
+        inner(2, TOKEN_1, [TRADER_B, WALLET_B, TRADER], sends(gets))
+    ], [owns(holds(WALLET_A, MINT_A, 500), WALLET), holds(POOL_B, MINT_B, 900)], [
+        owns(holds(WALLET_A, MINT_A, 500 - gives), WALLET), owns(holds(WALLET_B, MINT_B, gets), WALLET)
+        holds(POOL_A, MINT_A, 100), holds(POOL_B, MINT_B, 860)
+    ])
+    r.transaction.message.keys[WALLET_A.to_u64()] = addr(WALLET_A)
+    r.transaction.message.keys[WALLET_B.to_u64()] = addr(WALLET_B)
+    r
+}
+
+test "activity: a wallet's own trade, and what its accounts changed by" {
+    let r = plain_swap()
+    r.tokens_before[0].owner = .Some(addr(TRADER))
+    r.tokens_after[1].owner = .Some(addr(TRADER))
+    r.lamports_before = [9_000, 1, 1, 1, 50, 60]
+    r.lamports_after = [4_000, 1, 1, 1, 50, 60]
+    let a = r.activity(addr(TRADER), .Some(12))
+    assert a.trades == r.trades() && a.time == .Some(12) && a.slot == 5
+    assert a.changes == [
+        AccountChange { account: addr(TRADER_A), mint: addr(MINT_A), before: 100, after: 0 }
+        AccountChange { account: addr(TRADER_B), mint: addr(MINT_B), before: 0, after: 40 }
+    ]
+    assert a.network_fee == 5_000 && a.sol_before == 9_110 && a.sol_after == 4_110
+    // the trade and the fee are all there was
+    assert a.other_moves().is_empty()
+    assert a.decimals == [MintDecimals { mint: addr(MINT_A), decimals: 6 }, MintDecimals { mint: addr(MINT_B), decimals: 6 }]
+    // for anybody else it did nothing
+    let other = r.activity(addr(STRANGER), .None)
+    assert other.trades.is_empty() && other.changes.is_empty() && other.network_fee == 0
+}
+
+test "activity: tokens that come or go without a trade are told apart" {
+    let r = plain_swap()
+    r.tokens_before[0].owner = .Some(addr(TRADER))
+    r.tokens_after[1].owner = .Some(addr(TRADER))
+    // 7 of B came beside the 40 of the trade, and all of A was gone, 30 more than the trade took
+    r.tokens_before[0].amount = 130
+    r.tokens_after[1].amount = 47
+    let a = r.activity(addr(TRADER), .None)
+    assert a.other_moves() == [Moved { mint: addr(MINT_A), amount: 30, came: false }, Moved { mint: addr(MINT_B), amount: 7, came: true }]
+}
+
+test "activity: an app's trade for the wallet is the wallet's, with what the app kept" {
+    let r = app_swap(110, 38)
+    // on its own it is the app's trade
+    assert r.trades()[0].trader == addr(TRADER) && r.trades()[0].amount_in == 100
+    let a = r.activity(addr(WALLET), .None)
+    assert a.trades.len() == 1
+    let t = a.trades[0]
+    assert t.trader == addr(WALLET) && t.amount_in == 110 && t.amount_out == 38 && t.venue == .RaydiumCpmm
+    assert t.fees == [TradeFee { kind: .Platform, mint: addr(MINT_A), amount: 10 }, TradeFee { kind: .Platform, mint: addr(MINT_B), amount: 2 }]
+    assert a.other_moves().is_empty()
+    // an app that keeps nothing adds no fee
+    assert app_swap(100, 40).activity(addr(WALLET), .None).trades[0].fees.is_empty()
+}
+
+test "activity: an app's trade is not the wallet's unless both sides fit" {
+    // more came than the trade made, or less went than it took
+    for r in [app_swap(100, 41), app_swap(99, 40)] {
+        let a = r.activity(addr(WALLET), .None)
+        assert a.trades.is_empty() && a.other_moves().len() == 2
+    }
+    // the result went to somebody else
+    let r = app_swap(100, 40)
+    r.inner[4].instruction.accounts[1] = OTHER
+    r.tokens_after[1].owner = .None
+    assert r.activity(addr(WALLET), .None).trades.is_empty()
+    // the wallet gave the tokens in another instruction, so nothing ties the two together
+    let apart = app_swap(100, 40)
+    let gift = apart.inner[0].instruction.clone()
+    let rest: Vec<InnerInstruction> = []
+    for i in 1..5 { rest.push(InnerInstruction { under: 1, ..apart.inner[i].clone() }) }
+    apart.transaction.message.instructions = [gift, ran(STRANGER, [WALLET], [1])]
+    apart.inner = rest
+    assert apart.activity(addr(WALLET), .None).trades.is_empty()
+}
+
+test "activity: SOL that an app hands over by closing an account counts" {
+    // B is wrapped SOL here, and the app's account for it is closed to the wallet
+    let r = app_swap(100, 40)
+    r.transaction.message.keys[MINT_B.to_u64()] = ids.WRAPPED_SOL
+    r.tokens_before[1].mint = ids.WRAPPED_SOL
+    r.tokens_after[3].mint = ids.WRAPPED_SOL
+    let _ = r.tokens_after.remove(1)?
+    r.inner[4] = inner(2, TOKEN_1, [TRADER_B, WALLET, TRADER], [9])
+    let t = r.activity(addr(WALLET), .None).trades[0]
+    assert t.token_out == ids.WRAPPED_SOL && t.amount_out == 40 && t.trader == addr(WALLET)
+}

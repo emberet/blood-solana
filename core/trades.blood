@@ -85,26 +85,32 @@ pub struct Trade {
 /// PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`, and what a route did inside a pool is not listed again. Other
 /// apps' routes are listed as the separate trades they make.
 pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
-    if r.failed { return [] }
-    r.find_trades() ?? []
+    let out: Vec<Trade> = []
+    if r.failed { return out }
+    let steps = steps_of(r) ?? return out
+    let placed = trades_at(r, steps) ?? return out
+    for p in move placed { out.push(p.trade) }
+    out
 }
 
-priv fn Receipt.find_trades(r: Receipt) -> Option<Vec<Trade>> {
+/// A trade, and the step that made it.
+priv struct Placed { at: u64, trade: Trade }
+
+priv fn trades_at(r: Receipt, steps: [Step]) -> Option<Vec<Placed>> {
     let signature = r.transaction.id()?
-    let steps = steps_of(r)?
     let records = Records { logged: records_of(r, steps) ?? [] }
-    let out: Vec<Trade> = []
+    let out: Vec<Placed> = []
     let at: u64 = 0
     while at < steps.len() {
         let end = end_of(steps, at)
         let step = steps[at]
         if is_route(steps[at..end]) {
             let found = if step.program == ids.JUPITER { r.jupiter_trade(steps, at, end, records) } else { r.pump_route(steps, at, end) }
-            if found is .Some(f) { out.push(f.at(r.slot, signature)) }
+            if found is .Some(f) { out.push(Placed { at, trade: f.at(r.slot, signature) }) }
             at = end
             continue
         }
-        if r.pool_trade(steps, at, end, records) is .Some(f) { out.push(f.at(r.slot, signature)) }
+        if r.pool_trade(steps, at, end, records) is .Some(f) { out.push(Placed { at, trade: f.at(r.slot, signature) }) }
         at += 1
     }
     .Some(out)

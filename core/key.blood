@@ -5,7 +5,7 @@ namespace solana
 pub struct Pubkey { pub bytes: [u8; 32] }
 
 /// A 64-byte transaction signature. The first one on a transaction is its id.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct Signature { pub bytes: [u8; 64] }
 
 /// Reads an address from its base58 text. It must be exactly 32 bytes.

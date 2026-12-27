@@ -1,0 +1,184 @@
+/// What a transaction did for one wallet: its trades, and what its accounts gained and lost.
+///
+/// `solana.rpc.WalletHistory` collects these for a whole wallet, and `solana.profit` works out gains
+/// from them. Nothing here uses the network.
+namespace solana
+
+/// One of a wallet's token accounts that a transaction changed.
+@derive(Copy, Eq)
+pub struct AccountChange {
+    pub account: Pubkey
+    pub mint: Pubkey
+    /// In the token's smallest unit. An account that did not exist had 0.
+    pub before: u64
+    pub after: u64
+}
+
+/// How many decimals a token has.
+@derive(Copy, Eq)
+pub struct MintDecimals { pub mint: Pubkey, pub decimals: u8 }
+
+@derive(Eq)
+pub struct WalletActivity {
+    pub signature: Signature
+    pub slot: u64
+    /// Unix time in seconds, when the server knows it.
+    pub time: Option<i64>
+    /// The wallet's own trades, in the order they ran, with the wallet as `trader`. That includes
+    /// trades that an app made for it. See `Receipt.activity`.
+    pub trades: Vec<Trade>
+    /// The wallet's token accounts that changed, wrapped SOL included.
+    pub changes: Vec<AccountChange>
+    /// All of the wallet's SOL in lamports: its own, and what its token accounts hold and have as
+    /// their deposit.
+    pub sol_before: u64
+    pub sol_after: u64
+    /// What the wallet paid the network, in lamports. 0 if another wallet paid.
+    pub network_fee: u64
+    /// For the tokens in `trades` and `changes`.
+    pub decimals: Vec<MintDecimals>
+}
+
+/// Tokens that came to a wallet or left it.
+@derive(Copy, Eq)
+pub struct Moved { pub mint: Pubkey, pub amount: u64, pub came: bool }
+
+/// What the transaction did for `wallet`. `time` is not in a receipt, so give it if you know it.
+///
+/// Some apps take a wallet's tokens, trade from an account of their own, and hand over the result, all
+/// in one instruction. Those trades count as the wallet's if the instruction shows that it gave one
+/// token and got another, and that all the app's trades together turned the one into the other. What
+/// the app kept is then in `amount_in` or `amount_out`, and listed as a `.Platform` fee.
+///
+/// It needs the server to say who controls each token account, which servers do for transactions
+/// since December 2022.
+pub fn Receipt.activity(r: Receipt, wallet: Pubkey, time: Option<i64>) -> WalletActivity {
+    let changes: Vec<AccountChange> = []
+    let decimals: Vec<MintDecimals> = []
+    let sol_before: u64 = 0
+    let sol_after: u64 = 0
+    let count = r.lamports_before.len()
+    let paid_by_wallet = false
+    for i in 0..std.num.min(count, 256) {
+        if r.key(i) != .Some(wallet) { continue }
+        if i == 0 { paid_by_wallet = true }
+        sol_before = lamports_at(r.lamports_before, i)
+        sol_after = lamports_at(r.lamports_after, i)
+        break
+    }
+    for i in wallet_accounts(r, wallet) {
+        sol_before = sol_before.saturating_add(lamports_at(r.lamports_before, i))
+        sol_after = sol_after.saturating_add(lamports_at(r.lamports_after, i))
+        let before = held(r.tokens_before, i)
+        let after = held(r.tokens_after, i)
+        if before == after { continue }
+        if r.key(i) is .Some(account) && mint_held_by(r, i) is .Some(mint) { changes.push(AccountChange { account, mint, before, after }) }
+    }
+    let trades = wallet_trades(r, wallet)
+    for t in trades {
+        add_decimals(mut decimals, r, t.token_in)
+        add_decimals(mut decimals, r, t.token_out)
+        for f in t.fees { add_decimals(mut decimals, r, f.mint) }
+    }
+    for c in changes { add_decimals(mut decimals, r, c.mint) }
+    let signature = r.transaction.id() ?? Signature { bytes: [0; 64] }
+    WalletActivity { signature, slot: r.slot, time, trades, changes, sol_before, sol_after, network_fee: if paid_by_wallet { r.fee } else { 0 }, decimals }
+}
+
+/// The wallet's token accounts in a transaction, as places in `Receipt.key`, each once.
+priv fn wallet_accounts(r: Receipt, wallet: Pubkey) -> Vec<u64> {
+    let out: Vec<u64> = []
+    add_owned(mut out, r.tokens_before, wallet)
+    add_owned(mut out, r.tokens_after, wallet)
+    out
+}
+
+priv fn add_owned(mut out: Vec<u64>, balances: [TokenBalance], wallet: Pubkey) {
+    for b in balances {
+        if b.owner == .Some(wallet) && !(out.any { x => x == b.account }) { out.push(b.account) }
+    }
+}
+
+/// The addresses of the token accounts in a transaction that `wallet` controls.
+pub fn Receipt.accounts_of(r: Receipt, wallet: Pubkey) -> Vec<Pubkey> {
+    let out: Vec<Pubkey> = []
+    for i in wallet_accounts(r, wallet) {
+        if r.key(i) is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+priv fn lamports_at(list: [u64], i: u64) -> u64 { if i < list.len() { list[i] } else { 0 } }
+
+/// A token's decimals, if the transaction had an account for it.
+priv fn add_decimals(mut out: Vec<MintDecimals>, r: Receipt, mint: Pubkey) {
+    if (out.any { d => d.mint == mint }) { return }
+    if mint == ids.WRAPPED_SOL {
+        out.push(MintDecimals { mint, decimals: 9 })
+        return
+    }
+    let known = decimals_in(r.tokens_before, mint)
+    if known.is_none() { known = decimals_in(r.tokens_after, mint) }
+    if known is .Some(decimals) { out.push(MintDecimals { mint, decimals }) }
+}
+
+priv fn decimals_in(balances: [TokenBalance], mint: Pubkey) -> Option<u8> {
+    for b in balances {
+        if b.mint == mint { return .Some(b.decimals) }
+    }
+    .None
+}
+
+/// What the wallet gained and lost other than by its trades and the network's fee: transfers, tips,
+/// rewards, and trades that this library does not read. SOL counts as `solana.ids.WRAPPED_SOL`,
+/// with the deposits for accounts that belong to others.
+pub fn WalletActivity.other_moves(a: WalletActivity) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    let sol = Tally { amount: a.sol_after, came: true }
+    sol.add(a.sol_before, false)
+    sol.add(a.network_fee, true)
+    sol.without_trades(a.trades, ids.WRAPPED_SOL)
+    if sol.amount > 0 { out.push(Moved { mint: ids.WRAPPED_SOL, amount: sol.amount, came: sol.came }) }
+    let mints: Vec<Pubkey> = []
+    for c in a.changes { mints.push(c.mint) }
+    for t in a.trades {
+        mints.push(t.token_in)
+        mints.push(t.token_out)
+    }
+    let done: Set<Pubkey> = .new()
+    let _ = done.insert(ids.WRAPPED_SOL)
+    for mint in mints {
+        if !done.insert(mint) { continue }
+        let tally = Tally { amount: 0, came: true }
+        for c in a.changes {
+            if c.mint != mint { continue }
+            tally.add(c.after, true)
+            tally.add(c.before, false)
+        }
+        tally.without_trades(a.trades, mint)
+        if tally.amount > 0 { out.push(Moved { mint, amount: tally.amount, came: tally.came }) }
+    }
+    out
+}
+
+/// A running difference. Real amounts are far below where this would stop counting.
+priv struct Tally { amount: u64, came: bool }
+
+priv fn Tally.add(mut s: Tally, amount: u64, came: bool) {
+    if s.came == came {
+        s.amount = s.amount.saturating_add(amount)
+    } else if s.amount >= amount {
+        s.amount -= amount
+    } else {
+        s.amount = amount - s.amount
+        s.came = came
+    }
+}
+
+/// Takes the trades off: what they paid would still be there, and what they got would not.
+priv fn Tally.without_trades(mut s: Tally, trades: [Trade], mint: Pubkey) {
+    for t in trades {
+        if t.token_in == mint { s.add(t.amount_in, true) }
+        if t.token_out == mint { s.add(t.amount_out, false) }
+    }
+}

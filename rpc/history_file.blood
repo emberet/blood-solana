@@ -1,0 +1,236 @@
+/// `WalletHistory` as text, to save it and go on later.
+///
+/// Every line starts with a word for what it holds, and has a tab between its parts. Lines that
+/// belong to a transaction follow it.
+namespace solana.rpc
+
+priv const FIRST_LINE: str = "blood-solana wallet history 1"
+
+/// The history as text, whether it is complete or not. `WalletHistory.load` reads it. It holds what the
+/// chain says about the wallet, and never the server's address or a key for it.
+pub fn WalletHistory.save(h: WalletHistory) -> str {
+    let out = ""
+    out.push("$FIRST_LINE\nwallet\t${h.wallet}\t${flag_text(h.has_accounts)}\n")
+    for l in h.lists {
+        let until = if l.until is .Some(s) { "$s" } else { "-" }
+        out.push("list\t${l.address}\t${flag_text(l.is_done)}\t$until\t")
+        push_places(mut out, l.order)
+        out.push("\t")
+        push_places(mut out, l.fresh)
+        out.push("\n")
+    }
+    for x in h.entries {
+        let time = if x.info.block_time is .Some(t) { "$t" } else { "-" }
+        let place = if x.place is .Some(n) { "$n" } else { "-" }
+        out.push("transaction\t${x.info.signature}\t${x.info.slot}\t$time\t$place\t")
+        match x.reading {
+            .Waiting => out.push("waiting\n")
+            .Failed => out.push("failed\n")
+            .Unread { why } => {
+                out.push("unread\t")
+                // one line, whatever the server said
+                out.push(std.text.replace(std.text.replace(std.text.replace(why, "\t", " "), "\n", " "), "\r", " "))
+                out.push("\n")
+            }
+            .Read { at } => {
+                out.push("read\t${h.activities[at].sol_before}\t${h.activities[at].sol_after}\t${h.activities[at].network_fee}\n")
+                push_activity(mut out, h.activities[at])
+            }
+        }
+    }
+    for slot in h.unordered { out.push("unordered\t$slot\n") }
+    out.push("end\n")
+    out
+}
+
+priv fn flag_text(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn push_places(mut out: str, places: [u64]) {
+    if places.is_empty() { out.push("-") }
+    for i in 0..places.len() {
+        if i > 0 { out.push(",") }
+        out.push("${places[i]}")
+    }
+}
+
+priv fn push_activity(mut out: str, a: solana.WalletActivity) {
+    for t in a.trades {
+        let pool = if t.pool is .Some(p) { "$p" } else { "-" }
+        out.push("trade\t${t.venue}\t$pool\t${t.token_in}\t${t.amount_in}\t${t.token_out}\t${t.amount_out}")
+        for f in t.fees { out.push("\t${fee_name(f.kind)}\t${f.mint}\t${f.amount}") }
+        out.push("\n")
+    }
+    for c in a.changes { out.push("change\t${c.account}\t${c.mint}\t${c.before}\t${c.after}\n") }
+    for d in a.decimals { out.push("decimals\t${d.mint}\t${d.decimals}\n") }
+}
+
+/// Reads what `save` wrote. The wallet's history goes on from there with `read` or `step`.
+pub fn WalletHistory.load(text: str) -> WalletHistory fails { BadHistory } {
+    let lines = std.text.split_views(text, "\n")
+    if lines[0] != FIRST_LINE || lines.len() < 2 { fail BadHistory { line: 1 } }
+    let first = parts_of(lines[1].to_owned())
+    if first.len() != 3 || first[0] != "wallet" { fail BadHistory { line: 2 } }
+    let h = WalletHistory.new(key_in(first[1]) ?? fail BadHistory { line: 2 })
+    h.lists = []
+    h.list_of = .new()
+    h.has_accounts = flag_in(first[2]) ?? fail BadHistory { line: 2 }
+    let i: u64 = 2
+    // the last line tells a whole text from one that was cut short
+    while i < lines.len() && lines[i] != "end" {
+        if h.add_line(parts_of(lines[i].to_owned())).is_none() { fail BadHistory { line: i + 1 } }
+        i += 1
+    }
+    if i == lines.len() || h.check().is_none() { fail BadHistory { line: i } }
+    h
+}
+
+priv fn parts_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.split_views(line, "\t") { out.push(p.to_owned()) }
+    out
+}
+
+/// Adds what a line says. `.None` if it says nothing that `save` writes.
+priv fn WalletHistory.add_line(mut h: WalletHistory, parts: [str]) -> Option<()> {
+    let count = parts.len()
+    match parts[0] {
+        "list" if count == 6 => {
+            let address = key_in(parts[1])?
+            if h.list_of.contains(address) { return .None }
+            let is_done = flag_in(parts[2])?
+            let until: Option<solana.Signature> = if parts[3] == "-" { .None } else { .Some(signature_in(parts[3])?) }
+            h.list_of.insert(address, h.lists.len())
+            h.lists.push(Listed { address, order: places_in(parts[4])?, fresh: places_in(parts[5])?, until, is_done })
+        }
+        "transaction" if count >= 6 => {
+            let signature = signature_in(parts[1])?
+            if h.entry_of.contains(signature) { return .None }
+            let slot = number_in(parts[2])?
+            let block_time: Option<i64> = if parts[3] == "-" { .None } else { .Some(time_in(parts[3])?) }
+            let place: Option<u64> = if parts[4] == "-" { .None } else { .Some(number_in(parts[4])?) }
+            let kind = parts[5].clone()
+            let reading: Reading = if kind == "waiting" && count == 6 { .Waiting } else if kind == "failed" && count == 6 { .Failed } else if kind == "unread" && count == 7 {
+                .Unread { why: parts[6].clone() }
+            } else if kind == "read" && count == 9 {
+                h.activities.push(solana.WalletActivity {
+                    signature, slot, time: block_time, trades: [], changes: []
+                    sol_before: number_in(parts[6])?, sol_after: number_in(parts[7])?, network_fee: number_in(parts[8])?, decimals: []
+                })
+                .Read { at: h.activities.len() - 1 }
+            } else { return .None }
+            h.entry_of.insert(signature, h.entries.len())
+            h.entries.push(Entry { info: SignatureInfo { signature, slot, block_time, failed: reading is .Failed }, reading, place })
+        }
+        "unordered" if count == 2 => h.unordered.push(number_in(parts[1])?)
+        _ => {
+            if h.entries.is_empty() { return .None }
+            let .Read { at } = h.entries[h.entries.len() - 1].reading else { return .None }
+            return add_part(mut h.activities[at], h.wallet, parts)
+        }
+    }
+    .Some(())
+}
+
+/// Adds a line that belongs to a transaction.
+priv fn add_part(mut a: solana.WalletActivity, wallet: solana.Pubkey, parts: [str]) -> Option<()> {
+    let count = parts.len()
+    match parts[0] {
+        "trade" if count >= 7 && (count - 7) % 3 == 0 => {
+            let pool: Option<solana.Pubkey> = if parts[2] == "-" { .None } else { .Some(key_in(parts[2])?) }
+            let fees: Vec<solana.TradeFee> = []
+            let i: u64 = 7
+            while i < count {
+                fees.push(solana.TradeFee { kind: fee_in(parts[i])?, mint: key_in(parts[i + 1])?, amount: number_in(parts[i + 2])? })
+                i += 3
+            }
+            a.trades.push(solana.Trade {
+                venue: venue_in(parts[1])?, pool, trader: wallet
+                token_in: key_in(parts[3])?, amount_in: number_in(parts[4])?, token_out: key_in(parts[5])?, amount_out: number_in(parts[6])?
+                fees, slot: a.slot, signature: a.signature
+            })
+        }
+        "change" if count == 5 => a.changes.push(solana.AccountChange {
+            account: key_in(parts[1])?, mint: key_in(parts[2])?, before: number_in(parts[3])?, after: number_in(parts[4])?
+        })
+        "decimals" if count == 3 => {
+            let n = number_in(parts[2])?
+            if n > 255 { return .None }
+            a.decimals.push(solana.MintDecimals { mint: key_in(parts[1])?, decimals: n.to_u8() })
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Whether the parts fit together: the first list is the wallet's own, and every place exists.
+priv fn WalletHistory.check(h: WalletHistory) -> Option<()> {
+    if h.lists.is_empty() || h.lists[0].address != h.wallet { return .None }
+    for l in h.lists {
+        for k in l.order { if k >= h.entries.len() { return .None } }
+        for k in l.fresh { if k >= h.entries.len() { return .None } }
+    }
+    .Some(())
+}
+
+priv fn key_in(text: str) -> Option<solana.Pubkey> {
+    let k = solana.Pubkey.parse(text) catch { _ => return .None }
+    .Some(k)
+}
+
+priv const ALL_VENUES: [solana.Venue; 13] = [
+    .PumpFun, .PumpSwap, .RaydiumAmm, .RaydiumCpmm, .RaydiumClmm, .RaydiumLaunchLab, .Jupiter
+    .OrcaWhirlpool, .MeteoraDlmm, .MeteoraDlmmPro, .MeteoraDammV2, .MeteoraDammV1, .MeteoraDbc
+]
+
+priv fn venue_in(text: str) -> Option<solana.Venue> {
+    for v in ALL_VENUES { if "$v" == text { return .Some(v) } }
+    .None
+}
+
+priv const ALL_FEES: [solana.FeeKind; 6] = [.Pool, .Protocol, .Creator, .Cashback, .Platform, .Token]
+
+priv fn fee_in(text: str) -> Option<solana.FeeKind> {
+    for k in ALL_FEES { if fee_name(k) == text { return .Some(k) } }
+    .None
+}
+
+priv fn fee_name(k: solana.FeeKind) -> str {
+    match k {
+        .Pool => "pool"
+        .Protocol => "protocol"
+        .Creator => "creator"
+        .Cashback => "cashback"
+        .Platform => "platform"
+        .Token => "token"
+    }
+}
+
+priv fn signature_in(text: str) -> Option<solana.Signature> {
+    let s = solana.Signature.parse(text) catch { _ => return .None }
+    .Some(s)
+}
+
+priv fn number_in(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn time_in(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn flag_in(text: str) -> Option<bool> {
+    match text {
+        "0" => .Some(false)
+        "1" => .Some(true)
+        _ => .None
+    }
+}
+
+priv fn places_in(text: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if text == "-" { return .Some(out) }
+    for p in std.text.split_views(text, ",") { out.push(number_in(p.to_owned())?) }
+    .Some(out)
+}
