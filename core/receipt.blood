@@ -209,27 +209,32 @@ priv fn account_at(step: Step, i: u64) -> Option<u64> {
 /// `.None` if it does not fit, which no real amounts do.
 priv fn sum(a: u64, b: u64) -> Option<u64> { if a > std.u64.MAX - b { .None } else { .Some(a + b) } }
 
-/// What one side of a swap comes to.
+/// What one side of a swap comes to. `tax` is the part that the token itself kept, and 0 if the
+/// balances cannot tell.
 @derive(Copy)
-priv struct Leg { mint: Pubkey, amount: u64 }
+priv struct Leg { mint: Pubkey, amount: u64, tax: u64 = 0 }
 
 /// What a token account paid during these steps, less what came back to it. With `round_trip`, what
-/// came to it is the other side of the trade, and is not taken off.
-priv fn paid_from(r: Receipt, steps: [Step], source: u64, round_trip: bool) -> Option<Leg> {
+/// came to it is the other side of the trade, and is not taken off. `all` is every step of the
+/// transaction.
+priv fn paid_from(r: Receipt, all: [Step], steps: [Step], source: u64, round_trip: bool) -> Option<Leg> {
     let out: u64 = 0
     let back: u64 = 0
+    let tax: u64 = 0
+    let is_tax_known = true
     let mint = r.mint_of(source)
     for i in 0..steps.len() {
         let .Some(m) = move_in(steps, i) else { continue }
         if m.source == .Some(source) {
             out = sum(out, m.amount?)?
             if mint.is_none() { mint = r.mint_of_move(m) }
+            if r.tax_on(all, m) is .Some(kept) { tax = sum(tax, kept)? } else { is_tax_known = false }
         } else if m.dest == .Some(source) && !round_trip {
             back = sum(back, m.amount?)?
         }
     }
     if out <= back { return .None }
-    .Some(Leg { mint: mint?, amount: out - back })
+    .Some(Leg { mint: mint?, amount: out - back, tax: if is_tax_known { tax } else { 0 } })
 }
 
 /// What a token account got during these steps, after a fee that the token itself keeps, less what
@@ -237,6 +242,7 @@ priv fn paid_from(r: Receipt, steps: [Step], source: u64, round_trip: bool) -> O
 priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bool) -> Option<Leg> {
     let amount: u64 = 0
     let out: u64 = 0
+    let tax: u64 = 0
     let taxed = false
     let mint = r.mint_of(dest)
     for i in 0..steps.len() {
@@ -247,16 +253,20 @@ priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bo
         if m.may_be_taxed { taxed = true }
         if mint.is_none() { mint = r.mint_of_move(m) }
     }
-    if taxed { amount = r.after_tax(all, dest, amount)? }
+    if taxed {
+        let arrived = r.after_tax(all, dest, amount)?
+        tax = amount - arrived
+        amount = arrived
+    }
     if amount <= out { return .None }
-    .Some(Leg { mint: mint?, amount: amount - out })
+    .Some(Leg { mint: mint?, amount: amount - out, tax })
 }
 
 /// Both sides of a swap that ran from step `at` to `end`, between two token accounts. If they are
 /// one account, all that left it is one side and all that came is the other.
 priv fn both_sides(r: Receipt, all: [Step], at: u64, end: u64, source: u64, dest: u64) -> Option<(Leg, Leg)> {
     let round_trip = source == dest
-    .Some((paid_from(r, all[at..end], source, round_trip)?, got_in(r, all, all[at..end], dest, round_trip)?))
+    .Some((paid_from(r, all, all[at..end], source, round_trip)?, got_in(r, all, all[at..end], dest, round_trip)?))
 }
 
 /// The mint of what moved, as the instruction or the account at either end tells it.
@@ -289,6 +299,14 @@ priv fn Receipt.after_tax(r: Receipt, all: [Step], account: u64, sent: u64) -> O
     let kept = end - start
     if kept == came { return .Some(sent) }
     if times == 1 && kept < came { .Some(kept) } else { .None }
+}
+
+/// What the token itself kept of a move. `.None` if the balances cannot tell.
+priv fn Receipt.tax_on(r: Receipt, all: [Step], m: Move) -> Option<u64> {
+    if !m.may_be_taxed || m.dest.is_none() { return .Some(0) }
+    let sent = m.amount?
+    let arrived = r.after_tax(all, m.dest?, sent)?
+    if arrived > sent { .None } else { .Some(sent - arrived) }
 }
 
 /// The records that each step logged, `Program data: ...`, in the order of `steps`. Empty for the

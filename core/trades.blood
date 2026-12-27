@@ -34,7 +34,9 @@ pub enum FeeKind {
     Cashback
     /// The app that the trade or the coin came from.
     Platform
-    /// Kept by the token itself on each transfer.
+    /// Kept by the token itself, out of what the trader sent or of what was sent to the trader. It is
+    /// not listed if the balances cannot tell how much that was, or for a token in the middle of a
+    /// route.
     Token
 }
 
@@ -57,8 +59,9 @@ pub struct Trade {
     pub amount_in: u64
     /// What the trader got, after all fees.
     pub amount_out: u64
-    /// The fees that the venue states. They are part of the amounts above. An empty list does not
-    /// mean the trade was free: Raydium's AMM v4 and CLMM do not state their pool fee.
+    /// The fees that the venue states, and what the two tokens kept for themselves. They are part of
+    /// the trade: the trader paid them within `amount_in`, or got that much less. An empty list does
+    /// not mean the trade was free: Raydium's AMM v4 and CLMM do not state their pool fee.
     pub fees: Vec<TradeFee>
     pub slot: u64
     pub signature: Signature
@@ -110,6 +113,12 @@ priv struct Found {
 }
 
 priv fn Found.at(f: Found, slot: u64, signature: Signature) -> Trade {
+    let fees = f.fees.clone()
+    // CPMM and CLMM state this themselves
+    if !(fees.any { x => x.kind is .Token }) {
+        add_fee(mut fees, .Token, f.paid.mint, f.paid.tax)
+        add_fee(mut fees, .Token, f.got.mint, f.got.tax)
+    }
     Trade {
         venue: f.venue
         pool: f.pool
@@ -118,7 +127,7 @@ priv fn Found.at(f: Found, slot: u64, signature: Signature) -> Trade {
         token_out: f.got.mint
         amount_in: f.paid.amount
         amount_out: f.got.amount
-        fees: f.fees.clone()
+        fees
         slot
         signature
     }
@@ -263,9 +272,9 @@ priv fn Receipt.curve_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Opt
     let is_sol = curve.trade.quote_mint.is_none()
     let quote_account = account_at(step, at_.quote_account)?
     let (paid, got) = if at_.is_buy {
-        (if is_sol { curve.quote } else { paid_from(r, inside, quote_account, false)? }, got_in(r, steps, inside, base_account, false)?)
+        (if is_sol { curve.quote } else { paid_from(r, steps, inside, quote_account, false)? }, got_in(r, steps, inside, base_account, false)?)
     } else {
-        (paid_from(r, inside, base_account, false)?, if is_sol { curve.quote } else { got_in(r, steps, inside, quote_account, false)? })
+        (paid_from(r, steps, inside, base_account, false)?, if is_sol { curve.quote } else { got_in(r, steps, inside, quote_account, false)? })
     }
     r.checked(.PumpFun, step, at_, event.user, paid, got, curve.fees)
 }
@@ -381,7 +390,7 @@ priv fn Receipt.pump_route(r: Receipt, steps: [Step], at: u64, end: u64) -> Opti
     let last = count - 1
     let first_sol: Option<Leg> = if hops[0].is_buy { hops[0].sol } else { .None }
     let last_sol: Option<Leg> = if hops[last].is_buy { .None } else { hops[last].sol }
-    let paid = if first_sol is .Some(leg) { leg } else { paid_from(r, inside, account_at(step, 1)?, false)? }
+    let paid = if first_sol is .Some(leg) { leg } else { paid_from(r, steps, inside, account_at(step, 1)?, false)? }
     let got = if last_sol is .Some(leg) { leg } else { got_in(r, steps, inside, account_at(step, 2)?, false)? }
     // the ends of the route, as its hops list them
     let (from, to) = if hops[0].is_buy { (17u64, 16 + 5 * last) } else { (16u64, 16 + 5 * last + 1) }

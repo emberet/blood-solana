@@ -160,6 +160,48 @@ test "trades: what a token keeps of a transfer is not counted as received" {
     assert r.trades()[0].amount_out == 50
 }
 
+test "trades: what a token keeps for itself is listed as a fee, on both sides" {
+    // 100 of A sent and 99 arrived, 40 of B sent and 36 arrived
+    let r = plain_swap()
+    r.inner[0].instruction.program_index = TOKEN_2
+    r.inner[1].instruction.program_index = TOKEN_2
+    r.tokens_after[0].amount = 99
+    r.tokens_after[1].amount = 36
+    let t = r.trades()[0]
+    assert t.amount_in == 100 && t.amount_out == 36
+    assert t.fees == [TradeFee { kind: .Token, mint: addr(MINT_A), amount: 1 }, TradeFee { kind: .Token, mint: addr(MINT_B), amount: 4 }]
+    // and nothing is listed for a token that kept nothing
+    r.tokens_after[0].amount = 100
+    r.tokens_after[1].amount = 40
+    assert r.trades()[0].fees.is_empty()
+}
+
+test "trades: a Jupiter route lists what its two tokens kept" {
+    let r = routed(0, hops([(MINT_A, 100, MINT_B, 40)]))
+    r.inner[1].instruction.program_index = TOKEN_2
+    r.inner[2].instruction.program_index = TOKEN_2
+    r.tokens_after[0].amount = 97
+    r.tokens_after[1].amount = 38
+    let t = r.trades()[0]
+    assert t.venue == .Jupiter && t.amount_in == 100 && t.amount_out == 38
+    assert t.fees == [TradeFee { kind: .Token, mint: addr(MINT_A), amount: 3 }, TradeFee { kind: .Token, mint: addr(MINT_B), amount: 2 }]
+}
+
+test "trades: a tax that the balances cannot tell is not listed, and the trade still is" {
+    // two payments reached the pool's account, and nobody can say which of them lost how much
+    let r = plain_swap()
+    r.inner[0].instruction.program_index = TOKEN_2
+    r.inner.push(inner(2, TOKEN_2, [OTHER, POOL_A, OTHER], sends(10)))
+    r.tokens_after[0].amount = 108
+    let t = r.trades()[0]
+    assert t.amount_in == 100 && t.amount_out == 40 && t.fees.is_empty()
+    // one of the trader's two payments cannot be told, so the other alone is not listed either
+    r.inner.push(inner(2, TOKEN_2, [TRADER_A, OTHER, TRADER], sends(50)))
+    r.tokens_after.push(holds(OTHER, MINT_A, 49))
+    let both = r.trades()[0]
+    assert both.amount_in == 150 && both.fees.is_empty()
+}
+
 test "trades: change that comes back is not counted as paid" {
     let r = plain_swap()
     r.inner.push(inner(2, TOKEN_1, [POOL_A, TRADER_A, POOL], sends(30)))

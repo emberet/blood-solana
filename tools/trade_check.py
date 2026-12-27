@@ -150,7 +150,7 @@ def check(r, trades):
     wrong, how, used, missed = list(r.problems), collections.Counter(), set(), r.missed
     direct_sales = collections.Counter()
     for t in trades:
-        trader, a, x, b, y = t["trader"], t["in"], t["amount_in"], t["out"], t["amount_out"]; matched = None
+        trader, a, x, b, y = t["trader"], t["in"], t["amount_in"], t["out"], t["amount_out"]; matched = None; to = []
         for at, (depth, p, _, _) in enumerate(r.steps):
             if VENUES.get(p) != t["venue"] or at in used: continue
             mine, out, gross, net = r.flows(at, trader)
@@ -164,6 +164,13 @@ def check(r, trades):
             if to: matched = at, "both sides"; how["paid out to the trader" if any(r.owner.get(k) == trader for k in to) else "paid out to another account"] += 1; break
         if not matched: wrong.append(f"no {t['venue']} instruction moved {x} of {a} for {y} of {b}"); continue
         at = matched[0]; used.add(at); how[matched[1]] += 1
+        # what each token kept for itself, of what left the trader's account and of what came in the end
+        inside = [m for m in r.moves if at < m.step < r.under(at) and m.kept]
+        sent = {k for k in mine[token_in] if x == (-net[token_in][k] if a != b else out[a][k])}
+        kept = [(a, sum(m.kept for m in inside if m.mint == a and m.source in sent)), (b, sum(m.kept for m in inside if m.mint == b and m.dest in to))]
+        listed = [(f[1], int(f[2])) for f in (f.split(":") for f in t["fees"].split(",")) if f[0] == "token"]
+        if listed != [k for k in kept if k[1]]: wrong.append(f"the tokens kept {kept}, and the trade lists {listed}")
+        if listed: how["with a tax that the token kept"] += 1
         if t["pool"] != "-" and not any(t["pool"] in accounts for _, _, accounts, _ in r.steps[at:r.under(at)]): wrong.append(f"{t['pool']} has no part in the trade it is given as the pool of")
     # a curve pays plain SOL straight into the wallet, so what is left over there must be the sales
     for trader, total in direct_sales.items():
