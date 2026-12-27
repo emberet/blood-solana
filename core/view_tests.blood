@@ -63,3 +63,33 @@ test "view: agrees with the owned reader on whole, cut and damaged transactions"
         agree(bytes)
     }
 }
+
+/// `v` still reads what is in the transaction: one signature, one instruction and this blockhash.
+priv fn reads_the_same(v: solana.TransactionView, first: Option<solana.Signature>, data: [u8]) {
+    assert v.signature_count() == 1 && v.signature(1).is_none()
+    assert v.signature(0) == first && v.recent_blockhash() == key(2)
+    let walk = v.instructions()
+    assert walk.next() is .Some(ix) && std.slice.eq(ix.data, data)
+    assert walk.next().is_none()
+}
+
+test "view: a changed version or header does not move where it reads" {
+    let ixs: Vec<solana.Instruction> = [solana.instructions.transfer(key(0), key(1), 5)]
+    let messages: Vec<solana.Message> = [
+        solana.Message.build_legacy(key(0), ixs, key(2))?, solana.Message.build(key(0), ixs, key(2))?
+        solana.Message.build_v1(key(0), ixs, key(2), solana.Config { compute_unit_limit: .Some(1_000), loaded_accounts_bytes: .Some(65_536) })?
+    ]
+    let versions: Vec<solana.Version> = [.Legacy, .V0, .V1]
+    for m in messages {
+        let bytes = solana.Transaction.unsigned(m.clone())?.to_bytes()
+        let v = solana.TransactionView.parse(bytes)?
+        for version in versions {
+            for signatures in [0u8, 2, 40, 255] {
+                let changed = v
+                changed.version = version
+                changed.header.required_signatures = signatures
+                reads_the_same(changed, v.signature(0), ixs[0].data)
+            }
+        }
+    }
+}

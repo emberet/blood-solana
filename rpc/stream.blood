@@ -95,7 +95,7 @@ priv fn show_broken(e: http.WsConnError, mut s: str) {
     match e {
         .Protocol(.BadUrl { url }) | .Transport(.BadUrl { url }) => {
             let right = wants_tls(url).is_some() && (try std.url.parse_view(url)).is_ok()
-            s.push(if right { "the address has a host, port or user name that a stream cannot use" } else { "the address is not a wss:// or https:// URL" })
+            s.push(if right { "the address has a part that a stream cannot use" } else { "the address is not a wss:// or https:// URL" })
         }
         .Protocol(.TooLarge { max, .. }) => s.push("a message is over the limit of $max bytes")
         .Transport(.Insecure { .. }) => s.push("plain ws:// needs the `local` option")
@@ -441,7 +441,8 @@ priv fn Stream.forget(mut s: Stream, subscription: Subscription) -> bool {
     s.active.len() < before
 }
 
-/// Ends a signature whose report is at this place in the queue.
+/// Ends a signature whose report is at this place in the queue. A damaged report of it that came just
+/// before is then about something no longer followed, and `next` skips it.
 priv fn Stream.note_report(mut s: Stream, move event: Event, place: u64) {
     let _ = s.forget(event.subscription)
     s.reported.push(Reported { event, place, wanted: true })
@@ -451,9 +452,9 @@ priv fn Stream.note_report(mut s: Stream, move event: Event, place: u64) {
 priv fn Stream.find_report(mut s: Stream, signature: Subscription) {
     for i in 0..s.queue.len() {
         let .Some(early) = s.queue.get(i) else { return }
+        if early.during != signature.request { continue }
         let place = s.taken + i
-        let known = s.reported.any { r => r.place == place }
-        if known || early.during != signature.request { continue }
+        if (s.reported.any { r => r.place == place }) { continue }
         if (try read_event(early.text, [signature])) is .Ok(.Some(event)) {
             s.note_report(event, place)
             return

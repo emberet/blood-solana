@@ -1076,10 +1076,10 @@ test "stream: an address that works for calls works for a stream" {
 }
 
 test "stream: the reason an address is refused is true" {
-    for url in ["https://me:SECRET@solana.test/", "WSS://me@solana.test/", "https://solana.test:0/", "https:///?api-key=SECRET"] {
+    for url in ["https://me:SECRET@solana.test/", "WSS://me@solana.test/", "https://solana.test:0/", "https:///?api-key=SECRET", "https://solana.test/?api-key={SECRET}", "https://solana.test/%zz"] {
         provide { FakeHost } {
             let .Some(e) = why_not(url, StreamOptions {}) else { fail NotFound {} }
-            assert "$e" == "the address has a host, port or user name that a stream cannot use"
+            assert "$e" == "the address has a part that a stream cannot use"
         }
     }
 }

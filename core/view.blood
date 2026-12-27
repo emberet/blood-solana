@@ -273,8 +273,19 @@ priv fn careful_v1(bytes: [u8], mut at: u64) -> TransactionView fails { ParseErr
 
 // ---- asking ----
 
-/// `parse` has checked that there are as many signatures as the header asks for.
-pub fn TransactionView.signature_count(t: TransactionView) -> u64 { t.header.required_signatures.to_u64() }
+/// The version by the bytes, because a caller can change `version` and `header` in its own copy, and
+/// the answers here must still stay inside the transaction. `parse` has checked there is a first byte.
+@inline(always)
+priv fn is_v1(t: TransactionView) -> bool { t.bytes[0] == 0x81 }
+
+/// `parse` has checked that this is also what the header asks for, which is at most 255.
+@inline(always)
+pub fn TransactionView.signature_count(t: TransactionView) -> u64 {
+    if is_v1(t) { return t.bytes[1].to_u64() }
+    let first = t.bytes[0].to_u64()
+    if first < 0x80 { first } else { (first & 0x7f) | (t.bytes[1].to_u64() << 7) }
+}
+
 pub fn TransactionView.key_count(t: TransactionView) -> u64 { t.key_total }
 pub fn TransactionView.instruction_count(t: TransactionView) -> u64 { t.instruction_total }
 pub fn TransactionView.lookup_count(t: TransactionView) -> u64 { t.lookup_total }
@@ -283,7 +294,7 @@ pub fn TransactionView.lookup_count(t: TransactionView) -> u64 { t.lookup_total 
 @inline(always)
 priv fn signatures_at(t: TransactionView) -> u64 {
     let n = t.signature_count()
-    if t.version == .V1 { t.bytes.len() - 64 * n } else if n < 0x80 { 1 } else { 2 }
+    if is_v1(t) { t.bytes.len() - 64 * n } else if n < 0x80 { 1 } else { 2 }
 }
 
 /// The signature at `i`, or `.None` past the end. The one at 0 is the transaction's id.
@@ -303,7 +314,7 @@ pub fn TransactionView.key(t: TransactionView, i: u64) -> Option<Pubkey> {
 /// The blockhash is right after the keys, and in a v1 message two counts before them.
 @inline(always)
 priv fn blockhash_at(t: TransactionView) -> u64 {
-    if t.version == .V1 { t.keys_at - 34 } else { t.keys_at + 32 * t.key_total }
+    if is_v1(t) { t.keys_at - 34 } else { t.keys_at + 32 * t.key_total }
 }
 
 pub fn TransactionView.recent_blockhash(t: TransactionView) -> Pubkey {
@@ -315,7 +326,7 @@ pub fn TransactionView.recent_blockhash(t: TransactionView) -> Pubkey {
 @overflow(wrap)
 pub fn TransactionView.instructions(t: TransactionView) -> InstructionWalk {
     let after = t.bytes.len() - t.instructions_at
-    InstructionWalk { bytes: t.bytes, v1: t.version == .V1, left: t.instruction_total, after, contents: after - 4 * t.instruction_total }
+    InstructionWalk { bytes: t.bytes, v1: is_v1(t), left: t.instruction_total, after, contents: after - 4 * t.instruction_total }
 }
 
 /// The next instruction, or `.None` after the last.
