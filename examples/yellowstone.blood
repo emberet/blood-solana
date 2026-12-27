@@ -21,7 +21,7 @@ priv fn follow(seconds: u64, url: str, addresses: [solana.Pubkey], accounts: [so
             .Some(.Transaction { receipt, .. }) => for t in move receipt.trades() { std.sys.Stdio.write_out(examples.trades.line(t))? }
             .Some(.Account { change: c, .. }) => std.sys.Stdio.write_out("account\t${c.slot}\t${c.address}\t${c.account.lamports}\t${c.account.data.len()}\n")?
             .Some(.Reconnected { tries }) => std.sys.Stdio.eprintln("-- back after a drop, on try $tries")
-            .Some(.Gap { after, before }) => std.sys.Stdio.eprintln("-- some may be missing after slot $after and before slot $before")
+            .Some(.Gap { first, last }) => std.sys.Stdio.eprintln("-- some may be missing from slot $first to slot $last")
             _ => ()
         }
     }

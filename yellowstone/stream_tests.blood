@@ -12,7 +12,10 @@ priv fn slot_message(slot: u64) -> Vec<u8> {
 }
 
 /// Version `version` of an account in a slot.
-priv fn change_message(version: u64, slot: u64) -> Vec<u8> {
+priv fn change_message(version: u64, slot: u64) -> Vec<u8> { change_by(.None, version, slot) }
+
+/// The same, made by a transaction.
+priv fn change_by(signature: Option<u8>, version: u64, slot: u64) -> Vec<u8> {
     let w = proto.Writer.new()
     w.present_string(1, "a0")
     let update = w.begin_message(2)
@@ -20,6 +23,7 @@ priv fn change_message(version: u64, slot: u64) -> Vec<u8> {
     w.present_bytes(1, who(1).bytes)
     w.present_bytes(3, solana.ids.TOKEN.bytes)
     w.uint64(7, version)
+    if signature is .Some(n) { w.present_bytes(8, [n; 64]) }
     w.end_message(1, info)
     w.uint64(2, slot)
     w.end_message(2, update)
@@ -34,7 +38,7 @@ priv fn told(mut g: GrpcStream, messages: [Vec<u8>]) -> str needs { Wires } fail
             out.push(match x {
                 .Slot { slot, .. } => "s$slot"
                 .Account { change, .. } => "v${change.version}"
-                .Gap { after, before } => "gap $after-$before"
+                .Gap { first, last } => "gap $first-$last"
                 _ => "?"
             })
             next = g.ready.pop_front()
@@ -51,8 +55,20 @@ test "yellowstone: what comes again after a drop is told once" {
         defer g.close()
         assert told(mut g, [change_message(7, 100), slot_message(100), change_message(8, 101), slot_message(101)])? == "v7 s100 v8 s101"
         go_down(mut g)
+        came_back(mut g, .Some(100))
         // the server starts from a little before, and the account changed twice meanwhile
         assert told(mut g, [slot_message(100), change_message(8, 101), slot_message(101), change_message(9, 102), change_message(10, 102), slot_message(102)])? == "v9 v10 s102"
+    }
+}
+
+test "yellowstone: another server's number for the same change does not tell it twice" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(false)
+        defer g.close()
+        assert told(mut g, [change_by(.Some(1), 7, 100), change_by(.Some(2), 8, 100)])? == "v7 v8"
+        go_down(mut g)
+        came_back(mut g, .Some(100))
+        assert told(mut g, [change_by(.Some(1), 507, 100), change_by(.Some(2), 508, 100), change_by(.Some(3), 509, 100)])? == "v509"
     }
 }
 
@@ -62,15 +78,59 @@ test "yellowstone: a server that starts later than it was asked to leaves a gap"
         defer g.close()
         assert told(mut g, [slot_message(100), slot_message(101)])? == "s100 s101"
         go_down(mut g)
-        assert told(mut g, [slot_message(140), slot_message(141)])? == "gap 101-140 s140 s141"
+        came_back(mut g, .Some(100))
+        assert told(mut g, [slot_message(140), slot_message(141)])? == "gap 100-140 s140 s141"
+        // and one that says so, and is asked for what it still has
+        go_down(mut g)
+        came_back(mut g, .Some(150))
+        assert told(mut g, [slot_message(150)])? == "gap 109-150 s150"
         // the next slot need not be one more, because some have no block. That alone is no gap.
-        assert told(mut g, [slot_message(145)])? == "s145"
+        assert told(mut g, [slot_message(155)])? == "s155"
         // and slots that nobody asked for still tell it
         let silent = quiet_stream(false)
         defer silent.close()
         assert told(mut silent, [slot_message(100)])?.is_empty()
         go_down(mut silent)
+        came_back(mut silent, .Some(100))
         assert told(mut silent, [slot_message(105)])? == "gap 100-105"
+    }
+}
+
+test "yellowstone: a server that starts from now leaves a gap, even in the slot it was at" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        assert told(mut g, [change_message(1, 100)])? == "v1"
+        go_down(mut g)
+        came_back(mut g, .None)
+        assert told(mut g, [change_message(9, 100), slot_message(100)])? == "gap 100-100 v9 s100"
+        // one that does not know how to start from a slot, and says nothing about it
+        for n in 101u64..151 { let _ = told(mut g, [slot_message(n)])? }
+        go_down(mut g)
+        came_back(mut g, .Some(118))
+        assert told(mut g, [slot_message(150), slot_message(151)])? == "gap 118-150 s151"
+    }
+}
+
+test "yellowstone: a server that starts from further back than it was asked to tells nothing again" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        for n in 500u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+        go_down(mut g)
+        assert behind(g) == 968
+        came_back(mut g, .Some(968))
+        assert told(mut g, [slot_message(500), slot_message(935), slot_message(967), slot_message(968), slot_message(1_000), slot_message(1_001)])? == "s1001"
+    }
+}
+
+test "yellowstone: a slot that cannot be is refused, and does not make everything after it old" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        assert told(mut g, [slot_message(1_000)])? == "s1000"
+        for wrong in [std.u64.MAX, 20_000_000] { assert (try told(mut g, [slot_message(wrong)])) is .Err(.BadReply(_)) }
+        assert told(mut g, [slot_message(1_001)])? == "s1001" && g.newest == 1_001
     }
 }
 

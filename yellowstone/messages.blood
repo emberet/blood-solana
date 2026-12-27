@@ -144,7 +144,8 @@ pub struct AccountUpdate {
     pub slot: u64
     /// The whole account. A closed one has 0 lamports and no data.
     pub account: solana.rpc.Account
-    /// Grows with every change of any account, so of two for one account the higher one is newer.
+    /// Grows with every change of any account, so of two for one account the higher one is newer. Each
+    /// server counts for itself, so do not compare two from before and after a drop.
     pub version: u64
     /// The transaction that changed it, if the server says.
     pub signature: Option<solana.Signature>

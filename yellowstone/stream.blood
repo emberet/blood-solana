@@ -31,9 +31,9 @@ pub enum GrpcEvent {
     Slot { slot: u64, parent: Option<u64> }
     /// The stream is back after a drop, on this try. What it missed comes next.
     Reconnected { tries: u64 }
-    /// The server no longer had everything. What happened after the slot `after` and before the slot
-    /// `before` may be missing.
-    Gap { after: u64, before: u64 }
+    /// The server no longer had everything. Some of what happened from slot `first` to slot `last`, both
+    /// included, may be missing. The rest of it is told, before this or after.
+    Gap { first: u64, last: u64 }
 }
 
 /// Where to go on from.
@@ -41,7 +41,7 @@ pub enum GrpcEvent {
 priv enum Resume {
     /// From a little before the newest slot that was heard of.
     Behind
-    /// The server refused that. From the oldest slot that it has.
+    /// The server refused that. From the oldest slot that it has, but no further back than before.
     Oldest
     /// It refused that too. From now on.
     Now
@@ -63,8 +63,13 @@ pub struct GrpcStream {
     priv start: u64
     priv newest: u64
     priv resume: Resume
-    /// After a drop, the newest slot before it, until something comes that tells whether there is a gap.
-    priv was_at: Option<u64>
+    /// After a drop, the first slot that can have something missing, until something comes that tells
+    /// whether there is a gap.
+    priv unsure_from: Option<u64>
+    /// The slot that something must come of by then, if the server starts where it was asked to.
+    priv starts_by: Option<u64>
+    /// What is older than this was given before the last drop.
+    priv floor: u64
     priv given: Set<Given>
     priv given_order: std.VecDeque<(Given, u64)>
     priv heard_at: u64
@@ -79,6 +84,9 @@ pub struct GrpcStream {
 /// How many slots before the newest one to start again from. Things of one slot can come after
 /// the word that the next one is done.
 priv const LOOK_BACK: u64 = 32
+
+/// Two slots of one stream are never further apart than this, which is more than a month.
+priv const MOST_APART: u64 = 10_000_000
 
 /// Connects to a server. If this first try fails, so does the call: the address or the token may be
 /// wrong.
@@ -96,7 +104,7 @@ priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) 
         server: GrpcServer { url: server.url.clone(), token: server.token.clone() }
         filters: Filters { transactions: filters.transactions.clone(), accounts: filters.accounts.clone(), slots: filters.slots, commitment: filters.commitment }
         options: GrpcOptions { ..options }
-        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, was_at: .None, given: .new(), given_order: std.VecDeque.new()
+        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
         heard_at: 0, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
     }
 }
@@ -152,7 +160,7 @@ priv fn GrpcStream.is_down(g: GrpcStream) -> bool { g.line.is_empty() }
 /// Lets go of a connection that ended, and sets the time of the next try.
 priv fn go_down(mut g: GrpcStream) needs { Wires } {
     for l in move std.mem.take(mut g.line) { line_close(move l) }
-    if g.was_at.is_none() && g.newest > 0 { g.was_at = .Some(g.newest) }
+    if g.unsure_from.is_none() && g.newest > 0 { g.unsure_from = .Some(behind(g)) }
     let now = std.sys.Clock.now()
     // a server that drops each new connection must not be asked again and again without a pause
     if now.saturating_sub(g.up_since) > g.options.longest_wait_ms.saturating_mul(1_000_000) { g.waits = 0 }
@@ -202,7 +210,8 @@ priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { Yellowst
     let deadline = http.read_deadline(std.sys.Clock.now(), g.options.connect_timeout_ms)
     let line = line_dial(g.server, g.options.local, g.options.most_message_bytes, deadline)?
     let problem: Option<YellowstoneError> = .None
-    match try g.ask(mut line, deadline) {
+    let from: Option<u64> = .None
+    match try g.ask(mut line, mut from, deadline) {
         .Ok(p) => problem = p
         .Err(Lost { why }) => problem = .Some(.Connection { why })
     }
@@ -211,19 +220,37 @@ priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { Yellowst
         fail e
     }
     g.line.push(move line)
-    g.resume = .Behind
+    came_back(mut g, from)
     let now = std.sys.Clock.now()
     g.heard_at = now
     g.up_since = now
 }
 
-/// What is wrong, if the server will not send.
-priv fn GrpcStream.ask(g: GrpcStream, mut line: Line, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
-    let from: Option<u64> = .None
+/// A little before the newest slot that was heard of.
+priv fn behind(g: GrpcStream) -> u64 { std.num.max(g.start, g.newest.saturating_sub(LOOK_BACK)) }
+
+/// Takes note of where the server was asked to start.
+priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
+    g.resume = .Behind
+    g.floor = from ?? behind(g)
+    g.starts_by = .None
+    let asked = from ?? return
+    // one that has to start later than that leaves something out for sure
+    if asked > (g.unsure_from ?? 0) { return }
+    // the first slot from there on that is known to have something, because some have no block
+    let first = std.num.max(g.newest, asked)
+    for i in 0..g.given_order.len() {
+        if g.given_order.get(i) is .Some(x) && x.1 >= asked { first = std.num.min(first, x.1) }
+    }
+    g.starts_by = .Some(first)
+}
+
+/// What is wrong, if the server will not send. `from` becomes the slot it was asked to start at.
+priv fn GrpcStream.ask(g: GrpcStream, mut line: Line, mut from: Option<u64>, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
     if g.newest > 0 {
         match g.resume {
-            .Behind => from = .Some(std.num.max(g.start, g.newest.saturating_sub(LOOK_BACK)))
-            .Oldest => from = oldest_slot(mut line, deadline)?
+            .Behind => from = .Some(behind(g))
+            .Oldest => if oldest_slot(mut line, deadline)? is .Some(oldest) { from = .Some(std.num.max(oldest, behind(g))) }
             .Now => ()
         }
     }
@@ -273,10 +300,19 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
         }
         .Other => return .None
     }
+    // a wrong number would make everything after it look old
+    if g.newest > 0 && (slot > g.newest.saturating_add(MOST_APART) || slot.saturating_add(MOST_APART) < g.newest) {
+        fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot ${g.newest}" }
+    }
+    if slot < g.floor { return .None }
     if g.start == 0 { g.start = slot }
-    // a server that started from where it was asked to sends something of an older slot first
-    let gap: Option<GrpcEvent> = if g.was_at is .Some(at) && slot > at { .Some(.Gap { after: at, before: slot }) } else { .None }
-    g.was_at = .None
+    let gap: Option<GrpcEvent> = .None
+    if g.unsure_from is .Some(first) {
+        // one that started where it was asked to begins with a slot that is known
+        let is_whole = if g.starts_by is .Some(by) { slot <= by } else { false }
+        if !is_whole { gap = .Some(.Gap { first: std.num.min(first, slot), last: slot }) }
+    }
+    g.unsure_from = .None
     g.note(slot)
     let event = g.new_event(move update, slot)
     if gap.is_none() { return event }
@@ -291,7 +327,16 @@ priv fn GrpcStream.new_event(mut g: GrpcStream, move update: Update, slot: u64) 
             let id = receipt.transaction.id() ?? return .None
             if g.is_new(id.bytes[..32], std.bytes.load_u64_le(id.bytes, 32), slot) { .Some(.Transaction { receipt, index, filters }) } else { .None }
         }
-        .Account { change, filters } => if g.is_new(change.address.bytes, change.version, slot) { .Some(.Account { change, filters }) } else { .None }
+        .Account { change, filters } => {
+            // a transaction changes an account once. The version is another one on each of a provider's servers.
+            let id: [u8; 32] = change.address.bytes
+            let number = change.version
+            if change.signature is .Some(s) {
+                for i in 0..32 { id[i] ^= s.bytes[i] }
+                number = std.bytes.load_u64_le(s.bytes, 32) ^ slot
+            }
+            if g.is_new(id, number, slot) { .Some(.Account { change, filters }) } else { .None }
+        }
         .Slot { parent, .. } => if g.is_new(solana.ids.SYSTEM.bytes, slot, slot) && g.filters.slots { .Some(.Slot { slot, parent }) } else { .None }
         _ => .None
     }

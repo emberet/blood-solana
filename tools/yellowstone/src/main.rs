@@ -43,7 +43,7 @@ fn read(v: &Value) -> Tx {
          keys: list(&v["all_keys"]).map(|k| k.as_str().unwrap().to_string()).collect(), failed }
 }
 
-struct Fake { slots: Arc<HashMap<u64, Vec<Tx>>>, now: Arc<AtomicU64>, window: u64, calls: Arc<AtomicU64>, pings: Arc<AtomicU64>, token: String, calm: u64, honest: bool, quiet: bool }
+struct Fake { slots: Arc<HashMap<u64, Vec<Tx>>>, now: Arc<AtomicU64>, window: u64, calls: Arc<AtomicU64>, pings: Arc<AtomicU64>, token: String, calm: u64, honest: bool, quiet: bool, shaky: bool }
 
 fn fits(f: &SubscribeRequestFilterTransactions, t: &Tx) -> bool {
     let has = |k: &String| t.keys.contains(k);
@@ -70,6 +70,7 @@ impl Geyser for Fake {
         let ask = input.next().await.ok_or(Status::invalid_argument("nothing asked"))??;
         let call = self.calls.fetch_add(1, SeqCst); let now = self.now.load(SeqCst); let oldest = now.saturating_sub(self.window).max(FIRST);
         println!("call {call} from_slot {:?} at {now} commitment {:?} slots {:?} transactions {:?} accounts {:?}", ask.from_slot, ask.commitment, ask.slots, ask.transactions, ask.accounts);
+        if self.shaky && call % 2 == 1 { println!("refused call {call}"); return Err(Status::internal("something broke")); }
         // a server from before from_slot does not know it, and starts from now
         let from = if self.honest { ask.from_slot } else { None };
         if let Some(s) = from { if s < oldest { println!("refused {s}, the oldest is {oldest}"); return Err(Status::invalid_argument(format!("broadcast from {s} is not available, last available: {oldest}"))); } }
@@ -93,7 +94,7 @@ impl Geyser for Fake {
                         if at % 11 != 0 && tx.send(update(names, UpdateOneof::Slot(SubscribeUpdateSlot { slot: at, parent: Some(at - 1), status: 1, ..Default::default() }))).await.is_err() { return; }
                         // each account that is asked for by name changes in every slot
                         for (name, f) in &ask.accounts { for a in &f.account {
-                            let info = SubscribeUpdateAccountInfo { pubkey: unbase58(a), lamports: at * 2, owner: vec![6; 32], executable: false, rent_epoch: u64::MAX, data: at.to_le_bytes().to_vec(), write_version: at * 10, txn_signature: Some(vec![3; 64]) };
+                            let info = SubscribeUpdateAccountInfo { pubkey: unbase58(a), lamports: at * 2, owner: vec![6; 32], executable: false, rent_epoch: u64::MAX, data: at.to_le_bytes().to_vec(), write_version: at * 10 + call * 1_000_000, txn_signature: Some(vec![3; 64]) };
                             if tx.send(update(vec![name.clone()], UpdateOneof::Account(SubscribeUpdateAccount { account: Some(info), slot: at, is_startup: false, ..Default::default() }))).await.is_err() { return; }
                         } }
                         continue;
@@ -134,14 +135,14 @@ impl Geyser for Fake {
     async fn get_version(&self, _: Request<GetVersionRequest>) -> Result<Response<GetVersionResponse>, Status> { Err(Status::unimplemented("")) }
 }
 
-/// yellowstone-fake PORT TRANSACTIONS TOKEN WINDOW DROPS SLOT_MS honest|old
+/// yellowstone-fake PORT TRANSACTIONS TOKEN WINDOW DROPS SLOT_MS honest|honest-loud|honest-shaky|old
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect(); let n = |i: usize| a[i].parse::<u64>().unwrap();
     let mut slots: HashMap<u64, Vec<Tx>> = HashMap::new();
     for line in std::fs::read_to_string(&a[2]).unwrap().lines() { let v: Value = serde_json::from_str(line).unwrap(); slots.entry(num(&v["slot"])).or_default().push(read(&v)); }
     let (now, pings, calls) = (Arc::new(AtomicU64::new(FIRST)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let fake = Fake { slots: Arc::new(slots), now: now.clone(), window: n(4), calls: calls.clone(), pings: pings.clone(), token: a[3].clone(), calm: n(5), honest: a[7].starts_with("honest"), quiet: a[7] == "honest" };
+    let fake = Fake { slots: Arc::new(slots), now: now.clone(), window: n(4), calls: calls.clone(), pings: pings.clone(), token: a[3].clone(), calm: n(5), honest: a[7].starts_with("honest"), quiet: a[7] == "honest", shaky: a[7] == "honest-shaky" };
     let step = n(6);
     // time stands still until the first caller is there
     tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_millis(step)).await; if calls.load(SeqCst) > 0 { let s = now.fetch_add(1, SeqCst); if s % 50 == 0 { println!("slot {s}, {} pings from callers", pings.load(SeqCst)); } } } });

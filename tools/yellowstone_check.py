@@ -7,11 +7,11 @@
 
 The server sends the saved mainnet transactions, a slot at a time, and drops the caller again and again:
 with an error, without a word, and by going silent. The example must print each trade once and in order,
-exactly as the library reads them from the saved replies. Then the same with a server that forgets
-quickly, and with one that is too old to know how to start from a slot: there it must tell the gap. Needs
-`pip install solders`.
+exactly as the library reads them from the saved replies. The same with one that fails every second try to
+come back. Then with a server that forgets quickly, and with one that is too old to know how to start
+from a slot: there it must tell the gap. Needs `pip install solders`.
 """
-import base64, collections, json, os, random, socket, subprocess, sys, tempfile, time
+import base64, collections, concurrent.futures, json, os, random, socket, subprocess, sys, tempfile, time
 from solders.transaction import VersionedTransaction
 from trade_check import unbase58
 
@@ -76,19 +76,27 @@ if __name__ == "__main__":
         want += subprocess.run([trades, "--saved", one], capture_output=True, text=True, check=True).stdout.splitlines()
     print(f"{len(order)} transactions in {len(by)} slots, {dict(count)}; {len(want)} trades to expect"); bad = 0
     seconds = (max(by) - 1_000) * 0.022 + 20
-    p, log = run(client, path, seconds + 32, 100_000, 6, "honest"); got = p.stdout.splitlines()
+    # each run has a server of its own and mostly waits, so all of them go at the same time
+    pool = concurrent.futures.ThreadPoolExecutor(); start = lambda *a, **k: pool.submit(run, client, path, *a, **k)
+    calm, shaky = start(seconds + 32, 100_000, 6, "honest"), start(seconds + 32, 100_000, 6, "honest-shaky")
+    limited = [(name, start(seconds, window, 4, honest)) for name, window, honest in (("a server that keeps 5 slots", 5, "honest"), ("a server that cannot start from a slot", 100_000, "old"))]
+    loud = start(9, 100_000, 3, "honest-loud", more=[f"account:{programs[0]}"])
+    p, log = calm.result(); got = p.stdout.splitlines()
     ends = collections.Counter(l.split(" in way ")[1] for l in log.splitlines() if " in way " in l)
     print(f"6 drops {dict(ends)}: {len(got)} trades, {'the same ones in the same order' if got == want else 'NOT the same'}; notes: {dict(collections.Counter(l.split(',')[0] for l in p.stderr.splitlines()))}; {log.count('pings from') and log.splitlines()[-1]}")
     bad += got != want or "missing" in p.stderr or sum(ends.values()) != 6
     if got != want: print("  missing", [w for w in want if w not in got][:2], "extra", [g for g in got if g not in want][:2], "repeated", len(got) - len(set(got)))
-    for name, window, honest in (("a server that keeps 5 slots", 5, "honest"), ("a server that cannot start from a slot", 100_000, "old")):
-        p, log = run(client, path, seconds, window, 4, honest); got = p.stdout.splitlines(); gaps = [l for l in p.stderr.splitlines() if "missing" in l]
-        spans = [(int(l.split("after slot ")[1].split(" ")[0]), int(l.split("before slot ")[1])) for l in gaps]
-        lost = [w for w in want if w not in got]; told = all(any(a < int(w.split("\t")[1]) < b for a, b in spans) for w in lost)
+    p, log = shaky.result(); got = p.stdout.splitlines(); refused = log.count("refused call")
+    fine = got == want and "missing" not in p.stderr and refused == 3 and log.count(" in way ") == 3 and log.count("asked for the oldest") == 3
+    print(f"a server that fails when it is asked to go on: 3 drops, {refused} failures, {len(got)} trades, {'the same ones in the same order' if fine else 'WRONG'}"); bad += not fine
+    for name, one in limited:
+        p, log = one.result(); got = p.stdout.splitlines(); gaps = [l for l in p.stderr.splitlines() if "missing" in l]
+        spans = [(int(l.split("from slot ")[1].split(" ")[0]), int(l.split("to slot ")[1])) for l in gaps]
+        lost = [w for w in want if w not in got]; told = all(any(a <= int(w.split("\t")[1]) <= b for a, b in spans) for w in lost)
         fine = told and got == [w for w in want if w in got] and len(got) == len(set(got)) and gaps
         print(f"{name}: {len(got)} trades and {len(gaps)} gaps, {len(lost)} lost and {'every one is in a gap' if told else 'NOT all in gaps'}, {'in order and none twice' if fine else 'WRONG'}"); bad += not fine
     # an account that changes in every slot, through three drops
-    p, log = run(client, path, 9, 100_000, 3, "honest-loud", more=[f"account:{programs[0]}"]); lines = [l.split("\t") for l in p.stdout.splitlines()]; at = [int(l[1]) for l in lines]
+    p, log = loud.result(); lines = [l.split("\t") for l in p.stdout.splitlines()]; at = [int(l[1]) for l in lines]
     fine = len(at) > 200 and at == list(range(at[0], at[0] + len(at))) and all(l[0] == "account" and l[2] == programs[0] and int(l[3]) == 2 * int(l[1]) and l[4] == "8" for l in lines) and "missing" not in p.stderr
     print(f"an account: {len(at)} changes in {len(at)} slots, {'each once and in order' if fine else 'WRONG'}; {p.stderr.count('back after')} drops"); bad += not fine
     print("nothing is wrong" if not bad else "something is wrong"); sys.exit(1 if bad else 0)
