@@ -609,7 +609,7 @@ test "healing: whatever drops, every transaction comes exactly once" (seed: u64)
 }
 
 /// `count` transactions come live and none is left out. Then the stream compares with the server's list.
-priv fn busy(count: u64) -> str needs { Healers, std.sys.DnsTable, Fake, Turns, http.ClientStubCtrl } fails { StreamError, HealingError, solana.BuildError } {
+priv fn busy(count: u64) -> str needs { Healers, std.sys.DnsTable, Fake, Turns } fails { StreamError, HealingError, solana.BuildError } {
     Turns.add(history([(1, 90)]))
     let news: Vec<str> = [answer(1, 7)]
     let list: Vec<(u64, u64)> = []

@@ -1,0 +1,26 @@
+/// The Yellowstone example in README.md. It must compile, and the test checks that the README has the same.
+namespace solana.readme.yellowstone
+
+fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) needs { solana.yellowstone.Callers, std.sys.Stdio } fails { solana.yellowstone.YellowstoneError } {
+    let filters = solana.yellowstone.Filters { transactions: [solana.yellowstone.TransactionFilter { any_of: [program] }] }
+    let stream = solana.yellowstone.GrpcStream.open(server, filters, solana.yellowstone.GrpcOptions {})?
+    defer stream.close()
+    while stream.next(http.read_deadline(std.sys.Clock.now(), 60_000))? is .Some(x) {
+        match x {
+            .Transaction { receipt, .. } => for t in move receipt.trades() { std.sys.Stdio.eprintln("${t.venue}: ${t.amount_in} of ${t.token_in}") }
+            .Gap { first, last } => std.sys.Stdio.eprintln("some may be missing from slot $first to slot $last")
+            _ => ()
+        }
+    }
+}
+
+test "readme: the Yellowstone example in the README is this one" {
+    provide { std.sys.Host } {
+        let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
+        let readme = std.sys.Fs.read_text("${here}README.md")?
+        let code = std.sys.Fs.read_text("${here}yellowstone/readme_tests.blood")?
+        let at = readme.find("fn follow_trades(") ?? fail NotFound {}
+        let rest: view str = readme[at..]
+        assert code.contains(rest[..rest.find("```") ?? 0])
+    }
+}

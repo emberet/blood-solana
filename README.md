@@ -8,8 +8,9 @@ A library for [Blood](https://blood-lang.org) programs that read Solana and prep
 
 | Package | Contents | Network |
 |---|---|---|
-| `solana` ([`core/`](core/)) | Addresses, base58, derived addresses, token accounts, mints, Token-2022 extensions, trades, and reading and building transactions | None: `caps: []` |
-| `solana.rpc` ([`rpc/`](rpc/)) | Balances, accounts, wallets, trades, blockhashes, signatures and landed transactions over JSON-RPC, trying transactions before signing, and live streams that can mend themselves | HTTPS and WebSocket |
+| `solana` ([`core/`](core/)) | Addresses, base58, derived addresses, token accounts, mints, Token-2022 extensions, trades, profit for each token, and reading and building transactions | None: `caps: []` |
+| `solana.rpc` ([`rpc/`](rpc/)) | Balances, accounts, wallets and their whole history, trades, blockhashes, signatures and landed transactions over JSON-RPC, trying transactions before signing, live streams that can mend themselves, and new pump.fun coins | HTTPS and WebSocket |
+| `solana.yellowstone` ([`yellowstone/`](yellowstone/)) | Whole transactions, accounts and slots as they happen, from a provider's Yellowstone gRPC server | gRPC over TLS |
 
 It reads and builds **legacy, v0 and v1** transactions, with address lookup tables in v0. v1 ([SIMD-0385](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md)) was over 45% of the transactions in the mainnet blocks used for testing on 26 December 2026. A program that asks an RPC server for version 0 at most is refused any block that has one.
 
@@ -24,7 +25,7 @@ blood run examples.token.main -- EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
 blood run examples.watch.main -- 20 10
 ```
 
-The last two look up USDC on mainnet, and print up to 20 pump.fun trades as they happen, for at most 10 seconds. [`examples/`](examples/) has more: `trades`, `wallet`, `simulate` and `follow`.
+The last two look up USDC on mainnet, and print up to 20 pump.fun trades as they happen, for at most 10 seconds. [`examples/`](examples/) has more: `trades`, `wallet`, `history`, `profit`, `coins`, `simulate`, `follow` and `yellowstone`.
 
 ## Add it to a project
 
@@ -32,8 +33,8 @@ Blood has no central registry, so point at this repository in `package.blood`. T
 
 ```blood
 deps: [
-    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.1", path: "core" }, caps: [] }
-    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.3.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "core" }, caps: [] }
+    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
@@ -58,7 +59,7 @@ To fit more accounts, read a lookup table with `solana.LookupTable.parse` and bu
 
 ## Read trades
 
-One record for every venue: pump.fun, PumpSwap, Raydium (AMM v4, CPMM, CLMM and LaunchLab) and Jupiter. It has the pool, the trader, both tokens with exact amounts, the fees, the slot and the signature.
+One record for every venue: pump.fun, PumpSwap, Raydium (AMM v4, CPMM, CLMM and LaunchLab), Orca Whirlpools, Meteora (DLMM, DLMM Pro, DAMM v1, DAMM v2 and its launch curve DBC) and Jupiter. It has the pool, the trader, both tokens with exact amounts, the fees, the slot and the signature.
 
 ```blood
 fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
@@ -68,7 +69,7 @@ fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs {
 }
 ```
 
-- **A route counts once**, from its first token to its last, for Jupiter and for PumpSwap's `multi_hop_swap`. Other apps' routes are listed as the separate trades they make.
+- **A route counts once**, from its first token to its last, for Jupiter, PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`. Other apps' routes are listed as the separate trades they make.
 - **Amounts are what the trader paid and got**, all fees included. They come from the token transfers that ran, not from what a venue says.
 - **A trade that cannot be read for sure is left out.** So an empty list can also mean a kind of trade this library does not know.
 - **Fees are what the venue states, and what a token kept for itself.** Some Token-2022 tokens keep a part of every transfer. That part is listed as `.Token`, for the trader's two tokens, if the balances can tell how much it was.
@@ -87,6 +88,53 @@ fn show_wallet(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.
 ```
 
 It covers both token programs. SOL itself is `Endpoint.balance`. A wallet with more than about 20,000 token accounts is too much for one reply, and gives an error.
+
+## Read a wallet's history
+
+`WalletHistory` finds every transaction of a wallet, also those that mention only one of its token accounts, and gives its trades in order, each once.
+
+```blood
+fn show_history(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    let h = solana.rpc.WalletHistory.new(wallet)
+    h.read(server, solana.rpc.HistoryOptions {})?
+    for t in h.trades() {
+        std.sys.Stdio.write_out("${t.venue}: ${t.amount_in} of ${t.token_in} for ${t.amount_out} of ${t.token_out}\n")?
+    }
+    std.sys.Stdio.write_out("${h.unread().len()} things could not be read\n")?
+}
+```
+
+It can stop and go on: `save` gives text that `load` reads, and `refresh` looks for what is new and tries again what could not be read. [`examples/history.blood`](examples/history.blood) does that, and writes a CSV file with the time, venue, tokens, amounts, fees and signature:
+
+```sh
+blood run examples.history.main -- WALLET trades.csv progress.txt
+```
+
+- **It takes time.** Each transaction is one request, and Solana's free server answers about one a second. It waits when the server says there are too many. A provider's server is faster: put its address in `SOLANA_RPC_URL`.
+- **`unread` tells what is missing:** transactions that the server does not have, stretches where a token account changed in between, and exchanges by means that this library does not read.
+- **Trades that an app makes from its own account** count as the wallet's if one instruction shows what the wallet gave and got. Otherwise they are in `unread`.
+- Before December 2022, servers do not say who owned a token account, so older history is not complete. A wallet with more than about 30,000 token accounts gives an error.
+
+## Work out profit
+
+`solana.profit` takes that history and gives, for each token, what was paid and got, the profit on what was sold, and what is held and had cost.
+
+```blood
+fn show_profit(h: solana.rpc.WalletHistory) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(report) = solana.profit(h.activity(), solana.ProfitOptions {}) else { return }
+    for t in report.tokens {
+        for r in t.results {
+            std.sys.Stdio.write_out("${t.mint}: ${r.realised()} of ${r.money}, and ${r.held} still held\n")?
+        }
+        if t.flags.len() > 0 { std.sys.Stdio.write_out("${t.mint}: ${t.flags.len()} things that are in no profit\n")? }
+    }
+}
+```
+
+- **Whole numbers only**, first in first out, or `method: .AverageCost`. No unit and no lamport is lost to rounding.
+- **SOL is the money.** Trades for USDC and USDT are kept apart, unless you give their price in SOL with `prices`.
+- **Nothing is guessed.** Tokens that came or left without a trade, or were paid for with another token, are flagged, and are in no profit.
+- The network's fees are a total of their own, without those of failed transactions. This is arithmetic, not tax advice.
 
 ## Token-2022
 
@@ -148,6 +196,57 @@ fn follow(server: solana.rpc.Endpoint, address: solana.Pubkey) needs { solana.rp
 
 Transactions come in order, and none comes twice. What it cannot fetch is a `Gap` with the reason: Solana does not keep missed slots, or what an account was between two moments. Each missed transaction takes a request, so a busy address needs a provider's server and not the free public one.
 
+A server can also leave something out on a stream that looks fine. With `Healing { check_every_ms: 30_000 }` the stream compares what came with the server's own list, and fetches the rest. Those come late, so after newer ones.
+
+## New coins
+
+`CoinFeed` tells each new pump.fun coin, and each that moves from its curve to a PumpSwap pool, with the mint, the creator, the pool, the slot and the signature.
+
+```blood
+fn show_coins(server: solana.rpc.Endpoint) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, solana.rpc.Error } {
+    let feed = solana.rpc.CoinFeed.open(server, solana.rpc.CoinFeedOptions {})?
+    defer feed.close()
+    while feed.next(http.read_deadline(std.sys.Clock.now(), 60_000))? is .Some(x) {
+        match x {
+            .Launched { coin, .. } => std.sys.Stdio.eprintln("new: ${coin.mint} by ${coin.creator}")
+            .Graduated { coin, .. } => std.sys.Stdio.eprintln("moved: ${coin.mint} to ${coin.pool}")
+            .Gap { .. } | .Unread { .. } => std.sys.Stdio.eprintln("some may be missing")
+            .Reconnected { .. } => ()
+        }
+    }
+}
+```
+
+It follows two quiet addresses and not every trade, so Solana's free server is enough. It mends itself as a `HealingStream` does, and compares with the server's list twice a minute. One that comes late is marked `fetched`. It reads pump.fun's settings only when it opens, so open it again from time to time. A coin's name can be anything, so do not trust it.
+
+## Yellowstone gRPC
+
+`solana.yellowstone` is a package of its own, because it needs Blood's `grpc`. It takes a provider's address and token.
+
+```blood
+fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) needs { solana.yellowstone.Callers, std.sys.Stdio } fails { solana.yellowstone.YellowstoneError } {
+    let filters = solana.yellowstone.Filters { transactions: [solana.yellowstone.TransactionFilter { any_of: [program] }] }
+    let stream = solana.yellowstone.GrpcStream.open(server, filters, solana.yellowstone.GrpcOptions {})?
+    defer stream.close()
+    while stream.next(http.read_deadline(std.sys.Clock.now(), 60_000))? is .Some(x) {
+        match x {
+            .Transaction { receipt, .. } => for t in move receipt.trades() { std.sys.Stdio.eprintln("${t.venue}: ${t.amount_in} of ${t.token_in}") }
+            .Gap { first, last } => std.sys.Stdio.eprintln("some may be missing from slot $first to slot $last")
+            _ => ()
+        }
+    }
+}
+```
+
+- **A drop loses nothing** as long as the server still has it: the stream starts again from a little before where it was, and tells nothing twice. If the server no longer has everything, there is a `Gap` with the slots.
+- **It needs a provider** for mainnet, and most charge for it. Helius has a free one for devnet.
+- To add it to a project, put these two beside the [other lines](#add-it-to-a-project), one in `deps` and one in `grants`:
+
+```blood
+Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Grant { via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
 ## Speed
 
 Middle times in nanoseconds on an Apple M4, one thread, on real mainnet data. Every library gave the same output. The Rust rival is the fastest of those measured.
@@ -166,7 +265,7 @@ Middle times in nanoseconds on an Apple M4, one thread, on real mainnet data. Ev
 | **Is an address on the curve?** | 48,506 | 466 (solana-address) | **104 times slower** |
 | **Find a token account's address** | 97,923 | 1,110 (solana-address) | **88 times slower** |
 
-These were measured for 0.2.0. 0.3.0 is as fast, and 0.3.1 did not change any of this code. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
+These were measured for 0.2.0, and 0.4.0 is as fast. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
 
 ## How it was checked
 
@@ -177,18 +276,32 @@ These were measured for 0.2.0. 0.3.0 is as fast, and 0.3.1 did not change any of
 
 - **Trades:** 785 in 1,920 mainnet transactions, with [`tools/trade_check.py`](tools/trade_check.py). It replays every movement of tokens and SOL, proves the replay against the balances the chain recorded, and then finds each trade in it. 222 of them, at least 20 for each venue, are in [`testdata/trades`](testdata/trades/) for the tests.
 - **The same 222 trades against [Helius](https://www.helius.dev)**, an outside service, with [`tools/trade_indexer.py`](tools/trade_indexer.py). 217 agree: the amounts are equal, or differ by exactly the fees listed here. For 3 of those the tool adds the second part of a pump.fun buy, which Helius leaves out. The other 5 are `multi_hop_swap`s, which Helius does not list, so only the balances prove them. Helius does not confirm which pool was used or how the fees were divided.
+- **Orca and Meteora:** 969 trades in the same way, at least 55 for each of the six programs, and at least 24 transactions for each are in the tests. Every fee is what the venue's record says when it is read a second time from its published layout. Helius was asked about 41 of them: it agrees on 31, and does not list the other 10, which are DLMM Pro's.
+- **Wallet history:** three wallets of 29, 321 and 2,847 transactions, with 824 trades, by [`tools/history_check.py`](tools/history_check.py). It follows each of their 138 token accounts from nothing through every change. 137 end at what the chain says they hold, and one had moved since. `unread` names 3 transactions: two go through venues that are not here, and one pays a taxed token twice into one account.
+- **Profit:** the same as a second program, [`tools/profit_check.py`](tools/profit_check.py), on those wallets and on 3,000 made-up histories.
+- **New coins:** in two runs of 4 minutes on mainnet, through 13 forced drops, 393 launches and 2 moves came, which is all that the chain has, each once. The ones that did not come live were fetched.
+- **Yellowstone:** 183 trades in 144 mainnet transactions, sent by a server that uses the project's own messages, came once each and in order through 6 forced drops, and with a server that failed when asked to go on. Where the server could not go on, every trade that was lost was in a `Gap`: [`tools/yellowstone_check.py`](tools/yellowstone_check.py). It has not run against a provider's server with a token.
 - **Token-2022:** 401 mainnet mints and 120 made-up mints and accounts read the same as Token-2022's own Rust code, and 564 fees come to the same.
-- **Healing streams:** 1,000 pretend chains with random drops, refusals and failed requests. Every transaction came exactly once.
+- **Healing streams:** 2,000 pretend chains with random drops, refusals, failed requests and news left out. Every transaction came exactly once.
 
 The tests also compare built messages, lookup tables, derived addresses, token accounts and mints with solders. The test data comes from the scripts in [`tools/`](tools/).
 
 ## Not here yet
 
 - Fast address derivation (see [Speed](#speed))
-- Yellowstone gRPC streams
 - Token-2022's confidential transfers, and the scaled amounts that some tokens ask apps to show
-- Trades on other venues, such as Orca and Meteora, except inside a Jupiter route
+- Trades on other venues, except inside a Jupiter route
+- Yellowstone's blocks, entries and filters by cuckoo hash
 - Signing and sending, which are left out on purpose
+
+## Changes in 0.4.0
+
+- New: trades from Orca and Meteora, `WalletHistory`, `solana.profit`, `CoinFeed`, and the package `solana.yellowstone`.
+- `Venue` has six new cases. A `match` that lists every case needs an arm for each.
+- `Receipt.trades` gives more trades than before, and a Jupiter route with one hop through Orca or Meteora now names its pool.
+- Fixed: a token account that pays itself, such as a referral fee to the trader's own account, no longer counts as having paid.
+- Fixed: the text of an error no longer has the server's address, which can hold a key.
+- A `HealingStream` can compare what came with the server's list, with `check_every_ms`, and leaves out transactions that somebody only tried out on the server.
 
 ## Changes in 0.3.1
 

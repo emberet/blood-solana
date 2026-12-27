@@ -41,6 +41,38 @@ fn follow(server: solana.rpc.Endpoint, address: solana.Pubkey) needs { solana.rp
     }
 }
 
+fn show_history(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    let h = solana.rpc.WalletHistory.new(wallet)
+    h.read(server, solana.rpc.HistoryOptions {})?
+    for t in h.trades() {
+        std.sys.Stdio.write_out("${t.venue}: ${t.amount_in} of ${t.token_in} for ${t.amount_out} of ${t.token_out}\n")?
+    }
+    std.sys.Stdio.write_out("${h.unread().len()} things could not be read\n")?
+}
+
+fn show_profit(h: solana.rpc.WalletHistory) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(report) = solana.profit(h.activity(), solana.ProfitOptions {}) else { return }
+    for t in report.tokens {
+        for r in t.results {
+            std.sys.Stdio.write_out("${t.mint}: ${r.realised()} of ${r.money}, and ${r.held} still held\n")?
+        }
+        if t.flags.len() > 0 { std.sys.Stdio.write_out("${t.mint}: ${t.flags.len()} things that are in no profit\n")? }
+    }
+}
+
+fn show_coins(server: solana.rpc.Endpoint) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, solana.rpc.Error } {
+    let feed = solana.rpc.CoinFeed.open(server, solana.rpc.CoinFeedOptions {})?
+    defer feed.close()
+    while feed.next(http.read_deadline(std.sys.Clock.now(), 60_000))? is .Some(x) {
+        match x {
+            .Launched { coin, .. } => std.sys.Stdio.eprintln("new: ${coin.mint} by ${coin.creator}")
+            .Graduated { coin, .. } => std.sys.Stdio.eprintln("moved: ${coin.mint} to ${coin.pool}")
+            .Gap { .. } | .Unread { .. } => std.sys.Stdio.eprintln("some may be missing")
+            .Reconnected { .. } => ()
+        }
+    }
+}
+
 test "readme: the examples in the README are these ones" {
     provide { std.sys.Host } {
         let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
@@ -48,11 +80,11 @@ test "readme: the examples in the README are these ones" {
         let code = std.sys.Fs.read_text("${here}rpc/readme_tests.blood")?
         let count: u64 = 0
         for part in std.text.split_views(readme, "```blood\n") {
-            if !part.starts_with("fn ") || part.starts_with("fn send_sol") { continue }
+            if !part.starts_with("fn ") || part.starts_with("fn send_sol") || part.starts_with("fn follow_trades") { continue }
             let end = part.find("```") ?? 0
             assert code.contains(part[..end])
             count += 1
         }
-        assert count == 5
+        assert count == 8
     }
 }
