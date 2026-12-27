@@ -1,0 +1,95 @@
+/// Listing what a wallet holds.
+namespace solana.rpc
+
+/// One token account of a wallet. A wallet can have several for the same token.
+@derive(Eq)
+pub struct Holding {
+    pub mint: solana.Pubkey
+    /// In the token's smallest unit. For 6 decimals, 1,500,000 is 1.5 tokens. Some Token-2022 tokens,
+    /// such as shares in companies, ask apps to show another number than this one comes to.
+    pub amount: u64
+    pub decimals: u8
+    /// The token account, which is where to send this token from.
+    pub account: solana.Pubkey
+    /// Whether it belongs to Token-2022 and not to the original token program.
+    pub token_2022: bool
+    /// Whether the token's freeze authority has stopped this account from moving tokens.
+    pub frozen: bool
+}
+
+/// The most accounts that one request for several can ask for.
+priv const MOST_ACCOUNTS: u64 = 100
+
+/// Every token a wallet holds, from both token programs. Empty accounts are left out, and so is
+/// plain SOL: that is `Endpoint.balance`.
+///
+/// It takes two requests, and one more for each 100 different tokens, because an account does not
+/// say how many decimals its token has. It fails for a wallet with more than about 20,000 accounts,
+/// because the reply is then over the 8 MiB that `http.Client` takes.
+pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> needs { http.Client } fails { Error } {
+    let out: Vec<Holding> = []
+    for extended in [false, true] {
+        let program = token_program(extended)
+        // 166 bytes hold everything about an account but its extensions
+        let body = call_server(e, "getTokenAccountsByOwner", "[\"$wallet\",{\"programId\":\"$program\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":166},\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
+        read_holdings(body, wallet, extended, mut out) catch {
+            std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+            _ => ?
+        }
+    }
+    e.add_decimals(mut out)?
+    out
+}
+
+priv fn token_program(extended: bool) -> solana.Pubkey { if extended { solana.ids.TOKEN_2022 } else { solana.ids.TOKEN } }
+
+/// Adds the accounts in a reply, with 0 for the decimals.
+priv fn read_holdings(body: [u8], wallet: solana.Pubkey, extended: bool, mut out: Vec<Holding>) fails { Error, std.json.Bad } {
+    let list = result_of(body)?.field("value")?
+    while list.next_elem()? is .Some(c) {
+        let account = as_key(c.field("pubkey")?)?
+        let .Some(a) = as_account(c.field("account")?)? else { fail Error.BadReply("a token account that does not exist") }
+        // what comes back must be what was asked for, whatever the server says
+        if a.owner != token_program(extended) { fail Error.BadReply("$account is not of the token program asked for") }
+        let .Some(t) = solana.TokenAccount.parse(a.data) else { fail Error.BadReply("$account is not a token account") }
+        if t.owner != wallet { fail Error.BadReply("$account belongs to another wallet") }
+        if t.amount == 0 || t.state is .Uninitialized { continue }
+        out.push(Holding { mint: t.mint, amount: t.amount, decimals: 0, account, token_2022: extended, frozen: t.state is .Frozen })
+    }
+}
+
+priv fn Endpoint.add_decimals(e: Endpoint, mut holdings: Vec<Holding>) needs { http.Client } fails { Error } {
+    // in order, so that equal ones are next to each other and each is asked for once
+    let mints: Vec<solana.Pubkey> = []
+    for h in holdings { mints.push(h.mint) }
+    mints.sort_by { (a: solana.Pubkey, b: solana.Pubkey) -> Ordering => std.slice.cmp(a.bytes, b.bytes) }
+    let wanted: Vec<solana.Pubkey> = []
+    for m in mints {
+        if wanted.is_empty() || wanted[wanted.len() - 1] != m { wanted.push(m) }
+    }
+    let found: Vec<(u8, bool)> = []
+    let from: u64 = 0
+    while from < wanted.len() {
+        let some: [solana.Pubkey] = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
+        let accounts = e.accounts(some)?
+        if accounts.len() != some.len() { fail Error.BadReply("${accounts.len()} accounts for ${some.len()} addresses") }
+        for i in 0..some.len() { found.push(read_decimals(some[i], accounts[i])?) }
+        from += some.len()
+    }
+    for h in mut holdings {
+        let mint = h.mint
+        let at = std.slice.binary_search_by(wanted) { k => std.slice.cmp(k.bytes, mint.bytes) } catch { NotFound {} => continue }
+        let (decimals, extended) = found[at]
+        if extended != h.token_2022 { fail Error.BadReply("${h.mint} is not of the token program of its account") }
+        h.decimals = decimals
+    }
+}
+
+/// A mint's decimals, and whether it is Token-2022's.
+priv fn read_decimals(mint: solana.Pubkey, account: Option<Account>) -> (u8, bool) fails { Error } {
+    let .Some(a) = account else { fail Error.BadReply("the mint $mint does not exist") }
+    let extended = a.owner == solana.ids.TOKEN_2022
+    if !extended && a.owner != solana.ids.TOKEN { fail Error.BadReply("$mint is not of a token program") }
+    let .Some(m) = solana.Mint.parse(a.data) else { fail Error.BadReply("$mint is not a mint") }
+    (m.decimals, extended)
+}

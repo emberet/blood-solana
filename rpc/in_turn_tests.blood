@@ -1,0 +1,54 @@
+/// A pretend server for tests whose code asks for several things. It gives its answers in turn,
+/// where `http.Client.Stub` would give the first one again and again.
+namespace solana.rpc
+
+priv struct TurnState { replies: Vec<str> = [], next: u64 = 0 }
+
+priv shareable service Turns {
+    fn add(reply: str)
+    /// The next answer, or `.None` when they have run out.
+    fn take() -> Option<str>
+}
+
+priv fn drop_turns(move s: std.sync.Shared<std.sync.Mutex<TurnState>>) { std.sync.Shared.release_mutex(move s) }
+
+priv layer TurnMemory: Turns {
+    let state: std.sync.Shared<std.sync.Mutex<TurnState>> = std.sync.Shared.new_mutex(TurnState {})
+    defer drop_turns(state)
+    fn add(reply: str) { std.sync.Shared.with_mutex(state) { mut s => s.replies.push(reply.clone()) } }
+    fn take() -> Option<str> {
+        let out: Option<str> = .None
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.next < s.replies.len() {
+                out = .Some(s.replies[s.next].clone())
+                s.next += 1
+            }
+        }
+        out
+    }
+}
+
+/// Without an answer left it says 503, so a test that asks too much fails.
+priv layer InTurn: http.Client needs { http.Client, http.ClientStubCtrl, Turns } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.clear_routes()
+        match Turns.take() {
+            .Some(reply) => http.ClientStubCtrl.on(.Post, .Any, 200, reply)
+            .None => http.ClientStubCtrl.on(.Post, .Any, 503, "")
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// What was asked, one JSON text for each request.
+priv fn all_asked() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        out.push(match r.body {
+            .Json(data) => data.clone()
+            _ => "not JSON"
+        })
+    }
+    out
+}

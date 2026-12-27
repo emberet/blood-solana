@@ -1,0 +1,160 @@
+/// `testdata/wallet.jsonl` has real replies for a mainnet wallet, and `wallet_expected.tsv` what the
+/// server's own reading of it, `"encoding": "jsonParsed"`, said at the same time.
+namespace solana.rpc
+
+priv const WALLET: str = "AnWJW8R7JzxBVfSm47D11yEQf74RpRbP7kBiPTn7rAGx"
+
+priv fn wallet_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("testdata/$name")? { std.sys.Fs.read_text("testdata/$name")? } else { std.sys.Fs.read_text("../testdata/$name")? }
+}
+
+/// The three real replies: one for each token program, and one for the mints.
+priv fn wallet_replies() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.text.split_views(wallet_data("wallet.jsonl")?, "\n") {
+        if !line.is_empty() { out.push(line.to_owned()) }
+    }
+    out
+}
+
+/// What `holdings` makes of these replies, and what it asked.
+priv fn held_with(replies: [str]) -> Result<Vec<Holding>, Error> fails { solana.base58.Error } {
+    let wallet = solana.Pubkey.parse(WALLET)?
+    provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        for r in replies { Turns.add(r) }
+        try Endpoint.new(MAINNET).holdings(wallet)
+    }
+}
+
+test "wallet: a real wallet reads the same as the server's own reading of it" {
+    provide { std.sys.Host } {
+        let .Ok(got) = held_with(wallet_replies()?)? else { fail NotFound {} }
+        let out = ""
+        for h in got {
+            let program = if h.token_2022 { "token-2022" } else { "token" }
+            let state = if h.frozen { "frozen" } else { "initialized" }
+            out.push("${h.account}\t${h.mint}\t${h.amount}\t${h.decimals}\t$program\t$state\n")
+        }
+        std.test.assert_eq("holdings", out, wallet_data("wallet_expected.tsv")?)
+    }
+}
+
+test "wallet: it asks both token programs, and for each mint once" {
+    provide { std.sys.Host } {
+        let replies = wallet_replies()?
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            Turns.add(replies[0])
+            Turns.add(replies[1])
+            Turns.add(replies[2])
+            let _ = Endpoint.new(MAINNET).holdings(solana.Pubkey.parse(WALLET)?)?
+            let asked = all_asked()
+            assert asked.len() == 3
+            assert asked[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTokenAccountsByOwner\",\"params\":[\"$WALLET\",{\"programId\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":166},\"commitment\":\"confirmed\"}]}"
+            assert asked[1].contains("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+            assert asked[2].contains("getMultipleAccounts")
+        }
+    }
+}
+
+/// A token account with this mint, owner, amount and state, as a server lists it.
+priv fn listed(mint: solana.Pubkey, owner: solana.Pubkey, amount: u64, state: u8, program: solana.Pubkey) -> str {
+    let data: Vec<u8> = []
+    data.push_bytes(mint.bytes)
+    data.push_bytes(owner.bytes)
+    data.push_u64_le(amount)
+    for _ in 72..165 { data.push(0) }
+    data[108] = state
+    "{\"pubkey\":\"${solana.ids.SYSTEM}\",\"account\":{\"lamports\":1,\"data\":[\"${std.enc.base64_str(data, .Standard)}\",\"base64\"],\"owner\":\"$program\",\"executable\":false}}"
+}
+
+priv fn listing(accounts: str) -> str { "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":1},\"value\":[$accounts]},\"id\":1}" }
+
+/// A mint's account with these decimals.
+priv fn mint_account(decimals: u8, program: solana.Pubkey) -> str {
+    let data: Vec<u8> = []
+    for _ in 0..82 { data.push(0) }
+    data[44] = decimals
+    data[45] = 1
+    "{\"lamports\":1,\"data\":[\"${std.enc.base64_str(data, .Standard)}\",\"base64\"],\"owner\":\"$program\",\"executable\":false}"
+}
+
+test "wallet: two accounts of one token are both listed, a frozen one says so, and empty ones are not" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let token = solana.ids.TOKEN
+        let one = listed(solana.ids.USDC, me, 5, 1, token)
+        let two = listed(solana.ids.USDC, me, 7, 2, token)
+        let empty = listed(solana.ids.WRAPPED_SOL, me, 0, 1, token)
+        let .Ok(got) = held_with([listing("$one,$empty,$two"), listing(""), listing(mint_account(6, token))])? else { fail NotFound {} }
+        assert got.len() == 2
+        assert got[0].amount == 5 && !got[0].frozen && got[1].amount == 7 && got[1].frozen && got[1].decimals == 6
+    }
+}
+
+test "wallet: one that holds nothing takes two requests" {
+    provide { std.sys.Host } {
+        let .Ok(got) = held_with([listing(""), listing("")])? else { fail NotFound {} }
+        assert got.is_empty()
+    }
+}
+
+test "wallet: what does not answer the question is an error" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let token = solana.ids.TOKEN
+        let good = listing(listed(solana.ids.USDC, me, 5, 1, token))
+        let mint = listing(mint_account(6, token))
+        assert reads(good, mint)?
+        // another wallet's account, or of another program, or not a token account
+        assert !reads(listing(listed(solana.ids.USDC, solana.ids.USDC, 5, 1, token)), mint)?
+        assert !reads(listing(listed(solana.ids.USDC, me, 5, 1, solana.ids.SYSTEM)), mint)?
+        assert !reads(listing(listed(solana.ids.USDC, me, 5, 9, token)), mint)?
+        // a mint that is missing, or of another program, or not a mint, or one too many or few
+        assert !reads(good, listing("null"))?
+        assert !reads(good, listing(mint_account(6, solana.ids.TOKEN_2022)))?
+        assert !reads(good, listing(listed(solana.ids.USDC, me, 5, 1, token)))?
+        assert !reads(good, listing("${mint_account(6, token)},${mint_account(6, token)}"))?
+        assert !reads(good, listing(""))?
+    }
+}
+
+/// Whether these accounts and mints are taken. If not, it must be for what the reply says.
+priv fn reads(accounts: str, mints: str) -> bool needs { std.sys.Fs } fails { solana.base58.Error } {
+    let got = held_with([accounts.clone(), listing(""), mints.clone()])?
+    assert got is .Ok(_) || got is .Err(.BadReply(_))
+    got is .Ok(_)
+}
+
+priv fn mints_like(count: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(mint_account(9, solana.ids.TOKEN)) }
+    std.text.join(out, ",")
+}
+
+test "wallet: more than 100 tokens are asked for in parts" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let accounts: Vec<str> = []
+        for i in 0..130 { accounts.push(listed(solana.Pubkey { bytes: std.crypto.sha256([i.to_u8()]) }, me, i + 1, 1, solana.ids.TOKEN)) }
+        let all = listing(std.text.join(accounts, ","))
+        let .Ok(got) = held_with([all, listing(""), listing(mints_like(100)), listing(mints_like(30))])? else { fail NotFound {} }
+        assert got.len() == 130 && got[129].amount == 130 && got[129].decimals == 9
+    }
+}
+
+test "wallet: damaged replies never crash it" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let real = wallet_replies()?
+        for _ in 0..60 {
+            let replies = real.clone()
+            let at = rng.below(3)
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(std.bytes.of_str(real[at]))
+            // only ASCII, because the pretend server speaks in text
+            for _ in 0..rng.below(4) + 1 { bytes[rng.below(bytes.len())] = (32 + rng.below(95)).to_u8() }
+            replies[at] = std.bytes.to_str(bytes) ?? ""
+            let _ = held_with(replies)?
+        }
+    }
+}

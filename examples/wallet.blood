@@ -1,0 +1,50 @@
+/// Prints every token a wallet holds. It only reads.
+///
+///     blood run examples.wallet.main -- WALLET
+namespace examples.wallet
+
+/// An amount with its decimals, such as `1.500000` for 1,500,000 and 6.
+pub fn amount(units: u64, decimals: u8) -> str {
+    let digits = "$units"
+    let after = decimals.to_u64()
+    if after == 0 { return digits }
+    let out = ""
+    for _ in digits.len()..after + 1 { out.push("0") }
+    out.push(digits)
+    let point = out.len() - after
+    "${out[..point]}.${out[point..]}"
+}
+
+test "wallet: an amount shows its decimals" {
+    assert amount(1_500_000, 6) == "1.500000" && amount(5, 6) == "0.000005" && amount(7, 0) == "7"
+    assert amount(std.u64.MAX, 9) == "18446744073.709551615" && amount(1, 255).len() == 257
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: wallet WALLET")
+        return 2
+    }
+    let wallet = solana.Pubkey.parse(args[0]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("${args[0]}: not an address")
+            return 2
+        }
+    }
+    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+    let found = provide { solana.rpc.Host } { try server.holdings(wallet) }
+    match found {
+        .Ok(holdings) => {
+            for h in holdings {
+                let note = if h.frozen { " (frozen)" } else { "" }
+                std.sys.Stdio.write_out("${amount(h.amount, h.decimals)} of ${h.mint}$note\n") catch { std.sys.IoError { .. } => return 1 }
+            }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}
