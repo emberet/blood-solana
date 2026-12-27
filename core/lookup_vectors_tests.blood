@@ -1,0 +1,303 @@
+// Generated from solders, which wraps Solana's own Rust code.
+namespace solana.lookup_vectors
+
+priv fn key(n: u8) -> solana.Pubkey { solana.Pubkey { bytes: std.crypto.sha256([n]) } }
+
+priv fn meta(n: u8, signer: bool, writable: bool) -> solana.AccountMeta { solana.AccountMeta { key: key(n), signer, writable } }
+
+priv fn ix(program: solana.Pubkey, move accounts: Vec<solana.AccountMeta>, move data: Vec<u8>) -> solana.Instruction {
+    solana.Instruction { program, accounts, data }
+}
+
+/// Table number `n`, holding `keys`.
+priv fn table(n: u8, keys: [u8]) -> solana.LookupTable {
+    let addresses: Vec<solana.Pubkey> = []
+    for k in keys { addresses.push(key(k)) }
+    solana.LookupTable { key: key(n), addresses }
+}
+
+priv fn built(ixs: [solana.Instruction], tables: [solana.LookupTable]) -> str fails { solana.BuildError } {
+    std.enc.hex_str(solana.Message.build_with_tables(key(0), ixs, key(200), tables)?.to_bytes())
+}
+
+test "lookup: accounts move to the table, writable ones first" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, true), meta(2, false, false), meta(3, false, true), meta(4, false, false)], [7])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [4, 3, 2, 1])
+    ]
+    assert built(ixs, tables)? == "80010001026e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0101040304020501070184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e3020103020200"
+}
+
+test "lookup: signers, called programs and the payer stay" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, true, true), meta(2, true, false), meta(0, false, true), meta(3, false, true)], [])
+        ix(key(101), [meta(100, false, false), meta(5, false, false)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [0, 1, 2, 3, 5, 100, 101])
+    ]
+    assert built(ixs, tables)? == "80030102056e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459adbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d98618ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e43f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb020304010200050004020306000184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e301030104"
+}
+
+test "lookup: an account signs or is written if any instruction says so" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, false), meta(2, false, false)], [])
+        ix(key(100), [meta(1, false, true), meta(2, true, false)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [1, 2])
+    ]
+    assert built(ixs, tables)? == "80020101036e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01ddbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d98618ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb02020203010002020301000184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e3010000"
+}
+
+test "lookup: the first table that has an account gets it" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, true), meta(2, false, false), meta(3, false, true)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [9, 1])
+        table(151, [1, 2, 3])
+        table(152, [3, 2])
+    ]
+    assert built(ixs, tables)? == "80010001026e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb010103020403000284873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e30101002a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad301020101"
+}
+
+test "lookup: a table nothing moves to is left out" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, true), meta(2, false, false)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [9, 8])
+        table(151, [])
+        table(152, [2])
+        table(153, [100, 0])
+    ]
+    assert built(ixs, tables)? == "80010001036e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0102020103000179bec7ff3e69d1b470eb8684f2005a867a7980222474cbc1afd26a9a4f206d4a000100"
+}
+
+test "lookup: an address listed twice counts where it comes first" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, true), meta(2, false, false)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [9, 2, 1, 2, 1])
+    ]
+    assert built(ixs, tables)? == "80010001026e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0101020203000184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e301020101"
+}
+
+test "lookup: each table loads its writable accounts before any loads to read" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, false), meta(2, false, true), meta(3, false, false), meta(4, false, true), meta(5, false, false), meta(6, false, true)], [1, 2])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(151, [1, 2])
+        table(150, [3, 4])
+        table(152, [5, 6])
+    ]
+    assert built(ixs, tables)? == "80010001026e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb010106050206030704020102032a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad30101010084873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e30101010079bec7ff3e69d1b470eb8684f2005a867a7980222474cbc1afd26a9a4f206d4a01010100"
+}
+
+test "lookup: the nonce account stays" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(solana.ids.SYSTEM, [meta(1, false, true), meta(2, false, false), meta(3, true, false)], [4, 0, 0, 0])
+        ix(key(100), [meta(4, false, true), meta(2, false, false)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [1, 2, 3, 4])
+    ]
+    assert built(ixs, tables)? == "80020102056e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c54bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a000000000000000000000000000000000000000000000000000000000000000018ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb020303020601040400000004020506000184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e301030101"
+}
+
+test "lookup: a nonce that is not in the first instruction moves" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(4, false, true)], [])
+        ix(solana.ids.SYSTEM, [meta(1, false, true), meta(2, false, false), meta(3, true, false)], [4, 0, 0, 0])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [1, 2, 3, 4])
+    ]
+    assert built(ixs, tables)? == "80020102046e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5000000000000000000000000000000000000000000000000000000000000000018ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0203010500020304060104040000000184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e30200030101"
+}
+
+test "lookup: without tables it is an ordinary message" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(1, false, true), meta(2, false, false)], [3])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+
+    ]
+    assert built(ixs, tables)? == "80010002046e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d9867c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0102020103010300"
+}
+
+test "lookup: random message 0" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(104), [meta(29, false, false), meta(12, false, false), meta(40, false, true), meta(28, false, true), meta(40, true, false), meta(28, false, false), meta(10, false, false), meta(4, true, true), meta(15, false, false), meta(20, false, false), meta(33, false, true), meta(0, false, true), meta(17, false, false)], [])
+        ix(key(102), [meta(14, false, true), meta(36, false, true), meta(18, false, false), meta(0, false, false), meta(3, false, false)], [15, 115, 119, 107, 20, 164, 178, 18, 14, 56, 245, 144, 1, 245, 35, 161, 221, 63, 208, 50, 207, 124, 76, 199, 242, 216, 198, 172, 88, 3, 16, 69, 237, 155, 62, 86, 19, 21, 79, 22])
+        ix(key(102), [meta(0, false, false), meta(7, true, false), meta(0, true, false), meta(11, false, true), meta(32, false, false)], [107])
+        ix(key(103), [meta(25, false, true)], [54, 253, 68, 221, 100, 206, 142, 248, 249])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [])
+        table(151, [11, 13, 39])
+        table(152, [4, 37, 88, 102, 64, 70, 61, 66, 30, 3, 71, 94, 63, 8, 39, 13, 17, 2, 23, 8, 58, 1, 43, 40, 19, 88, 8, 30, 42, 42, 52, 94, 24, 51, 80, 5, 31, 0, 12, 31, 66, 12, 14, 8, 2, 28, 89, 81, 39, 46, 36, 1, 12, 47, 54, 34, 12, 101, 11, 34])
+    ]
+    assert built(ixs, tables)? == "800401090f6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d32ebb1abcc1c601ceb9c4e3c4faba0caa5b85bb98c4f1e6612c40faa528a91c9e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee87968aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d4bb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b6201ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b1f18d650d205d71d934c3646ff5fac1c096ba52eba4cf758b865364f4167d3cd252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f11136a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab614506883891d7fe85c33e52c8b4e5814c92fb6a3b9467299200538a6babaa8b452d879aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29dc0e9c3658a1a3ed1ec94274d8b19925c93e1abb7ddba294923ad9bde30f8cb8f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb040b0d07150112011206020d0a05001400080511100e0013280f73776b14a4b2120e38f59001f523a1dd3fd032cf7c4cc7f2d8c6ac58031045ed9b3e5613154f1608050003000f09016b0c01040936fd44dd64ce8ef8f9022a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad301000079bec7ff3e69d1b470eb8684f2005a867a7980222474cbc1afd26a9a4f206d4a03322a2d03091026"
+}
+
+test "lookup: random message 1" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(24, true, true), meta(40, false, true), meta(35, false, false), meta(21, false, false), meta(13, true, false), meta(7, false, false)], [])
+        ix(key(102), [meta(20, false, false), meta(1, false, true), meta(28, false, true), meta(17, false, true), meta(4, false, true), meta(34, false, false), meta(8, false, false), meta(33, false, false)], [89, 36, 54, 148, 249, 199, 251, 242, 170, 112, 102, 176, 237, 162, 5, 22, 152, 191, 1, 194, 78, 153, 174, 56, 111, 247, 125, 112, 160, 105, 211, 134, 99, 224, 11, 143, 88, 143, 72, 74])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [24, 75, 93, 41, 46, 34, 49, 26, 15, 101, 6, 39, 1, 0, 22, 56, 66, 27, 61, 68])
+        table(151, [34, 22, 38])
+    ]
+    assert built(ixs, tables)? == "800301080f6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d452ba1ddef80246c48be7690193c76c1d61185906be9401014fe14f1be64b74f9d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c432ebb1abcc1c601ceb9c4e3c4faba0caa5b85bb98c4f1e6612c40faa528a91c94a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80abd4fc42a21f1f860a1030e6eba23d53ecab71bd19297ab6c074381d4ecee0018e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e7118ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f1112f0fd1e89b8de1d57292742ec380ea47066e307ad645f5bc3adad8a06ff58608334359b90efed75da5f0ada1d5e6b256f4a6bd0aee7eb39c0f90182a021ffc8b83891d7fe85c33e52c8b4e5814c92fb6a3b9467299200538a6babaa8b452d879bb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b62beead77994cf573341ec17b58bbf7eb34d2711c993c1d976b128b3188dc1829aca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee8797c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb02070601030a09020e0008080b0f050406100d0c2859243694f9c7fbf2aa7066b0eda2051698bf01c24e99ae386ff77d70a069d38663e00b8f588f484a0184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e3010c0105"
+}
+
+test "lookup: random message 2" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(15, true, true), meta(24, true, false)], [150, 47, 20, 139, 241, 59, 57, 202, 222, 83, 112, 180, 51, 192, 65, 32, 113, 134, 93, 51, 251, 130, 28, 103, 77, 33, 196, 160, 104, 62, 106, 175, 114, 242, 129, 204, 47, 213, 139, 4])
+        ix(key(100), [meta(36, false, false), meta(23, true, false), meta(21, false, false)], [205])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [45, 39, 12, 77, 6, 4, 95, 67, 23, 26, 65, 6, 92, 12, 7, 21, 67, 4, 6, 40, 17, 64, 104, 91, 54, 16, 66, 0, 84, 94, 97, 35, 10, 34, 77, 38, 102, 77, 18, 2, 81, 25, 27, 53, 72, 3, 13, 9, 8, 16, 78, 8, 19, 65, 17, 46, 0, 27, 14, 71])
+    ]
+    assert built(ixs, tables)? == "80040202066e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01ddc0e9c3658a1a3ed1ec94274d8b19925c93e1abb7ddba294923ad9bde30f8cb8452ba1ddef80246c48be7690193c76c1d61185906be9401014fe14f1be64b74f8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa3703409fc96082d34c2dfc1295d92073b5ea1dc8ef8da95f14dfded011ffb96d3e54b18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e47c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb020502010228962f148bf13b39cade5370b433c0412071865d33fb821c674d21c4a0683e6aaf72f281cc2fd58b04050304030601cd0184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e300010f"
+}
+
+test "lookup: random message 3" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(103), [meta(22, false, true), meta(8, false, true), meta(7, false, false), meta(13, false, false), meta(24, false, true), meta(38, false, false), meta(11, false, true)], [])
+        ix(key(103), [meta(20, true, true), meta(36, false, false), meta(29, false, false), meta(4, false, false), meta(38, true, true), meta(20, false, true), meta(22, false, true), meta(7, false, true), meta(38, false, false), meta(17, false, false), meta(19, false, true), meta(33, false, true), meta(23, true, false), meta(37, false, true)], [161, 158, 13, 204, 28, 40, 231, 99, 138])
+        ix(key(101), [meta(37, false, true), meta(29, false, true), meta(1, false, true), meta(10, false, false), meta(27, true, false), meta(34, true, true), meta(6, false, true), meta(40, false, true), meta(27, false, true), meta(33, false, true), meta(22, false, false), meta(8, false, false), meta(4, false, false)], [77, 203, 205, 193, 128, 243, 131, 211, 186, 165, 86, 252, 23, 61, 175, 170, 106, 230, 98, 89, 172, 61, 127, 218, 63, 130, 253, 0, 33, 240, 79, 206, 224, 17, 195, 96, 245, 187, 117, 213])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [44, 0, 72, 89, 20, 33, 80, 7, 43, 30, 12, 101, 32, 25, 35, 84, 35, 25, 24, 0, 94, 26, 57, 39, 36, 8, 39, 29, 65, 5, 34, 20, 35, 50, 91, 29, 30, 36, 39, 24, 35, 89, 21, 30, 24, 57, 40, 100, 5, 7, 95, 59, 30, 92, 15, 12, 28, 32, 73, 35])
+    ]
+    assert built(ixs, tables)? == "80060106126e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d77adfc95029e73b173f60e556f915b0cd8850848111358b1c370fb7c154e61fd83891d7fe85c33e52c8b4e5814c92fb6a3b9467299200538a6babaa8b452d8798a331fdde7032f33a71e1b2e257d80166e348e00fcb17914f48bdb57a1c63007951dcee3a7a4f3aac67ec76a2ce4469cc76df650f134bf2572bf60a65c9823388f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa370344bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf67cb7c4547cf2653590d7a9ace60cc623d25148adfbc88a89aeb0ef88da7839baab897fbdedfa502b2d839b6a56100887dccdc507555c282e59589e06300a62e2bbf3f11cb5b43e700273a78d12de55e4a7eab741ed2abf13787a4d2dc832b8ece7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a601ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a9d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c4cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e717c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb0310070816170f14040b00100e0218121104020817040e0915050a09a19e0dcc1c28e7638a0d0d0a12060c010307130115081611284dcbcdc180f383d3baa556fc173dafaa6ae66259ac3d7fda3f82fd0021f04fcee011c360f5bb75d50184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e3061b2e120519070118"
+}
+
+test "lookup: random message 4" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(104), [meta(9, false, true), meta(33, false, false), meta(12, false, true), meta(12, false, true), meta(30, false, false), meta(21, true, false), meta(17, false, true), meta(8, false, false)], [])
+        ix(key(104), [meta(16, false, false), meta(21, false, true), meta(0, false, false), meta(15, false, true), meta(10, false, false), meta(4, false, true), meta(8, false, false), meta(24, false, false), meta(1, false, true), meta(2, true, true), meta(36, false, true), meta(8, false, false), meta(21, true, false), meta(9, false, true)], [])
+        ix(key(103), [meta(26, false, false), meta(36, false, false), meta(31, false, true), meta(26, false, true), meta(7, false, false)], [238, 18, 156, 107, 112, 39, 127, 231, 181, 196, 50, 6, 204, 195, 24, 82, 203, 246, 65, 232, 58, 143, 255, 13, 22, 168, 201, 75, 173, 204, 191, 185, 131, 224, 191, 157, 212, 109, 111, 230])
+        ix(key(103), [meta(24, false, false), meta(19, false, false), meta(15, true, true), meta(32, false, false), meta(30, false, false), meta(15, false, false), meta(15, false, false), meta(23, false, true), meta(10, false, false), meta(36, true, true), meta(33, false, true)], [108, 201, 37, 0, 179, 158, 205, 75, 92, 60, 114, 62, 22, 3, 106, 186, 109, 203, 156, 76, 22, 232, 31, 6, 204, 192, 35, 83, 178, 8, 9, 44, 86, 204, 8, 16, 106, 88, 214, 112])
+        ix(key(103), [meta(33, false, true), meta(37, false, true), meta(29, false, true), meta(31, true, false), meta(30, false, true), meta(3, false, false), meta(22, false, true), meta(40, false, false), meta(12, false, true), meta(3, false, true), meta(20, false, true), meta(26, false, true), meta(28, false, true)], [74, 107, 227, 30, 132, 174, 229, 181, 176])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [15, 55, 33, 57, 29, 33, 77, 16, 18, 17, 100, 24, 4, 78, 63, 10, 73, 103, 37, 47])
+        table(151, [60, 38, 32, 63, 71, 3, 74, 5, 15, 29, 87, 2, 59, 29, 15, 35, 45, 14, 35, 5, 19, 48, 36, 13, 13, 11, 68, 19, 40, 34, 3, 43, 91, 17, 3, 7, 28, 16, 38, 60, 38, 26, 8, 28, 34, 8, 18, 39, 102, 0, 22, 15, 7, 31, 18, 25, 71, 5, 73, 19])
+    ]
+    assert built(ixs, tables)? == "800600020e6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d09fc96082d34c2dfc1295d92073b5ea1dc8ef8da95f14dfded011ffb96d3e54b2f0fd1e89b8de1d57292742ec380ea47066e307ad645f5bc3adad8a06ff58608dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986dc0e9c3658a1a3ed1ec94274d8b19925c93e1abb7ddba294923ad9bde30f8cb8ffe679bb831c95b67dc17819c63c5090d221aac6f4c7bf530f594ab43d21fa1e2b4c342f5433ebe591a1da77e013d1b72475562d48578dca8b84bac6651c3cb94bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a83891d7fe85c33e52c8b4e5814c92fb6a3b9467299200538a6babaa8b452d8798f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa370349652595f37edd08c51dfa26567e6cd76e6fa2709c3e578478ca398d316837a7aef6cbd2161eaea7943ce8693b9824d23d1793ffb1c0fca05b600d3899b44c977aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe297c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb050c0806100b0b0a020f1d000c0e1902000417121d180703011d0206000d05140105141e28ee129c6b70277fe7b5c43206ccc31852cbf641e83a8fff0d16a8c94badccbfb983e0bf9dd46d6fe60d0b181c041b0a040409170110286cc92500b39ecd4b5c3c723e16036aba6dcb9c4c16e81f06ccc02353b208092c56cc08106a58d6700d0d10110e050a13151a0b13081416094a6be31e84aee5b5b00284873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e305040902120c030f0b072a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad30405293224051c02142a23"
+}
+
+test "lookup: random message 5" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(102), [meta(4, false, true), meta(24, false, false), meta(30, false, false), meta(4, true, true), meta(23, false, true), meta(11, false, true), meta(21, false, true), meta(36, false, true), meta(4, false, false), meta(26, false, true), meta(4, false, false), meta(24, false, true), meta(8, false, true), meta(31, false, false)], [154])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [14, 33, 104, 5, 6, 13, 83, 36, 87, 71, 82, 11, 4, 28, 39, 22, 73, 88, 20, 94])
+        table(151, [39, 12, 101])
+    ]
+    assert built(ixs, tables)? == "800200030a6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01de52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e712f0fd1e89b8de1d57292742ec380ea47066e307ad645f5bc3adad8a06ff58608452ba1ddef80246c48be7690193c76c1d61185906be9401014fe14f1be64b74f58f7b0780592032e4d8602a3e8690fb2c701b2e1dd546e703445aabd6469734d8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa37034beead77994cf573341ec17b58bbf7eb34d2711c993c1d976b128b3188dc1829a252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f1119652595f37edd08c51dfa26567e6cd76e6fa2709c3e578478ca398d316837a7affe679bb831c95b67dc17819c63c5090d221aac6f4c7bf530f594ab43d21fa1e7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb01070e01030801050b020a010401030609019a0184873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e302070b00"
+}
+
+test "lookup: random message 6" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(102), [meta(17, false, false), meta(25, false, false), meta(8, true, false), meta(7, false, true), meta(22, false, false), meta(7, false, false), meta(34, false, true), meta(4, false, false), meta(18, false, false), meta(26, false, false), meta(24, false, true)], [35, 204, 215, 204, 121, 151, 221, 221, 37])
+        ix(key(103), [meta(6, false, false), meta(31, false, true)], [])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [40, 14, 74])
+        table(151, [])
+        table(152, [80, 0, 8])
+    ]
+    assert built(ixs, tables)? == "800201090f6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dbeead77994cf573341ec17b58bbf7eb34d2711c993c1d976b128b3188dc1829a452ba1ddef80246c48be7690193c76c1d61185906be9401014fe14f1be64b74f8a331fdde7032f33a71e1b2e257d80166e348e00fcb17914f48bdb57a1c63007ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee879ffe679bb831c95b67dc17819c63c5090d221aac6f4c7bf530f594ab43d21fa1e252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f1114a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a58f7b0780592032e4d8602a3e8690fb2c701b2e1dd546e703445aabd6469734d67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf668aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d47cb7c4547cf2653590d7a9ace60cc623d25148adfbc88a89aeb0ef88da7839bacd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb02060b070a01040b04030d0e08020923ccd7cc7997dddd250c0209050000"
+}
+
+test "lookup: random message 7" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(22, false, true), meta(3, false, false), meta(39, false, true), meta(18, false, false), meta(28, false, false), meta(3, false, true)], [137])
+        ix(key(100), [meta(4, false, true), meta(35, false, false), meta(0, false, true), meta(23, true, false), meta(15, false, false), meta(25, false, false), meta(6, false, true), meta(26, false, false), meta(1, true, true), meta(20, false, true)], [167, 209, 141, 207, 85, 35, 7, 254, 93])
+        ix(key(103), [meta(19, false, false), meta(20, false, true), meta(13, false, true), meta(8, false, false), meta(11, false, true)], [102, 184, 175, 89, 15, 15, 174, 46, 110])
+        ix(key(100), [], [238, 136, 168, 128, 133, 195, 93, 13, 150, 33, 66, 103, 77, 192, 64, 24, 190, 184, 77, 82, 119, 219, 91, 243, 195, 252, 129, 137, 55, 37, 1, 215, 222, 130, 201, 243, 234, 25, 241, 194])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [])
+        table(151, [54, 20, 26])
+    ]
+    assert built(ixs, tables)? == "80030109136e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa37034084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5265fda17a34611b1533d8a281ff680dc5791b0ce0a11c25b35e11c8e7568550967586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf67cb7c4547cf2653590d7a9ace60cc623d25148adfbc88a89aeb0ef88da7839ba9d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c4e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a618ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4334359b90efed75da5f0ada1d5e6b256f4a6bd0aee7eb39c0f90182a021ffc8b68aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d4ab897fbdedfa502b2d839b6a56100887dccdc507555c282e59589e06300a62e2bd4fc42a21f1f860a1030e6eba23d53ecab71bd19297ab6c074381d4ecee0018beead77994cf573341ec17b58bbf7eb34d2711c993c1d976b128b3188dc1829acd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29dc0e9c3658a1a3ed1ec94274d8b19925c93e1abb7ddba294923ad9bde30f8cb8f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb040a06060304120e0301890a0a080b0002110c0514011309a7d18dcf552307fe5d10050d13070f090966b8af590f0fae2e6e0a0028ee88a88085c35d0d962142674dc04018beb84d5277db5bf3c3fc8189372501d7de82c9f3ea19f1c2012a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad301010102"
+}
+
+test "lookup: random message 8" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(103), [meta(20, false, false), meta(33, false, true), meta(40, false, false), meta(3, false, false), meta(28, false, false), meta(32, false, false), meta(7, false, false), meta(29, false, true), meta(24, false, true), meta(34, false, false), meta(2, false, true), meta(18, false, false), meta(20, false, true), meta(16, false, true)], [28, 123, 74, 253, 162, 209, 59, 141, 142, 207, 239, 102, 242, 96, 110, 13, 219, 197, 18, 222, 85, 220, 215, 247, 171, 189, 110, 32, 23, 184, 186, 192, 105, 76, 117, 253, 36, 202, 184, 229])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [])
+        table(151, [11, 32, 2])
+        table(152, [13, 76, 54, 28, 31, 11, 22, 64, 1, 67, 66, 24, 76, 38, 8, 17, 39, 49, 23, 50])
+        table(153, [23, 29, 22, 37, 51, 14, 26, 4, 97, 42, 15, 8, 26, 6, 13, 23, 40, 100, 20, 1])
+    ]
+    assert built(ixs, tables)? == "80010005086e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dbb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b62c555eab45d08845ae9f10d452a99bfcb06f74a50b988fe7e48dd323789b88ee3084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c58a331fdde7032f33a71e1b2e257d80166e348e00fcb17914f48bdb57a1c63007ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee879cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c7c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb01060e0b010e030d0c050a090408070b02281c7b4afda2d13b8d8ecfef66f2606e0ddbc512de55dcd7f7abbd6e2017b8bac0694c75fd24cab8e5032a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad30102010179bec7ff3e69d1b470eb8684f2005a867a7980222474cbc1afd26a9a4f206d4a010b0103fd9528b920d6d3956e9e16114523e1889c751e8c1e040182116d4c906b43f5580201120110"
+}
+
+test "lookup: random message 9" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [], [])
+        ix(key(103), [meta(25, false, false), meta(33, false, true), meta(23, false, false), meta(6, false, true), meta(10, false, false), meta(16, false, false), meta(30, false, true), meta(29, false, true), meta(23, false, false), meta(1, true, true)], [])
+        ix(key(100), [meta(32, false, true), meta(15, true, true), meta(32, false, true), meta(15, false, true)], [])
+        ix(key(101), [meta(28, false, true), meta(8, false, true), meta(32, false, false), meta(33, false, false), meta(7, false, true), meta(9, false, true), meta(24, false, false), meta(1, false, true), meta(34, false, false)], [])
+        ix(key(103), [meta(19, true, true), meta(7, false, true), meta(31, false, false), meta(35, false, false), meta(32, false, true), meta(40, false, false)], [219, 27, 85, 56, 45, 244, 43, 94, 21])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [22, 7, 61, 35, 14, 20, 103, 93, 6, 38, 38, 56, 22, 37, 25, 6, 14, 9, 18, 51, 43, 41, 83, 40, 8, 7, 86, 7, 19, 82, 7, 26, 12, 27, 35, 61, 24, 37, 102, 52, 14, 36, 4, 49, 26, 31, 80, 86, 35, 9, 19, 13, 12, 54, 18, 15, 16, 35, 31, 17])
+        table(151, [52, 34, 87])
+        table(152, [28, 75, 50])
+        table(153, [])
+    ]
+    assert built(ixs, tables)? == "800400050d6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459aab897fbdedfa502b2d839b6a56100887dccdc507555c282e59589e06300a62e2dc0e9c3658a1a3ed1ec94274d8b19925c93e1abb7ddba294923ad9bde30f8cb81f18d650d205d71d934c3646ff5fac1c096ba52eba4cf758b865364f4167d3cd36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab61450689652595f37edd08c51dfa26567e6cd76e6fa2709c3e578478ca398d316837a7abb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b6201ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e43f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa37034cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe297c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb050900000c0a15070b0e081606040b0100090405030503000a09110f0507100d140118000c0602101713051209db1b55382df42b5e150384873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e30411081801061703240e382d2a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad300010179bec7ff3e69d1b470eb8684f2005a867a7980222474cbc1afd26a9a4f206d4a010000"
+}
+
+test "lookup: random message 10" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(0, true, false), meta(7, false, true), meta(22, false, true), meta(4, true, true)], [251])
+        ix(key(104), [meta(4, false, false), meta(5, false, true), meta(31, false, false), meta(6, false, true), meta(5, false, true), meta(35, true, false), meta(16, false, false), meta(9, false, false)], [219])
+        ix(key(103), [meta(1, false, false), meta(36, false, false), meta(10, true, false), meta(2, true, true), meta(19, false, true), meta(2, true, true), meta(38, false, false), meta(5, true, true), meta(13, false, false), meta(26, false, true), meta(25, true, false), meta(16, true, true), meta(21, false, true), meta(15, false, true)], [38])
+        ix(key(101), [meta(28, false, false), meta(21, false, false), meta(39, false, false), meta(16, false, true)], [180, 140, 114, 59, 83, 197, 214, 16, 77])
+        ix(key(104), [meta(13, false, false), meta(34, true, false), meta(32, false, true), meta(26, false, true), meta(22, true, true)], [60, 133, 254, 255, 89, 208, 179, 34, 189, 85, 74, 107, 213, 113, 36, 202, 168, 134, 163, 171, 155, 6, 69, 200, 31, 196, 133, 59, 212, 118, 145, 86, 227, 32, 25, 254, 236, 182, 89, 202])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [35, 0, 24, 9, 14, 59, 20, 15, 23, 85, 7, 37, 97, 51, 1, 11, 36, 38, 38, 101, 92, 3, 11, 14, 39, 11, 2, 88, 30, 9, 37, 70, 100, 62, 20, 53, 102, 89, 31, 31, 104, 30, 17, 5, 25, 40, 22, 30, 20, 79, 15, 7, 43, 92, 10, 24, 74, 8, 41, 16])
+        table(151, [22, 70, 60, 20, 75, 6, 18, 21, 13, 6, 33, 23, 25, 78, 40, 26, 27, 73, 42, 5, 64, 37, 2, 27, 16, 17, 31, 15, 5, 36, 50, 25, 81, 7, 93, 25, 5, 27, 68, 79, 101, 89, 50, 70, 38, 69, 84, 1, 52, 14, 27, 68, 84, 37, 93, 58, 32, 21, 104, 94])
+    ]
+    assert built(ixs, tables)? == "800a0405106e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d7cb7c4547cf2653590d7a9ace60cc623d25148adfbc88a89aeb0ef88da7839bac555eab45d08845ae9f10d452a99bfcb06f74a50b988fe7e48dd323789b88ee3dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71e77b9a9ae9e30b0dbdb6f510a264ef9de781501d7b6b92ae89eb059c5ab743db01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b334359b90efed75da5f0ada1d5e6b256f4a6bd0aee7eb39c0f90182a021ffc8b68aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d48a331fdde7032f33a71e1b2e257d80166e348e00fcb17914f48bdb57a1c63007ab897fbdedfa502b2d839b6a56100887dccdc507555c282e59589e06300a62e218ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e43f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046deaaaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123bd4fc42a21f1f860a1030e6eba23d53ecab71bd19297ab6c074381d4ecee0018cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe297c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb050b040010010401fb0d0804051b150507021801db0f0e191606030a031a051c140802121101260c040e12170209b48c723b53c5d6104d0d051c09131401283c85feff59d0b322bd554a6bd57124caa886a3ab9b0645c81fc4853bd4769156e32019feecb659ca0284873854dba02cf6a765a6277a311301b2656a7f770851828fe792ecef9092e3020a07061018030e11262a0ab732b4e9d85ef7dc25303b64ab527c25a4d77815ebb579f396ec6caccad30407380f050108"
+}
+
+test "lookup: random message 11" {
+    let ixs: Vec<solana.Instruction> = [
+        ix(key(100), [meta(3, false, false), meta(28, false, false), meta(22, false, true), meta(0, false, false), meta(23, false, true), meta(17, true, false), meta(32, true, true), meta(25, true, true), meta(39, false, true)], [])
+        ix(key(100), [meta(1, false, true), meta(31, true, false), meta(18, false, true), meta(23, false, true), meta(13, false, false), meta(1, false, false), meta(36, false, false), meta(22, false, true), meta(39, false, false), meta(21, false, false)], [211])
+    ]
+    let tables: Vec<solana.LookupTable> = [
+        table(150, [30, 14, 104])
+        table(151, [])
+    ]
+    assert built(ixs, tables)? == "80050206106e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab614506868aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d44a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80affe679bb831c95b67dc17819c63c5090d221aac6f4c7bf530f594ab43d21fa1e265fda17a34611b1533d8a281ff680dc5791b0ce0a11c25b35e11c8e756855094bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a7cb7c4547cf2653590d7a9ace60cc623d25148adfbc88a89aeb0ef88da7839ba8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa37034f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c509fc96082d34c2dfc1295d92073b5ea1dc8ef8da95f14dfded011ffb96d3e54b18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e42f0fd1e89b8de1d57292742ec380ea47066e307ad645f5bc3adad8a06ff586089d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c4bd4fc42a21f1f860a1030e6eba23d53ecab71bd19297ab6c074381d4ecee00187c5bd2d144fdde498406edcb9fe60ce65b0dfa5f2dd7a7617f505e3d46d68bdb020c090a0f07000803010205000c0a060409080e060b07050d01d300"
+}
+
+test "lookup: reads the accounts Solana's own code reads" {
+    // with an owner
+    assert solana.LookupTable.parse(key(150), std.enc.hex_decode_vec("01000000ffffffffffffffff40e2010000000000000108f271887ce94707da822d5263bae19d5519cb3614e0daedc4c7ce5dab7473f100004bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459adbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5")?) == .Some(table(150, [1, 2, 3]))
+    // frozen
+    assert solana.LookupTable.parse(key(150), std.enc.hex_decode_vec("01000000ffffffffffffffff40e20100000000000000000000000000000000000000000000000000000000000000000000000000000000002b4c342f5433ebe591a1da77e013d1b72475562d48578dca8b84bac6651c3cb9")?) == .Some(table(150, [9]))
+    // empty
+    assert solana.LookupTable.parse(key(150), std.enc.hex_decode_vec("01000000ffffffffffffffff40e2010000000000000108f271887ce94707da822d5263bae19d5519cb3614e0daedc4c7ce5dab7473f10000")?) == .Some(table(150, []))
+    // being closed
+    assert solana.LookupTable.parse(key(150), std.enc.hex_decode_vec("01000000630000000000000040e2010000000000000108f271887ce94707da822d5263bae19d5519cb3614e0daedc4c7ce5dab7473f10000e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71e77b9a9ae9e30b0dbdb6f510a264ef9de781501d7b6b92ae89eb059c5ab743db")?) == .Some(table(150, [4, 5]))
+}

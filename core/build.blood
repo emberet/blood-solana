@@ -21,6 +21,8 @@ pub enum BuildError {
     BadHeapSize
     /// Over 1,232 bytes once signed (4,096 for v1), or already over it before the addresses are counted. Split the work across transactions.
     TooLarge { bytes: u64 }
+    /// A needed address is past the 256th of its lookup table, where no index reaches.
+    TableTooLong
 }
 
 pub fn AccountMeta.signer(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: true, writable: true } }
@@ -28,45 +30,165 @@ pub fn AccountMeta.signer_readonly(key: Pubkey) -> AccountMeta { AccountMeta { k
 pub fn AccountMeta.writable(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: false, writable: true } }
 pub fn AccountMeta.readonly(key: Pubkey) -> AccountMeta { AccountMeta { key, signer: false, writable: false } }
 
-/// Merges one use of an account into the list. An account that signs or is written anywhere in
-/// the transaction does so for all of it.
-priv fn note_account(mut metas: Vec<AccountMeta>, a: AccountMeta) {
-    for m in mut metas {
-        if m.key == a.key {
-            m.signer = m.signer || a.signer
-            m.writable = m.writable || a.writable
-            return
-        }
-    }
-    metas.push(a)
+// What an account is used for. One that signs or is written anywhere in the transaction does so
+// for all of it.
+const WRITTEN: u16 = 1
+const SIGNS: u16 = 2
+
+/// The accounts a message uses, each one once, numbered in the order they were first seen. The
+/// payer is number 0.
+priv struct Roll {
+    keys: Vec<Pubkey>
+    /// Each account's rank, then the first 14 bits of its address. Two accounts sort like their
+    /// words, unless those are equal. The ranks are writable signers, read-only signers, writable
+    /// others and read-only others. All ones is a place not in use yet.
+    words: [u16; 256]
+    /// Finds an account's number from a hash of its address. 0 is a free seat, or the payer.
+    seats: [u8; 512]
+    payer_seat: u64
+    /// The numbers in address order. Empty until too many addresses want the same seat.
+    sorted: Vec<u8>
 }
 
-/// Writable signers, read-only signers, writable others, read-only others.
-priv fn rank(a: AccountMeta) -> u8 {
-    match (a.signer, a.writable) {
-        (true, true) => 0
-        (true, false) => 1
-        (false, true) => 2
-        (false, false) => 3
+/// How many seats to try before giving up on the hash. Addresses can be picked to share a hash,
+/// and this keeps the cost of that small.
+const MOST_SEATS: u64 = 16
+
+/// The first seat for an address that starts with `head`, from 0 to 511. The constant is 2^64
+/// over the golden ratio, which spreads out numbers that are close together.
+@inline(always)
+@overflow(wrap)
+priv fn first_seat(head: u64) -> u64 { (head * 0x9e37_79b9_7f4a_7c15) >> 55 }
+
+/// Notes one use of an account and gives the account's number. An answer over 255 is a refusal:
+/// there is no room for one more account.
+@inline(always)
+priv fn note(mut roll: Roll, key: Pubkey, use_bits: u16) -> u64 {
+    let seat = first_seat(std.bytes.load_u64_le(key.bytes, 0))
+    let i = roll.seats[seat].to_u64()
+    if i == 0 && seat != roll.payer_seat {
+        let number = add(mut roll, key, use_bits)
+        roll.seats[seat] = number.to_u8()
+        return number
     }
+    // the seat may be someone else's
+    if differs(roll.keys[i], key) != 0 { return note_crowded(mut roll, key, use_bits) }
+    roll.words[i] &= rank_word(use_bits, 0xffff)
+    i
+}
+
+/// Gives a new account the next number.
+@inline(always)
+priv fn add(mut roll: Roll, key: Pubkey, use_bits: u16) -> u64 {
+    let number = roll.keys.len()
+    if number > 255 { return number }
+    roll.keys.push(key)
+    roll.words[number] = rank_word(use_bits, std.bytes.load_u16_be(key.bytes, 0))
+    number
+}
+
+/// The word of an account that has one use and starts with these two bytes. Another use can only
+/// clear bits of the rank.
+@inline(always)
+priv fn rank_word(use_bits: u16, start: u16) -> u16 { ((3 ^ use_bits) << 14) | (start >> 2) }
+
+/// 0 only if the addresses are the same.
+@inline(always)
+priv fn differs(a: Pubkey, b: Pubkey) -> u64 {
+    (std.bytes.load_u64_le(a.bytes, 0) ^ std.bytes.load_u64_le(b.bytes, 0))
+        | (std.bytes.load_u64_le(a.bytes, 8) ^ std.bytes.load_u64_le(b.bytes, 8))
+        | (std.bytes.load_u64_le(a.bytes, 16) ^ std.bytes.load_u64_le(b.bytes, 16))
+        | (std.bytes.load_u64_le(a.bytes, 24) ^ std.bytes.load_u64_le(b.bytes, 24))
+}
+
+/// `note` for an address whose first seat is taken by another one.
+@inline(never)
+priv fn note_crowded(mut roll: Roll, key: Pubkey, use_bits: u16) -> u64 {
+    let seat = first_seat(std.bytes.load_u64_le(key.bytes, 0))
+    for _ in 0..MOST_SEATS {
+        let i = roll.seats[seat].to_u64()
+        if differs(roll.keys[i], key) == 0 {
+            roll.words[i] &= rank_word(use_bits, 0xffff)
+            return i
+        }
+        if i == 0 {
+            let number = add(mut roll, key, use_bits)
+            roll.seats[seat] = number.to_u8()
+            return number
+        }
+        seat = (seat + 1) & 511
+    }
+    // all of its seats are taken, so use a binary search from now on. First add the accounts
+    // that came through the seats since the last time.
+    for n in roll.sorted.len()..roll.keys.len() { insert_sorted(mut roll, sorted_place(roll, roll.keys[n]), n) }
+    let at = sorted_place(roll, key)
+    if at < roll.sorted.len() {
+        let i = roll.sorted[at].to_u64()
+        if differs(roll.keys[i], key) == 0 {
+            roll.words[i] &= rank_word(use_bits, 0xffff)
+            return i
+        }
+    }
+    let number = add(mut roll, key, use_bits)
+    if number < 256 { insert_sorted(mut roll, at, number) }
+    number
+}
+
+priv fn insert_sorted(mut roll: Roll, at: u64, number: u64) {
+    // `at` comes from `sorted_place`, so it is never past the end
+    roll.sorted.insert_copy(at, number.to_u8()) catch { _ => assert false }
+}
+
+/// The number of an account that was noted, or `.None`.
+priv fn number_of(roll: Roll, key: Pubkey) -> Option<u64> {
+    let seat = first_seat(std.bytes.load_u64_le(key.bytes, 0))
+    for _ in 0..MOST_SEATS {
+        let i = roll.seats[seat].to_u64()
+        if differs(roll.keys[i], key) == 0 { return .Some(i) }
+        if i == 0 { return .None }
+        seat = (seat + 1) & 511
+    }
+    let at = sorted_place(roll, key)
+    if at < roll.sorted.len() && roll.keys[roll.sorted[at].to_u64()] == key { .Some(roll.sorted[at].to_u64()) } else { .None }
+}
+
+/// Addresses sort by their first byte, then the second and so on.
+@inline(always)
+priv fn goes_before(a: Pubkey, b: Pubkey) -> bool {
+    for i in 0..4u64 {
+        let (x, y) = (std.bytes.load_u64_be(a.bytes, 8 * i), std.bytes.load_u64_be(b.bytes, 8 * i))
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// Where `key` is in the sorted list, or where it would go.
+priv fn sorted_place(roll: Roll, key: Pubkey) -> u64 {
+    let low: u64 = 0
+    let high = roll.sorted.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if goes_before(roll.keys[roll.sorted[middle].to_u64()], key) { low = middle + 1 } else { high = middle }
+    }
+    low
 }
 
 /// Numbers the accounts of `instructions` and makes a v0 message without lookup tables. The
 /// payer is always first, and each group is sorted by address, which is the order Solana's own
 /// Rust SDK produces. Set the fee with `instructions.compute_unit_price`.
 pub fn Message.build(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
-    number_accounts(payer, instructions, recent_blockhash, .V0, MAX_TRANSACTION_BYTES)?
+    number_accounts(payer, instructions, recent_blockhash, .V0, MAX_TRANSACTION_BYTES, [])?
 }
 
 /// `Message.build` without the 1,232-byte limit on accounts and data. `Transaction.unsigned` still
 /// refuses a transaction that is too large to send.
 pub fn Message.build_unbounded(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
-    number_accounts(payer, instructions, recent_blockhash, .V0, std.u64.MAX)?
+    number_accounts(payer, instructions, recent_blockhash, .V0, std.u64.MAX, [])?
 }
 
 /// The same in the older legacy form, for wallets and programs that need it.
 pub fn Message.build_legacy(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey) -> Message fails { BuildError } {
-    number_accounts(payer, instructions, recent_blockhash, .Legacy, MAX_TRANSACTION_BYTES)?
+    number_accounts(payer, instructions, recent_blockhash, .Legacy, MAX_TRANSACTION_BYTES, [])?
 }
 
 /// A v1 message, which may be up to 4,096 bytes. Compute budget instructions do nothing in v1.
@@ -78,7 +200,7 @@ pub fn Message.build_v1(payer: Pubkey, instructions: [Instruction], recent_block
         if h % 1024 != 0 || h < 32_768 || h > 262_144 { fail .BadHeapSize }
     }
     if instructions.len() > 64 { fail .TooManyInstructions }
-    let m = number_accounts(payer, instructions, recent_blockhash, .V1, MAX_V1_TRANSACTION_BYTES)?
+    let m = number_accounts(payer, instructions, recent_blockhash, .V1, MAX_V1_TRANSACTION_BYTES, [])?
     if m.keys.len() > 64 { fail .TooManyAccounts }
     if m.header.required_signatures > 12 { fail .TooManyAccounts }
     m.config = config
@@ -91,60 +213,119 @@ priv fn number_accounts(
     recent_blockhash: Pubkey,
     version: Version,
     max_bytes: u64,
+    tables: [LookupTable],
 ) -> Message fails { BuildError } {
     if instructions.is_empty() { fail .NoInstructions }
     let size: u64 = 0
-    for ix in instructions { size += ix.accounts.len() + ix.data.len() }
+    let uses = instructions.len() + 1
+    for ix in instructions {
+        size += ix.accounts.len() + ix.data.len()
+        uses += ix.accounts.len()
+    }
     if size > max_bytes { fail .TooLarge(size) }
-    let metas: Vec<AccountMeta> = []
+    // compile the instructions with the numbers the accounts got as they came up
+    let roll = Roll {
+        keys: Vec.with_capacity(if uses < 256 { uses } else { 256 })
+        words: [0xffff; 256]
+        seats: [0; 512]
+        payer_seat: first_seat(std.bytes.load_u64_le(payer.bytes, 0))
+        sorted: []
+    }
+    roll.keys.push(payer)
+    roll.words[0] = 0
+    let compiled: Vec<CompiledInstruction> = Vec.with_capacity(instructions.len())
     for ix in instructions {
-        note_account(mut metas, AccountMeta.readonly(ix.program))
-        for a in ix.accounts { note_account(mut metas, a) }
-    }
-    let rest: Vec<AccountMeta> = []
-    for m in metas {
-        if m.key != payer { rest.push(m) }
-    }
-    if rest.len() > 255 { fail .TooManyAccounts }
-    // the first byte of a message has room for 127 signers
-    if rest.count({ m => m.signer }) > 126 { fail .TooManyAccounts }
-    rest.sort_by { a, b =>
-        let (ra, rb) = (rank(a), rank(b))
-        if ra != rb { ra.cmp(rb) } else { std.bytes.cmp(a.key.bytes, b.key.bytes) }
-    }
-
-    let keys: Vec<Pubkey> = [payer]
-    let header = Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
-    for m in rest {
-        keys.push(m.key)
-        if m.signer {
-            header.required_signatures += 1
-            if !m.writable { header.readonly_signed += 1 }
-        } else if !m.writable {
-            header.readonly_unsigned += 1
+        let program = note(mut roll, ix.program, 0)
+        if program > 255 { fail .TooManyAccounts }
+        let accounts: Vec<u8> = Vec.with_capacity(ix.accounts.len())
+        // reading each account in place is faster than `for a in ix.accounts`, which copies it
+        for i in 0..ix.accounts.len() {
+            let use_bits = (if ix.accounts[i].signer { SIGNS } else { 0 }) | (if ix.accounts[i].writable { WRITTEN } else { 0 })
+            let number = note(mut roll, ix.accounts[i].key, use_bits)
+            if number > 255 { fail .TooManyAccounts }
+            accounts.push(number.to_u8())
         }
+        compiled.push(CompiledInstruction { program_index: program.to_u8(), accounts, data: ix.data.clone() })
     }
 
-    let compiled: Vec<CompiledInstruction> = []
-    for ix in instructions {
-        let accounts: Vec<u8> = []
-        for a in ix.accounts { accounts.push(index_of(keys, a.key)) }
-        compiled.push(CompiledInstruction {
-            program_index: index_of(keys, ix.program)
-            accounts
-            data: ix.data.clone()
-        })
+    // then sort the accounts and give each its real index
+    let n = roll.keys.len()
+    let keys: Vec<Pubkey> = Vec.with_capacity(n)
+    let written_signers = count_below(roll.words, n, 0x4000)
+    let signers = count_below(roll.words, n, 0x8000)
+    let not_read_only = count_below(roll.words, n, 0xc000)
+    // the first byte of a message has room for 127 signers
+    if signers > 127 { fail .TooManyAccounts }
+    let header = Header {
+        required_signatures: signers.to_u8()
+        readonly_signed: (signers - written_signers).to_u8()
+        readonly_unsigned: (n - not_read_only).to_u8()
     }
+    let order: [u8; 256] = [0; 256]
+    sort_accounts(roll.keys, roll.words, n, mut order)
+    if !tables.is_empty() {
+        let m = Message { version, header, keys, recent_blockhash, instructions: compiled }
+        move_to_tables(mut m, roll, n, order, instructions, tables)?
+        return m
+    }
+    let index: [u8; 256] = [0; 256]
+    for i in 0..n {
+        let was = order[i].to_u64()
+        assert keys.try_push(roll.keys[was]).is_ok()
+        index[was] = i.to_u8()
+    }
+    renumber(mut compiled, index)
     Message { version, header, keys, recent_blockhash, instructions: compiled }
 }
 
-priv fn index_of(keys: [Pubkey], key: Pubkey) -> u8 {
-    for i in 0..keys.len() {
-        if keys[i] == key { return i.to_u8() }
+/// Turns the numbers in compiled instructions into the indexes of a message.
+@inline(always)
+priv fn renumber(mut compiled: Vec<CompiledInstruction>, index: [u8; 256]) {
+    for ix in mut compiled {
+        ix.program_index = index[ix.program_index.to_u64()]
+        for a in mut ix.accounts { a = index[a.to_u64()] }
     }
-    // `Message.build` puts every account in `keys` before it asks
-    assert false
-    0
+}
+
+/// How many of the first `n` words are under `limit`. It looks at 16 at a time, so also at some
+/// after the first `n`, which are all ones and never under it.
+@inline(always)
+@overflow(wrap)
+priv fn count_below(words: [u16; 256], n: u64, limit: u16) -> u64 {
+    let one = std.simd.u16x16.splat(1)
+    let none = std.simd.u16x16.splat(0)
+    let below = none
+    let at: u64 = 0
+    while at < n && at < 256 {
+        below += std.simd.u16x16.select(std.simd.u16x16.load_slice(words, at) < limit, one, none)
+        at += 16
+    }
+    std.simd.u16x16.reduce_add(below).to_u64()
+}
+
+/// Puts account numbers into `order`, sorted by word and then by address. The payer stays first.
+///
+/// An account's place is the number of smaller words. Counting them is quadratic, but it is 8
+/// comparisons at a time with nothing to predict, and there are never more than 256.
+priv fn sort_accounts(keys: [Pubkey], words: [u16; 256], n: u64, mut order: [u8; 256]) {
+    for i in 1..n {
+        let at = std.num.max(count_below(words, n, words[i]), 1)
+        if order[at] == 0 { order[at] = i.to_u8() } else { place_tied(keys, mut order, at, i.to_u8()) }
+    }
+}
+
+/// Puts an account among the ones with the same word, which are in order from `first` on.
+@inline(never)
+priv fn place_tied(keys: [Pubkey], mut order: [u8; 256], first: u64, number: u8) {
+    let end = if order[first + 1] == 0 { first + 1 } else { std.bytes.find_byte(order, first, 256, 0) }
+    let low = first
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if goes_before(keys[order[middle].to_u64()], keys[number.to_u64()]) { low = middle + 1 } else { high = middle }
+    }
+    std.slice.copy_within(mut order, low + 1, low, end - low)
+    order[low] = number
 }
 
 /// A transaction with every signature blank, for a wallet to fill in.
