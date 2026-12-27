@@ -1,0 +1,348 @@
+/// The fast code for 32 and 64 bytes against the general loops, which divide one digit at a time.
+namespace solana.base58
+
+/// The next number of a simple generator (xorshift).
+@overflow(wrap)
+priv fn step(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// `length` random bytes with `zeros` zero bytes in front.
+priv fn sample(mut x: u64, zeros: u64, length: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..length { bytes.push(if i < zeros { 0 } else { step(mut x).to_u8() }) }
+    bytes
+}
+
+/// `n` bytes for the number 58^digits + add - take, or `.None` if it does not fit.
+@overflow(wrap)
+priv fn near_power(digits: u64, add: u64, take: u64, n: u64) -> Option<Vec<u8>> {
+    let v: Vec<u8> = Vec.filled(n, 0)
+    v[n - 1] = 1
+    for _ in 0..digits {
+        let carry: u64 = 0
+        for k in 0..n {
+            let x = v[n - 1 - k].to_u64() * 58 + carry
+            v[n - 1 - k] = x.to_u8()
+            carry = x >> 8
+        }
+        if carry != 0 { return .None }
+    }
+    let carry = add
+    for k in 0..n {
+        let x = v[n - 1 - k].to_u64() + carry
+        v[n - 1 - k] = x.to_u8()
+        carry = x >> 8
+    }
+    let borrow = take
+    for k in 0..n {
+        let x = v[n - 1 - k].to_u64() - borrow
+        v[n - 1 - k] = x.to_u8()
+        borrow = (x >> 8) & 1
+    }
+    .Some(v)
+}
+
+/// Checks both directions for 32 or 64 bytes, and that writing leaves the rest of the buffer alone.
+priv fn assert_same(v: Vec<u8>) fails { Error } {
+    let text = slow_encode(v)
+    if v.len() == 32 {
+        let bytes: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut bytes, v)
+        let out: [u8; 44] = [7; 44]
+        let n = encode_32(bytes, mut out)
+        assert out[0..n].eq(text)
+        for b in out[n..44] { assert b == 7 }
+        assert text_32(bytes) == text
+        assert decode_32(text)? == bytes
+    } else {
+        let bytes: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut bytes, v)
+        let out: [u8; 88] = [7; 88]
+        let n = encode_64(bytes, mut out)
+        assert out[0..n].eq(text)
+        for b in out[n..88] { assert b == 7 }
+        assert decode_64(text)? == bytes
+    }
+    assert encode(v)? == text
+    assert decode(text)? == v
+}
+
+/// Base58 by plain long division, for a number of bytes this file knows is short.
+priv fn slow_encode(bytes: [u8]) -> str {
+    let digits: Vec<u32> = []
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    for b in bytes {
+        let carry = b.to_u32()
+        for d in mut digits {
+            carry += d * 256
+            d = carry % 58
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push(carry % 58)
+            carry = carry / 58
+        }
+    }
+    let text = ""
+    for _ in 0..zeros { text.push("1") }
+    for k in 0..digits.len() { text.push_byte(ALPHABET[digits[digits.len() - 1 - k].to_u64()] & 127) }
+    text
+}
+
+/// What reading exactly `n` bytes must give, said with the general loops.
+priv fn slow_decode(text: str, n: u64) -> Vec<u8> fails { Error } {
+    let v = decode(text)?
+    if v.len() != n { fail .WrongLength }
+    v
+}
+
+priv fn assert_same_answer(text: str) {
+    let short = try slow_decode(text, 32)
+    match try decode_32(text) {
+        .Ok(b) => assert short is .Ok(v) && b.eq(v)
+        .Err(e) => assert short is .Err(want) && e == want
+    }
+    let long = try slow_decode(text, 64)
+    match try decode_64(text) {
+        .Ok(b) => assert long is .Ok(v) && b.eq(v)
+        .Err(e) => assert long is .Err(want) && e == want
+    }
+}
+
+test "base58 fixed: random bytes, with zero bytes in front" {
+    let x: u64 = 0x1234_5678_9abc_def1
+    for i in 0..600 {
+        assert_same(sample(mut x, 0, 32))?
+        assert_same(sample(mut x, 0, 64))?
+        assert_same(sample(mut x, i % 33, 32))?
+        assert_same(sample(mut x, i % 65, 64))?
+    }
+}
+
+test "base58 fixed: numbers around every power of 58 and of 256" {
+    for size in [32u64, 64] {
+        for digits in 0..88 {
+            for change in [(0u64, 0u64), (1, 0), (0, 1), (0, 58), (57, 0), (0, 11316496)] {
+                if near_power(digits, change.0, change.1, size) is .Some(v) && (digits > 4 || change.1 < 2) { assert_same(v)? }
+            }
+        }
+        for at in 0..size {
+            let one: Vec<u8> = Vec.filled(size, 0)
+            one[at] = 1
+            assert_same(one)?
+            // 256^k - 1
+            let ones: Vec<u8> = Vec.filled(size, 0)
+            for i in at..size { ones[i] = 255 }
+            assert_same(ones)?
+        }
+    }
+}
+
+test "base58 fixed: the tables hold what they say, by the general loops" {
+    for i in 0..16 {
+        // 2^(32 * (15 - i)) is a one and then four zero bytes for each word below it
+        let v: Vec<u8> = Vec.filled(4 * (15 - i) + 1, 0)
+        v[0] = 1
+        let text = slow_encode(v)
+        for j in 0..24 {
+            // limb j holds the digits 4 * (23 - j) to 4 * (23 - j) + 3 from the end
+            let limb: u64 = 0
+            for k in 0..4 {
+                let from_end = 4 * (23 - j) + 3 - k
+                limb = limb * 58 + if from_end < text.len() { digit(text.byte(text.len() - 1 - from_end)).to_u64() } else { 0 }
+            }
+            assert TO_LIMBS[24 * i + j].to_u64() == limb
+        }
+    }
+    for i in 0..24 {
+        // 58^(4 * (23 - i)) is a two, the digit 1, and then only zero digits
+        let text = "2"
+        for _ in 0..4 * (23 - i) { text.push("1") }
+        let v = decode(text)?
+        for j in 0..16 {
+            let word: u64 = 0
+            for k in 0..4 {
+                let from_end = 4 * (15 - j) + 3 - k
+                word = word * 256 + if from_end < v.len() { v[v.len() - 1 - from_end].to_u64() } else { 0 }
+            }
+            assert TO_WORDS[16 * i + j].to_u64() == if i < 2 { 0 } else { word }
+        }
+    }
+    for i in 384..400 { assert TO_LIMBS[i] == 0 && TO_WORDS[i] == 0 }
+}
+
+test "base58 fixed: division by multiplication never rounds the wrong way" {
+    // the product only grows with the number, so it is enough to look just below and at each multiple
+    for k in 1..3364 {
+        assert ((3364 * k - 1).to_f32() * PAIR_INVERSE).to_u32() == (k - 1).to_u32()
+        assert ((3364 * k).to_f32() * PAIR_INVERSE).to_u32() == k.to_u32()
+    }
+    assert ((LIMB - 1).to_f32() * PAIR_INVERSE).to_u32() == 3363
+    for p in 0..3364 { assert p.to_u16().mul_hi(1130) == p.to_u16() / 58 }
+    // the error of a product grows with the number too, so the largest multiples are the hardest
+    let top = (1 << 60) / LIMB
+    for k in 0..2000 {
+        let v = (top - k) * LIMB
+        assert div_limb(v) == top - k && div_limb(v - 1) == top - k - 1
+        assert div_limb((k + 1) * LIMB) == k + 1 && div_limb((k + 1) * LIMB - 1) == k
+    }
+}
+
+/// Both ways of passing carries on must agree, and here the guesses are wrong.
+test "base58 fixed: sums that carry through every limb" {
+    let x: u64 = 0x0fed_cba9_8765_4321
+    for round in 0..400 {
+        let sums: [u64; 24] = [0; 24]
+        for i in 0..24 {
+            // often one below a multiple, so that a carry of one more or less goes on and on
+            let near = (step(mut x) >> 5) / LIMB * LIMB + LIMB - 1
+            sums[i] = if round % 4 == 0 { LIMB - 1 } else { near - step(mut x) % (if round % 4 == 1 { 2 } else { 1 << 37 }) }
+        }
+        // one more at the end sets it off
+        sums[23] += round % 2
+        let fast: [u8; 96] = [0; 96]
+        carry_limbs(sums, 24, mut fast)
+        let slow: [u8; 96] = [0; 96]
+        carry_in_a_row(sums, 24, mut slow)
+        assert fast == slow
+        let carry: u64 = 0
+        for k in 0..24 {
+            let v = sums[23 - k] + carry
+            assert std.bytes.load_u32_le(slow, 4 * (23 - k)).to_u64() == v % LIMB
+            carry = v / LIMB
+        }
+    }
+}
+
+test "base58 fixed: sums that carry through every word" {
+    let x: u64 = 0x0123_4567_89ab_cdef
+    for round in 0..400 {
+        let sums: [u64; 16] = [0; 16]
+        for i in 0..16 { sums[i] = if round % 4 == 0 { 0xffff_ffff } else { (step(mut x) >> 4) | (if round % 4 == 1 { 0xffff_fff0 } else { 0 }) } }
+        if round % 8 < 4 { sums[15] += 1 }
+        let fast: [u8; 64] = [0; 64]
+        let slow: [u8; 64] = [0; 64]
+        assert carry_words(sums, 16, mut fast) == carry_words_in_a_row(sums, 16, mut slow)
+        assert fast == slow
+        let carry: u64 = 0
+        for k in 0..16 {
+            let v = sums[15 - k] + carry
+            assert std.bytes.load_u32_be(slow, 4 * (15 - k)).to_u64() == v & 0xffff_ffff
+            carry = v >> 32
+        }
+    }
+}
+
+test "base58 fixed: every byte in every place is a letter or the first bad one" {
+    let short = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    let x: u64 = 0x7777
+    let long = slow_encode(sample(mut x, 0, 64))
+    for c in 0..128 {
+        for at in 0..44 {
+            let text = "${short[0..at]}"
+            text.push_byte(c.to_u8())
+            text.push(short[at + 1..44])
+            assert_same_answer(text)
+            assert (digit(c.to_u8()) == 255) == ((try decode_32(text)) is .Err(.BadCharacter(p)) && p == at)
+        }
+        for at in 0..long.len() {
+            let text = "${long[0..at]}"
+            text.push_byte(c.to_u8())
+            text.push(long[at + 1..long.len()])
+            assert_same_answer(text)
+        }
+    }
+    // two bad ones: the first counts, and it counts before the length
+    assert (try decode_32("EPjFWdd5A0fqSSqeM2qN1xzybapC8G4wEGGkZwyTDtOv")) is .Err(.BadCharacter(at)) && at == 9
+    assert (try decode_32("EPjFWdd5A0")) is .Err(.BadCharacter(at)) && at == 9
+    // letters outside ASCII
+    assert_same_answer("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTé1v")
+    assert_same_answer("ä1111111111111111111111111111111")
+}
+
+test "base58 fixed: texts of the wrong length, and numbers that do not fit" {
+    let x: u64 = 0x5555_aaaa_1234_8765
+    for n in 0..130 {
+        let ones = ""
+        for _ in 0..n { ones.push("1") }
+        assert_same_answer(ones)
+        for lead in 0..n {
+            // too many or too few leading '1's for the bytes that follow
+            if n < 34 || lead < 4 || n - lead < 3 {
+                let text = ""
+                for i in 0..n { text.push_byte(if i < lead { '1' } else { ALPHABET[1 + step(mut x) % 57] & 127 }) }
+                assert_same_answer(text)
+            }
+        }
+    }
+    // the largest number of each size, the next one, and the largest text
+    for c in [(32u64, 44u64), (64, 88)] {
+        let most: Vec<u8> = Vec.filled(c.0, 255)
+        let text = slow_encode(most)
+        assert text.len() == c.1
+        assert_same_answer(text)
+        let next: Vec<u8> = Vec.filled(c.0 + 1, 0)
+        next[0] = 1
+        let over = slow_encode(next)
+        assert over.len() == c.1
+        assert_same_answer(over)
+        let highest = ""
+        for _ in 0..c.1 { highest.push("z") }
+        assert_same_answer(highest)
+        assert_same_answer("1$highest")
+    }
+    assert (try decode_32("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFH")) is .Err(.WrongLength)
+    assert decode_32("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG")?.to_vec() == Vec.filled(32, 255)
+}
+
+test "base58 fixed: valid texts with one change" {
+    let x: u64 = 0x1357_9bdf_0246_8ace
+    for i in 0..1500 {
+        let text = slow_encode(sample(mut x, if i % 5 == 0 { step(mut x) % 40 } else { 0 }, if i % 2 == 0 { 32 } else { 64 }))
+        let at = step(mut x) % text.len()
+        let c = ALPHABET[step(mut x) % 58] & 127
+        let other = "${text[0..at]}"
+        let kind = step(mut x) % 5
+        if kind != 1 { other.push_byte(c) }
+        other.push(text[(if kind == 2 { at } else { at + 1 })..text.len()])
+        if kind == 3 { other = "1$text" }
+        if kind == 4 { other = "${text[0..at]}" }
+        assert_same_answer(other)
+    }
+}
+
+test "base58 fixed: a refused text leaves the buffer alone, and too long comes first" {
+    let out: [u8; 32] = [7; 32]
+    for text in ["", "1", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt0v", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        assert (try decode_exact(text, mut out)) is .Err(_)
+        assert out == [7; 32]
+    }
+    let text = "0"
+    while text.len() < MAX_TEXT + 1 { text.push("1") }
+    assert (try decode_32(text)) is .Err(.TooLong)
+    assert (try decode_64(text)) is .Err(.TooLong)
+    assert (try decode_32(text[1..text.len()])) is .Err(.WrongLength)
+    assert (try decode_32(text[0..MAX_TEXT])) is .Err(.BadCharacter(at)) && at == 0
+}
+
+test "base58 fixed: every way to read or write an address or a signature agrees" {
+    let x: u64 = 0x2222_3333_4444_5555
+    for i in 0..100 {
+        let v = sample(mut x, i % 40, 64)
+        let key = solana.Pubkey.from_slice(v.view_of()[0..32]) ?? solana.ids.SYSTEM
+        let text = slow_encode(key.bytes)
+        let out: [u8; 44] = [0; 44]
+        assert out[0..key.write_base58(mut out)].eq(text)
+        assert key.to_base58() == text && "$key" == text && solana.Pubkey.parse(text)? == key
+        let .Some(signature) = solana.Signature.from_slice(v) else { fail Error.WrongLength }
+        text = slow_encode(v)
+        let long: [u8; 88] = [0; 88]
+        assert long[0..signature.write_base58(mut long)].eq(text)
+        assert signature.to_base58() == text && "$signature" == text && solana.Signature.parse(text)? == signature
+    }
+}
