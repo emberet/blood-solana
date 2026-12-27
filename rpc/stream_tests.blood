@@ -16,6 +16,12 @@ priv fn account_change(slot: u64, data: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"method\":\"accountNotification\",\"params\":{\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"lamports\":1,\"data\":[\"$data\",\"base64\"],\"owner\":\"11111111111111111111111111111111\",\"executable\":false}},\"subscription\":5}}"
 }
 
+/// The report of a signature.
+priv fn report(id: u64, slot: u64, failed: bool) -> str {
+    let err = if failed { "{\"InstructionError\":[0,{\"Custom\":1}]}" } else { "null" }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"signatureNotification\",\"params\":{\"result\":{\"context\":{\"slot\":$slot},\"value\":{\"err\":$err}},\"subscription\":$id}}"
+}
+
 /// A logs event with `count` copies of one line.
 priv fn lines_event(line: str, count: u64) -> str {
     let lines = std.text.repeat("\"$line\",", count - 1)
@@ -337,6 +343,165 @@ test "stream: the same question twice is one subscription" {
     }
 }
 
+// ---- numbers that are used again ----
+
+const ONE: solana.Signature = solana.Signature { bytes: [1; 64] }
+const TWO: solana.Signature = solana.Signature { bytes: [2; 64] }
+
+/// The next event, which must be about a signature.
+priv fn next_report(mut s: Stream) -> (Subscription, u64, bool) needs { Sockets } fails { StreamError, NotFound } {
+    let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+    let .Signature { failed } = got.what else { fail NotFound {} }
+    (got.subscription, got.slot, failed)
+}
+
+test "stream: a signature has ended once its report came, so its number can go to another" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        // the first one failed, and that is not what became of the second
+        plan([report(5, 100, true), r#"{"jsonrpc":"2.0","result":5,"id":2}"#, report(5, 101, false)])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let one = s.subscribe_signature(ONE, .Confirmed)?
+        let two = s.subscribe_signature(TWO, .Confirmed)?
+        assert one != two
+        assert next_report(mut s)? == (one, 100, true)
+        assert next_report(mut s)? == (two, 101, false)
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+    // the same question once more is a new one too
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([report(5, 100, true), r#"{"jsonrpc":"2.0","result":5,"id":2}"#, report(5, 101, false)])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let one = s.subscribe_signature(ONE, .Confirmed)?
+        let again = s.subscribe_signature(ONE, .Confirmed)?
+        assert one != again
+        assert next_report(mut s)? == (one, 100, true)
+        assert next_report(mut s)? == (again, 101, false)
+    }
+}
+
+test "stream: a signature's number can go to an account, in the same wait or a later one" {
+    for later_on in [false, true] {
+        provide { FakeHost } {
+            plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+            if later_on {
+                plan([report(5, 100, true), r#"{"jsonrpc":"2.0","result":9,"id":2}"#])
+                plan([account_change(101, ""), r#"{"jsonrpc":"2.0","result":5,"id":3}"#, account_change(102, "")])
+            } else {
+                plan([report(5, 100, true), account_change(101, ""), r#"{"jsonrpc":"2.0","result":5,"id":2}"#, account_change(102, "")])
+            }
+            let s = open_fake(StreamOptions {})?
+            defer s.close()
+            let signature = s.subscribe_signature(ONE, .Confirmed)?
+            if later_on { let _ = s.subscribe_slots()? }
+            let account = s.subscribe_account(solana.ids.USDC)?
+            assert next_report(mut s)? == (signature, 100, true)
+            for want in 101u64..103 {
+                let .Some(got) = s.next(in_ms(1_000))? else { fail NotFound {} }
+                assert got.slot == want && got.subscription == account && got.what is .Account(_)
+            }
+            assert s.is_open()
+        }
+    }
+}
+
+test "stream: a report that beats its own answer ends the signature as well" {
+    provide { FakeHost } {
+        plan([report(5, 100, true), r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        // two reports in one wait, for two signatures with one number
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":2}"#])
+        plan([report(5, 101, false), report(5, 102, true), r#"{"jsonrpc":"2.0","result":5,"id":3}"#])
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":4}"#, report(5, 103, false)])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let subscriptions: Vec<Subscription> = []
+        for i in 0..4u64 { subscriptions.push(s.subscribe_signature(if i % 2 == 0 { ONE } else { TWO }, .Confirmed)?) }
+        for i in 0..4u64 { assert next_report(mut s)? == (subscriptions[i], 100 + i, i % 2 == 0) }
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: stopping a signature that has been reported does not stop what took its number" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([report(5, 100, true), r#"{"jsonrpc":"2.0","result":5,"id":2}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let one = s.subscribe_signature(ONE, .Confirmed)?
+        let two = s.subscribe_signature(TWO, .Confirmed)?
+        s.unsubscribe(one)?
+        // asking the server to stop number 5 would stop the second one
+        assert asked_for().len() == 2
+        say(report(5, 101, false))
+        // and the first one's report is dropped, not given to the second
+        assert next_report(mut s)? == (two, 101, false)
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: a report that crossed with an unsubscribe is not the next signature's" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([report(5, 100, true), r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid subscription id."},"id":2}"#])
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":3}"#, report(5, 101, false)])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        s.unsubscribe(s.subscribe_signature(ONE, .Confirmed)?)?
+        let two = s.subscribe_signature(TWO, .Confirmed)?
+        assert next_report(mut s)? == (two, 101, false)
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: a report sent twice counts once, wherever it is in the queue" {
+    provide { FakeHost } {
+        plan([report(5, 100, true), report(5, 101, false), r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([slot_event(7), slot_event(8), r#"{"jsonrpc":"2.0","result":21247956,"id":2}"#])
+        // the queue has been read up to here
+        plan([slot_event(9), r#"{"jsonrpc":"2.0","result":6,"id":3}"#])
+        plan([slot_event(10), report(6, 102, false), report(6, 103, true), report(6, 104, true), slot_event(11), r#"{"jsonrpc":"2.0","result":6,"id":4}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let one = s.subscribe_signature(ONE, .Confirmed)?
+        assert next_report(mut s)? == (one, 100, true)
+        let slots = s.subscribe_slots()?
+        for want in 7u64..9 { assert s.next(in_ms(1_000))? is .Some(got) && got.slot == want && got.subscription == slots }
+        let two = s.subscribe_signature(TWO, .Confirmed)?
+        let three = s.subscribe_signature(ONE, .Confirmed)?
+        for want in 9u64..11 { assert s.next(in_ms(1_000))? is .Some(got) && got.slot == want && got.subscription == slots }
+        assert next_report(mut s)? == (two, 102, false)
+        assert next_report(mut s)? == (three, 103, true)
+        assert s.next(in_ms(1_000))? is .Some(got) && got.slot == 11
+        assert s.next(in_ms(1_000))?.is_none()
+    }
+}
+
+test "stream: one number for two questions of the same kind ends the stream" {
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":2}"#])
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":3}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let one = s.subscribe_signature(ONE, .Confirmed)?
+        assert one == s.subscribe_signature(ONE, .Confirmed)?
+        // nobody could tell which of the two an event is about
+        assert (try s.subscribe_signature(TWO, .Confirmed)) is .Err(.BadReply(_))
+        assert !s.is_open()
+    }
+    provide { FakeHost } {
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":1}"#])
+        plan([r#"{"jsonrpc":"2.0","result":5,"id":2}"#])
+        let s = open_fake(StreamOptions {})?
+        defer s.close()
+        let _ = s.subscribe_signature(ONE, .Confirmed)?
+        assert (try s.subscribe_signature(ONE, .Finalized)) is .Err(.BadReply(_))
+    }
+}
+
 // ---- time ----
 
 test "stream: next gives up at the deadline and not before" {
@@ -649,6 +814,35 @@ test "stream: a message of tiny log lines is refused before it fills the memory"
     }
 }
 
+test "stream: a stream that has ended drops its connection at once, with all it held" {
+    provide { FakeHost } {
+        let s = slot_stream(StreamOptions { timeout_ms: 3_000 }, [slot_event(5)])?
+        defer s.close()
+        // the start of a message, and no answer
+        plan_bytes(http.ws_encode_frame(false, http.WS_OPCODE_TEXT, [32u8; 60_000], .None))
+        assert (try s.subscribe_account(solana.ids.USDC)) is .Err(.Unanswered)
+        let closed: u64 = 0
+        Fake.change { f => closed = f.closed }
+        assert closed == 1
+        assert s.next(in_ms(1_000))? is .Some(got) && got.slot == 5
+    }
+}
+
+test "stream: many log lines are stored in one block" {
+    let active: Vec<Subscription> = [Subscription { id: 2, topic: .Logs }]
+    // just too many for half a million, which is where growing in steps costs the most
+    let text = lines_event("Program log: ", 524_289)
+    let before = std.perf.heap_bytes()
+    let got = read_event(text, active)?
+    // 24 bytes for each of 2^20 lines. The first thousand came in smaller blocks.
+    assert std.perf.heap_bytes() - before < 24 * 1_048_576 + 100_000
+    assert got is .Some(event) && event.what is .Logs(logs) && logs.lines.len() == 524_289
+    // around the number of lines where the block is made
+    for count in [999u64, 1_000, 1_001, 1_024, 1_025, 3_000] {
+        assert read_event(lines_event("Program log: ", count), active)? is .Some(event) && event.what is .Logs(logs) && logs.lines.len() == count
+    }
+}
+
 // ---- strange messages ----
 
 test "stream: a message split across reads and frames is one message" {
@@ -852,5 +1046,40 @@ test "stream: addresses that are not allowed are refused before connecting, with
     provide { FakeHost } {
         std.sys.DnsTable.set("home.test", ["10.0.0.1"])
         assert why_not("wss://home.test/", StreamOptions {}) is .Some(.Broken(.Transport(.PrivateAddress { .. })))
+    }
+}
+
+test "stream: an address that works for calls works for a stream" {
+    let urls: Vec<(str, str)> = [
+        ("HTTPS://solana.test/v2/KEY", "wss://solana.test:443/v2/KEY")
+        ("Https://Solana.Test", "wss://solana.test:443/")
+        ("https://solana.test?api-key=KEY", "wss://solana.test:443/?api-key=KEY")
+        ("https://solana.test:8443/#top", "wss://solana.test:8443/")
+        ("HTTP://127.0.0.1:8899", "ws://127.0.0.1:8899/")
+        ("http://[::1]:8899/", "ws://[::1]:8899/")
+        ("WSS://solana.test/?api-key=KEY", "wss://solana.test:443/?api-key=KEY")
+        ("Ws://127.0.0.1:8900", "ws://127.0.0.1:8900/")
+    ]
+    for (url, want) in urls {
+        assert stream_url(url) == want
+        let u = http.ws_parse_url(want)?
+        assert u.target.starts_with("/") && u.port != 0
+    }
+    provide { FakeHost } {
+        // no TLS server here, so it ends after dialing
+        Fake.change { f => f.hangs_up = true }
+        assert why_not("HTTPS://SOLANA.TEST/?api-key=SECRET", StreamOptions {}) is .Some(.Broken(.Transport(_)))
+        let dialed: Vec<str> = []
+        Fake.change { f => dialed = f.dialed.clone() }
+        assert dialed == ["198.13.130.58:443"]
+    }
+}
+
+test "stream: the reason an address is refused is true" {
+    for url in ["https://me:SECRET@solana.test/", "WSS://me@solana.test/", "https://solana.test:0/", "https:///?api-key=SECRET"] {
+        provide { FakeHost } {
+            let .Some(e) = why_not(url, StreamOptions {}) else { fail NotFound {} }
+            assert "$e" == "the address has a host, port or user name that a stream cannot use"
+        }
     }
 }
