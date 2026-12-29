@@ -16,7 +16,8 @@ pub struct TransactionFilter {
     pub none_of: Vec<solana.Pubkey> = []
     /// Whether to send ones that failed too.
     pub with_failed: bool = false
-    /// Whether to send the validators' votes too, which are most of all transactions.
+    /// Whether to send the validators' votes too, where they still are transactions. On mainnet there were
+    /// none in the server's counts of 30 December 2026.
     pub with_votes: bool = false
 }
 
