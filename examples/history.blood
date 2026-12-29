@@ -3,7 +3,8 @@
 ///     blood run examples.history.main -- WALLET trades.csv [PROGRESS_FILE] [--quick]
 ///
 /// With a progress file it can be stopped at any time, and goes on from there when it is run again.
-/// Run it again after it has finished, and it adds what happened since.
+/// Run it again after it has finished, and it adds what happened since. If it stops early or something is
+/// missing, the first line says so.
 ///
 /// With `--quick` it gets many transactions at a time, which only Helius's servers can do.
 ///
@@ -89,6 +90,28 @@ pub fn unread_text(x: solana.rpc.Unread) -> str {
     }
 }
 
+/// The first line about a history: that it is not finished, that something is missing, or that nothing is
+/// known to be.
+pub fn verdict(h: solana.rpc.WalletHistory) -> str {
+    let p = h.progress()
+    if !p.is_complete { return "NOT FINISHED: ${p.accounts_listed} of ${p.accounts} accounts listed and ${p.transactions_read} of ${p.transactions} transactions read so far" }
+    let missing: Vec<str> = []
+    let count = h.unread().len()
+    if count > 0 { missing.push("$count things could not be read") }
+    if h.starts_with_sol() is .Some(s) { missing.push("the wallet already had ${examples.wallet.amount(s.lamports, 9)} SOL before the oldest transaction found, ${s.signature}, so this server may not have the older ones") }
+    if missing.is_empty() { "finished: everything that the server listed was read" } else { "SOMETHING IS MISSING: ${std.text.join(missing, ", and ")}" }
+}
+
+test "history: the first line says what is missing" {
+    let wallet = solana.ids.USDC
+    let id = solana.Signature { bytes: [7; 64] }
+    let before = "blood-solana wallet history 1\nwallet\t$wallet\t1\nlist\t$wallet\t1\t-\t0\t-\ntransaction\t$id\t5\t-\t-\t"
+    assert verdict(solana.rpc.WalletHistory.load("${before}read\t0\t9\t0\nend\n")?).starts_with("finished")
+    assert verdict(solana.rpc.WalletHistory.load("${before}waiting\nend\n")?) == "NOT FINISHED: 1 of 1 accounts listed and 0 of 1 transactions read so far"
+    assert verdict(solana.rpc.WalletHistory.load("${before}unread\tno\nend\n")?) == "SOMETHING IS MISSING: 1 things could not be read"
+    assert verdict(solana.rpc.WalletHistory.load("${before}read\t1500000000\t9\t5\nend\n")?).starts_with("SOMETHING IS MISSING: the wallet already had 1.500000000 SOL before")
+}
+
 /// Something to tell the person who ran this.
 priv struct Problem { text: str }
 
@@ -118,7 +141,9 @@ priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>, quick: bool) 
             e => {
                 if path is .Some(p) { save(h, p)? }
                 // the address can hold a key
-                fail Problem { text: std.text.replace("stopped: $e", url, "the server") }
+                let why = std.text.replace("$e", url, "the server")
+                let next = if path is .Some(p) { "What was read is in $p: run this again to go on from there" } else { "Nothing was kept. Name a progress file to go on from here the next time" }
+                fail Problem { text: "${verdict(h)}\nstopped: $why\n$target was not written. $next" }
             }
         }
         count += 1
@@ -134,7 +159,8 @@ priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>, quick: bool) 
     let trades: u64 = 0
     for a in all { trades += a.trades.len() }
     let unread = h.unread()
-    std.sys.Stdio.eprintln("$trades trades in $target, and ${unread.len()} things that could not be read")
+    std.sys.Stdio.eprintln(verdict(h))
+    std.sys.Stdio.eprintln("$trades trades in $target")
     for x in unread { std.sys.Stdio.eprintln("  ${unread_text(x)}") }
 }
 

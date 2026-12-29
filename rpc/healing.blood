@@ -158,6 +158,8 @@ pub struct HealingStream {
     priv check_at: u64
     /// The newest slot of anything that came.
     priv newest_slot: u64
+    /// The last slot that was refused for being too far from that one, or 0.
+    priv odd_slot: u64
 }
 
 /// How many transactions of an address to remember, beyond `most_to_fetch`.
@@ -169,6 +171,9 @@ priv const MOST_REMEMBERED: u64 = 20_000
 /// How many slots before the newest event to look for missed ones. Transactions can be told out of
 /// order, so the newest one does not mean that all before it came.
 priv const LOOK_BACK: u64 = 32
+
+/// Two slots of one stream are never further apart than this, which is more than a month.
+priv const MOST_APART: u64 = 10_000_000
 
 /// How often each stretch is compared with the server's list.
 priv const CHECKED_TIMES: u64 = 4
@@ -210,6 +215,7 @@ pub fn HealingStream.open_apart(calls: Endpoint, streams: Endpoint, options: Str
         up_since: std.sys.Clock.now()
         check_at: std.sys.Clock.now().saturating_add(healing.check_every_ms.saturating_mul(1_000_000))
         newest_slot: 0
+        odd_slot: 0
     }
 }
 
@@ -433,7 +439,8 @@ priv fn HealingStream.listen(mut h: HealingStream, until: u64) -> Option<Healed>
     while !h.is_down() {
         match try h.stream[0].next(until) {
             .Ok(.Some(event)) => {
-                if h.take(move event) is .Some(x) { return .Some(x) }
+                let taken = h.take(move event) catch { error => fail .Stream { error } }
+                if taken is .Some(x) { return .Some(x) }
             }
             .Ok(.None) => return .None
             .Err(error) => {
@@ -486,12 +493,38 @@ priv fn size_of(x: Healed) -> u64 {
     }
 }
 
+priv fn is_far(slot: u64, from: u64) -> bool { slot > from.saturating_add(MOST_APART) || slot.saturating_add(MOST_APART) < from }
+
+/// Notes the slot of something that came, unless it is impossible. A wrong number would make everything
+/// after it look old, and what was missed would not be looked for. The first number can be the wrong one,
+/// so two in a row that fit each other are taken.
+priv fn HealingStream.note_slot(mut h: HealingStream, slot: u64) -> bool {
+    if h.newest_slot == 0 || !is_far(slot, h.newest_slot) {
+        h.newest_slot = std.num.max(h.newest_slot, slot)
+        h.odd_slot = 0
+        return true
+    }
+    if h.odd_slot > 0 && !is_far(slot, h.odd_slot) {
+        h.newest_slot = slot
+        h.odd_slot = 0
+        return true
+    }
+    h.odd_slot = slot
+    false
+}
+
+/// A slot that a call gave, which must not be further ahead than the stream can be.
+priv fn HealingStream.check_slot(h: HealingStream, slot: u64) fails { Error } {
+    if h.newest_slot > 0 && slot > h.newest_slot.saturating_add(MOST_APART) { fail .BadReply("slot $slot cannot come after slot ${h.newest_slot}") }
+}
+
 /// An event as the caller gets it, or `.None` if it is a repeat or no longer wanted.
-priv fn HealingStream.take(mut h: HealingStream, move event: Event) -> Option<Healed> {
+priv fn HealingStream.take(mut h: HealingStream, move event: Event) -> Option<Healed> fails { StreamError } {
     let Event { subscription, slot, what } = move event
-    let i = h.watches.find_index { w => w.subscription == .Some(subscription) }?
+    let .Some(i) = h.watches.find_index { w => w.subscription == .Some(subscription) } else { return .None }
     let watch = h.watches[i].watch
-    h.newest_slot = std.num.max(h.newest_slot, slot)
+    let newest = h.newest_slot
+    if !h.note_slot(slot) { fail StreamError.BadReply { detail: "slot $slot cannot come after slot $newest" } }
     match what {
         .Logs(t) => {
             // one that somebody only tried out
@@ -596,6 +629,8 @@ priv fn HealingStream.do_task(mut h: HealingStream) needs { Healers } {
         .Fetch { signature, slot, .. } => try h.fetch(watch, signature, slot)
         .Give { .. } => .Ok(true)
     }
+    // a method that is not there, or a key that is refused, stays so
+    let is_final = if done is .Err(e) { trouble_of(plain(e.clone())) is .Missing | .Shut } else { false }
     let reason = match done {
         .Ok(true) => {
             h.task_tries = 0
@@ -608,7 +643,7 @@ priv fn HealingStream.do_task(mut h: HealingStream) needs { Healers } {
     h.task_tries += 1
     // one that the server does not have right after it listed it is not worth a long wait
     let most = if reason.is_empty() { std.num.min(h.healing.most_tries, 4) } else { h.healing.most_tries }
-    if h.task_tries < most {
+    if h.task_tries < most && !is_final {
         h.task_at = std.sys.Clock.now().saturating_add(h.wait_ns(h.task_tries - 1))
         h.tasks.push_front(move task)
         return
@@ -631,6 +666,8 @@ priv fn HealingStream.recover(mut h: HealingStream, i: u64) -> bool needs { Heal
         .Slots => h.ready.push_back(.Gap { watch, why: .NotKept })
         .Account { address } => {
             let (slot, account) = h.endpoint.account_now(address)?
+            // live news from before this slot is dropped
+            h.check_slot(slot)?
             h.watches[i].fetched_slot = slot
             h.watches[i].fetched_state = state_of(account)
             h.ready.push_back(.Event { watch, slot, what: .Account(account), fetched: true })
@@ -651,6 +688,7 @@ priv fn HealingStream.recover(mut h: HealingStream, i: u64) -> bool needs { Heal
             // drops can follow each other faster than the fetching goes
             let room = (2 * MOST_HELD).saturating_sub(h.tasks.len())
             let missed = missed_since(h.endpoint, address, from.after, from.oldest, h.watches[i].known_ids, std.num.min(h.healing.most_to_fetch, room))?
+            for s in missed.list { h.check_slot(s.slot)? }
             if !missed.whole { h.ready.push_back(.Gap { watch, why: .TooMany }) }
             for s in missed.list {
                 // from here on a live event about it is a repeat
@@ -668,6 +706,13 @@ priv fn HealingStream.check_later(mut h: HealingStream, now: u64) {
     for i in 0..h.watches.len() { if h.watches[i].target is .Logs { .. } { h.tasks.push_back(.Check { watch: h.watches[i].watch }) } }
 }
 
+/// `missed_since` with slots that can be.
+priv fn HealingStream.missed_in(h: HealingStream, address: solana.Pubkey, after: Option<solana.Signature>, from: u64, known: Set<solana.Signature>) -> Missed needs { Healers } fails { Error } {
+    let missed = missed_since(h.endpoint, address, after, from, known, h.healing.most_to_fetch)?
+    for s in missed.list { h.check_slot(s.slot)? }
+    missed
+}
+
 /// Compares what came with the server's list, and sets out to fetch what did not come. What is too new
 /// to tell waits for the next time.
 priv fn HealingStream.compare(mut h: HealingStream, i: u64) needs { Healers } {
@@ -680,7 +725,7 @@ priv fn HealingStream.compare(mut h: HealingStream, i: u64) needs { Healers } {
     let after: Option<solana.Signature> = .None
     if h.watches[i].start is .Some(m) && m.slot <= from { after = .Some(m.signature) }
     for k in 0..h.watches[i].known.len() { if h.watches[i].known.get(k) is .Some(m) && m.slot < from { after = .Some(m.signature) } }
-    let missed = missed_since(h.endpoint, address, after, from, h.watches[i].known_ids, h.healing.most_to_fetch) catch {
+    let missed = h.missed_in(address, after, from, h.watches[i].known_ids) catch {
         e => {
             h.watches[i].failed_checks += 1
             // the next comparison starts from the same slot, so nothing is lost by one that fails

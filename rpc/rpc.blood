@@ -92,7 +92,7 @@ priv fn without_address(e: http.ClientError) -> str {
 
 /// More about it, unless it names the address or a part of it.
 priv fn detail_of(detail: str, url: str) -> str {
-    let start = try { url.find("://")? + 3 } catch { _ => 0 }
+    let start = if url.contains("://") { (url.find("://") ?? 0) + 3 } else { 0 }
     let rest: view str = url[start..]
     let end = rest.find("/") ?? rest.find("?") ?? rest.len()
     let host: view str = rest[..end]
@@ -154,22 +154,174 @@ priv fn Commitment.settled(c: Commitment) -> str {
 /// Sends one call and returns the whole reply. `params` is JSON made in this file from addresses,
 /// signatures and numbers, so it never needs escaping.
 priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    ask_server(e, method, params) catch { Fault { error, .. } => fail error }
+}
+
+/// `Endpoint.send` for callers in this package that try again: it keeps what the server said beside the error.
+priv fn ask_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Fault } {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":""#
     body.push(method)
     body.push(r#"","params":"#)
     body.push(params)
     body.push("}")
     let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body)) catch {
-        error => fail Error.Http { error }
+        error => fail plain(Error.Http { error })
     }
+    let status = reply.status
+    let wait_ns: Option<u64> = if reply.is_ok() { .None } else { wait_in(reply) }
     // Solana's public server shuts a method off by allowing no requests for it at all
-    if reply.status == 429 && reply.headers.get("x-ratelimit-method-limit") is .Some(most) && most == "0" { fail missing_method(method) }
+    if reply.status == 429 && reply.headers.get("x-ratelimit-method-limit") is .Some(most) && most == "0" { fail Fault { error: missing_method(method), status: .Some(status), wait_ns } }
     // Solana answers refusals with 200, but some providers use 4xx with the same JSON inside
     if !reply.is_ok() || reply.body.len() <= REFUSAL_BYTES {
-        if refusal(reply.body) is .Some(r) { fail if r.is_missing_method() { missing_method(method) } else { r } }
+        if refusal(reply.body) is .Some(r) { fail Fault { error: if r.is_missing_method() { missing_method(method) } else { r }, status: .Some(status), wait_ns } }
     }
-    let good = reply.filter_status_ok() catch { error => fail Error.Http { error } }
+    let good = reply.filter_status_ok() catch { error => fail Fault { error: Error.Http { error }, status: .Some(status), wait_ns } }
     good.body
+}
+
+// ---- what a failure means ----
+
+/// A failed call, and what `Error` has no room for.
+priv struct Fault {
+    error: Error
+    /// The HTTP status, if there was an answer.
+    status: Option<u16>
+    /// How long the server asks to wait, in nanoseconds.
+    wait_ns: Option<u64>
+}
+
+/// What to do about a failed call.
+@derive(Copy, Eq)
+priv enum Trouble {
+    /// Too many requests. The same one is fine later.
+    TooMany
+    /// The server, or the way to it, does not work now.
+    Busy
+    /// The server does not have the method, or keeps nothing that it could answer from.
+    Missing
+    /// It answers nothing until something changes: the quota is used up, or the key or address is wrong.
+    Shut
+    /// It will never answer this one question. Others are fine.
+    Refused
+    /// It can be this one question or the server.
+    Unclear
+}
+
+/// A failure without an HTTP answer, or one that was found when the answer was read.
+priv fn plain(move error: Error) -> Fault {
+    let status: Option<u16> = if error is .Http(x) { x.status() } else { .None }
+    Fault { error, status, wait_ns: .None }
+}
+
+/// The HTTP status decides, because providers use some of Solana's own codes for something else. Solana
+/// answers refusals with 200, and only then does the code count. Read on 30 December 2026:
+///
+/// - Chainstack has -32005 with 429 for too many requests and with 403 for a used up quota, and -32601
+///   with 403: https://docs.chainstack.com/reference/node-api-errors-reference
+/// - QuickNode has -32007, -32008, -32011 and -32029 for too many requests:
+///   https://www.quicknode.com/docs/solana/error-references
+/// - Alchemy has -32600 with 401 for a wrong key and with 403 for a used up quota:
+///   https://www.alchemy.com/docs/reference/error-reference
+/// - Triton has 402 for an unpaid bill, 410 for a method that is off, 413 with a wait for used up data, and
+///   repeats the status as the code: https://docs.triton.one/solana/faq/error-handling/triton-rpc-error-codes
+/// - Helius says not to repeat 400, 401, 403 and 404: https://www.helius.dev/docs/billing/rate-limits
+/// - In Solana -32005 is a server that is behind, -32007 a slot without a block, -32008 no snapshot, and
+///   -32011 no history: https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs
+priv fn trouble_of(f: Fault) -> Trouble {
+    let (code, message): (i64, str) = match f.error {
+        .Refused { code, message } => (code, message.lower())
+        .BadReply(_) => return .Unclear
+        .Http(.Request { kind, .. }) => return match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } | .Cancelled | .Transport { .. } | .BodyRead { .. } => .Busy
+            _ => .Shut
+        }
+        .Http(_) => (0, "")
+    }
+    if code == NO_METHOD { return .Missing }
+    let status: i64 = (f.status ?? 200).to_i64()
+    // some repeat the status as the code, and may send it with 200
+    if status < 300 && code >= 400 && code < 600 { status = code }
+    if status < 300 { return if f.error is .Http(_) { .Shut } else { meaning(code, message) } }
+    match status {
+        429 => .TooMany
+        410 => .Missing
+        413 => if f.wait_ns.is_some() { .TooMany } else { .Shut }
+        408 => .Busy
+        400 | 404 | 422 => if code < 0 { meaning(code, message) } else { .Shut }
+        // this can be about the one question
+        500 => if code < 0 { .Unclear } else { .Busy }
+        501 => .Shut
+        _ => if status > 500 { .Busy } else { .Shut }
+    }
+}
+
+/// What a code means when the HTTP status says nothing.
+priv fn meaning(code: i64, message: str) -> Trouble {
+    match code {
+        -32429 | -32029 => .TooMany
+        // Solana's own words for these have no limit in them
+        -32005 | -32007 | -32008 | -32011 if message.contains("limit") => .TooMany
+        -32005 | -32019 => .Busy
+        -32011 => .Missing
+        -32600 | -32604 | -32611 | -32700 => .Shut
+        -32602 | -32015 => .Refused
+        _ => .Unclear
+    }
+}
+
+/// The wait that a server asks for: `Retry-After` in seconds, or Chainstack's `error.data.try_again_in`,
+/// such as `292.270667ms`.
+priv fn wait_in(reply: http.ClientResponse) -> Option<u64> {
+    if reply.retry_after_secs() is .Some(seconds) { return .Some(seconds.saturating_mul(1_000_000_000)) }
+    let text = read_wait(reply.body) catch { _ => return .None }
+    duration_ns(text)
+}
+
+priv fn read_wait(body: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(body).field("error")?.field("data")?.field("try_again_in")?.as_str()?
+}
+
+/// The nanoseconds in a duration as Go writes it, such as `1m2.5s`.
+priv fn duration_ns(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let bytes = std.bytes.of_str(text)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        let whole: u64 = 0
+        while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+            whole = whole.saturating_mul(10).saturating_add((bytes[i] - 48).to_u64())
+            i += 1
+        }
+        if i == from { return .None }
+        // six digits after the point are enough
+        let part: u64 = 0
+        let parts: u64 = 1
+        if i < bytes.len() && bytes[i] == 46 {
+            i += 1
+            while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+                if parts < 1_000_000 {
+                    part = part * 10 + (bytes[i] - 48).to_u64()
+                    parts *= 10
+                }
+                i += 1
+            }
+        }
+        let start = i
+        while i < bytes.len() && (bytes[i] < 48 || bytes[i] > 57) { i += 1 }
+        let unit: u64 = match text[start..i] {
+            "ns" => 1
+            "us" | "µs" | "μs" => 1_000
+            "ms" => 1_000_000
+            "s" => 1_000_000_000
+            "m" => 60_000_000_000
+            "h" => 3_600_000_000_000
+            _ => return .None
+        }
+        total = total.saturating_add(whole.saturating_mul(unit)).saturating_add(part * unit / parts)
+    }
+    .Some(total)
 }
 
 /// `Endpoint.send` for the other files of this package.

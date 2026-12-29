@@ -42,12 +42,17 @@ priv struct Faults {
 @derive(Copy, Eq)
 priv enum Method { None, Accounts, Signatures, Transaction, Block, Quick }
 
-priv struct ChainState { chain: Vec<FakeTx>, open: Vec<u64>, landed: u64, faults: Faults, rng: std.rand.Rng, asked: u64 }
+priv struct ChainState { chain: Vec<FakeTx>, open: Vec<u64>, landed: u64, faults: Faults, rng: std.rand.Rng, asked: u64, planned: Planned }
+
+/// What the pretend server answers to the next `times` requests for a method.
+priv struct Planned { method: str = "", status: u16 = 200, reply: str = "", retry_after: str = "", times: u64 = 0 }
 
 priv shareable service FakeChain {
     /// Starts over with these transactions, all of which have happened, and these open accounts.
     fn start(chain: Vec<FakeTx>, open: Vec<u64>, seed: u64)
-    fn reply(method: str, params: str) -> (u16, str)
+    /// The status, the JSON, and what `Retry-After` says, if anything.
+    fn reply(method: str, params: str) -> (u16, str, str)
+    fn plan(planned: Planned)
     /// Lets the first `n` transactions have happened.
     fn land(n: u64)
     fn set(faults: Faults)
@@ -57,7 +62,7 @@ priv shareable service FakeChain {
 priv fn drop_chain(move s: std.sync.Shared<std.sync.Mutex<ChainState>>) { std.sync.Shared.release_mutex(move s) }
 
 priv layer Remembers: FakeChain {
-    let state: std.sync.Shared<std.sync.Mutex<ChainState>> = std.sync.Shared.new_mutex(ChainState { chain: [], open: [], landed: 0, faults: Faults {}, rng: std.rand.seeded(1), asked: 0 })
+    let state: std.sync.Shared<std.sync.Mutex<ChainState>> = std.sync.Shared.new_mutex(ChainState { chain: [], open: [], landed: 0, faults: Faults {}, rng: std.rand.seeded(1), asked: 0, planned: Planned {} })
     defer drop_chain(state)
     fn start(chain: Vec<FakeTx>, open: Vec<u64>, seed: u64) {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -65,14 +70,25 @@ priv layer Remembers: FakeChain {
             s.chain = chain.clone()
             s.open = open.clone()
             s.faults = Faults {}
+            s.planned = Planned {}
             s.rng = std.rand.seeded(seed)
         }
     }
-    fn reply(method: str, params: str) -> (u16, str) {
-        let out: (u16, str) = (500, "")
-        std.sync.Shared.with_mutex(state) { mut s => out = fake_reply(mut s, method, params) }
+    fn reply(method: str, params: str) -> (u16, str, str) {
+        let out: (u16, str, str) = (500, "", "")
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.planned.times > 0 && s.planned.method == method {
+                s.asked += 1
+                s.planned.times -= 1
+                out = (s.planned.status, s.planned.reply.clone(), s.planned.retry_after.clone())
+            } else {
+                let (status, text) = fake_reply(mut s, method, params)
+                out = (status, text, "")
+            }
+        }
         out
     }
+    fn plan(planned: Planned) { std.sync.Shared.with_mutex(state) { mut s => s.planned = planned.clone() } }
     fn land(n: u64) { std.sync.Shared.with_mutex(state) { mut s => s.landed = n } }
     fn set(faults: Faults) { std.sync.Shared.with_mutex(state) { mut s => s.faults = faults } }
     fn count() -> u64 {
@@ -230,9 +246,11 @@ priv layer AsksChain: http.Client needs { http.Client, http.ClientStubCtrl, Fake
         let rest = text[from..]
         let method = rest[..rest.find("\"") ?? 0]
         let params = rest[(rest.find("\"params\":") ?? 0) + 9..]
-        let (status, reply) = FakeChain.reply(method.clone(), params.clone())
+        let (status, reply, retry_after) = FakeChain.reply(method.clone(), params.clone())
         http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on(.Post, .Any, status, reply)
+        let headers = http.ClientHeaders.new()
+        if !retry_after.is_empty() { headers.set("retry-after", retry_after) catch { _ => () } }
+        http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(.Post), matcher: .Any, reply: .Ok { status, headers, body: std.bytes.of_str(reply) } })
         http.Client.open(req)?
     }
     ..
@@ -641,4 +659,158 @@ test "quick history: a hidden transaction is noticed, and a history that did not
 test "quick history: a server cannot put anything into the next request" {
     for t in ["", "7:1\"", "7:1,", "7 1", "\\u0022"] { assert (try checked_token(t)) is .Err(.BadReply(_)) }
     assert checked_token("1055:5")? == "1055:5"
+}
+
+priv fn refusal_text(code: str, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":\"$message\"},\"id\":1}" }
+
+/// Whether a transaction counts as one that could not be read.
+priv fn has_unread(h: WalletHistory) -> bool { h.unread().any { u => u is .Transaction { .. } } }
+
+/// A history that stopped when it had read one transaction, number 3. The next one is number 1.
+priv fn half_done() -> WalletHistory needs { http.Client, http.ClientStubCtrl, FakeChain, std.sys.Clock } fails { Error } {
+    FakeChain.start(short_chain(), [1], 1)
+    let h = WalletHistory.new(who(0))
+    while h.progress().transactions_read == 0 { let _ = h.step(HERE, HistoryOptions {})? }
+    h
+}
+
+test "history: too many requests, however a provider says it, is waited for and marks nothing unread" {
+    let replies: Vec<(u16, str)> = [
+        // Chainstack, as its guide shows it
+        (429, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"You've exceeded the RPS limit available on the current plan","data":{"try_again_in":"292.270667ms"}}}"#)
+        // QuickNode's codes, three of which are something else in Solana
+        (429, refusal_text("-32007", "50/second request limit reached"))
+        (429, refusal_text("-32008", "per-minute request limit reached"))
+        (429, refusal_text("-32011", "method rate limit reached"))
+        (429, refusal_text("-32029", "rate limit exceeded"))
+        (200, refusal_text("-32007", "50/second request limit reached"))
+        (200, refusal_text("-32029", "rate limit exceeded"))
+        // Alchemy, Triton and Helius
+        (429, refusal_text("429", "Your app has exceeded its compute units per second capacity"))
+        (200, refusal_text("-32429", "rate limited"))
+        (429, "")
+        // and a server that is behind or busy
+        (200, refusal_text("-32005", "Node is unhealthy"))
+        (503, refusal_text("503", "Service unavailable"))
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        for x in replies {
+            let (status, reply) = x
+            for method in ["getTransaction", "getTokenAccountsByOwner", "getSignaturesForAddress"] {
+                FakeChain.start(short_chain(), [1], 1)
+                FakeChain.plan(Planned { method: method.clone(), status, reply: reply.clone(), times: 6 })
+                let h = WalletHistory.new(who(0))
+                h.read(HERE, HistoryOptions {})?
+                assert h.progress().is_complete && h.unread().is_empty() && found(h) == "1 2 3 "
+            }
+        }
+    }
+}
+
+test "history: it waits as long as the server says" {
+    let limit = refusal_text("-32007", "50/second request limit reached")
+    let cases: Vec<(str, str, u64)> = [
+        ("7", limit.clone(), 7_000)
+        // longer than the longest wait of its own
+        ("90", limit.clone(), 90_000)
+        ("", r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit","data":{"try_again_in":"1m2.5s"}}}"#, 62_500)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        for x in cases {
+            let (retry_after, reply, ms) = x
+            let h = half_done()?
+            FakeChain.plan(Planned { method: "getTransaction", status: 429, reply: reply.clone(), retry_after: retry_after.clone(), times: 1 })
+            let start = std.sys.Clock.now()
+            let _ = h.step(HERE, HistoryOptions { first_wait_ms: 100, longest_wait_ms: 1_000 })?
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            assert took >= ms && took < ms + 1_000 && h.progress().transactions_read == 2
+        }
+        // a day is no wait but a stop
+        let h = half_done()?
+        FakeChain.plan(Planned { method: "getTransaction", status: 429, reply: limit, retry_after: "86400", times: 1 })
+        let asked = FakeChain.count()
+        assert (try h.read(HERE, HistoryOptions {})) is .Err(_)
+        assert FakeChain.count() == asked + 1 && !h.progress().is_complete && !has_unread(h)
+    }
+}
+
+test "history: too many requests between two answers does not count against a transaction" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        let h = half_done()?
+        FakeChain.plan(Planned { method: "getTransaction", status: 429, reply: "", times: 2 })
+        FakeChain.set(Faults { forgot: 1 })
+        let asked = FakeChain.count()
+        let _ = h.step(HERE, HistoryOptions {})?
+        // two waits, and then three times the answer that it is not there
+        assert FakeChain.count() == asked + 5 && has_unread(h)
+    }
+}
+
+test "history: a used up quota, a refused key and a method that is off stop it at once, and it goes on from the saved text" {
+    let replies: Vec<(u16, str)> = [
+        // Chainstack: the quota has the code of too many requests, and only the status tells them apart
+        (403, refusal_text("-32005", "You've reached your monthly quota of Request Units (RUs)"))
+        (403, refusal_text("-32601", "the method getTransaction is not available"))
+        (403, refusal_text("-32600", "Monthly capacity limit exceeded."))
+        (401, refusal_text("-32600", "Must be authenticated!"))
+        (402, refusal_text("402", "This endpoint is disabled due to non-payment"))
+        (403, refusal_text("403", "Access forbidden"))
+        (403, "Forbidden")
+        (410, refusal_text("410", "The RPC call or parameters have been disabled"))
+        (200, refusal_text("-32011", "Transaction history is not available from this node"))
+        (200, refusal_text("-32611", "Request rejected by filter settings"))
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        for x in replies {
+            let (status, reply) = x
+            let h = half_done()?
+            FakeChain.plan(Planned { method: "getTransaction", status, reply: reply.clone(), times: 1_000 })
+            let asked = FakeChain.count()
+            let start = std.sys.Clock.now()
+            assert (try h.read(HERE, HistoryOptions {})) is .Err(_)
+            assert FakeChain.count() == asked + 1 && std.sys.Clock.now() - start < 1_000_000_000
+            assert !h.progress().is_complete && h.progress().transactions_read == 1 && !has_unread(h) && found(h) == "3 "
+            let again = WalletHistory.load(h.save())?
+            assert again.progress() == h.progress() && again.unread() == h.unread() && again.starts_with_sol().is_none()
+            // refreshing it does not make it look finished
+            again.refresh()
+            assert !again.progress().is_complete
+            FakeChain.plan(Planned {})
+            again.read(HERE, HistoryOptions {})?
+            assert again.progress().is_complete && again.unread().is_empty() && found(again) == "1 2 3 "
+        }
+    }
+}
+
+test "history: an address that can never work is not tried ten times" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, "")
+        for url in ["not an address", "ftp://solana.test"] {
+            let start = std.sys.Clock.now()
+            let h = WalletHistory.new(who(0))
+            assert (try h.read(Endpoint.new(url), HistoryOptions {})) is .Err(.Http(_))
+            assert std.sys.Clock.now() == start
+        }
+    }
+}
+
+test "history: what a server says about one transaction does not stop the others" {
+    let replies: Vec<(u16, str, u64)> = [
+        (200, refusal_text("-32602", "Invalid param"), 1)
+        (400, refusal_text("-32602", "Invalid param"), 1)
+        (200, refusal_text("-32015", "Transaction version (2) is not supported"), 1)
+        (200, refusal_text("-32603", "Internal error"), 3)
+        (500, refusal_text("-32603", "Internal error"), 3)
+        (200, "{}", 3)
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        for x in replies {
+            let (status, reply, times) = x
+            let h = half_done()?
+            FakeChain.plan(Planned { method: "getTransaction", status, reply: reply.clone(), times })
+            h.read(HERE, HistoryOptions {})?
+            assert h.progress().is_complete && h.unread().any { u => u is .Transaction { signature, .. } && signature == sig(1) }
+            assert found(h) == "2 3 "
+        }
+    }
 }

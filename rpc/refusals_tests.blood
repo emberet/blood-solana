@@ -1,0 +1,134 @@
+/// What a failed call means, histories that older versions saved, and SOL from before a history.
+namespace solana.rpc
+
+priv fn fault_for(status: u16, reply: str, header: str, value: str) -> Fault fails { http.InvalidHeader, NotFound } {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        if !header.is_empty() { headers.set(header, value)? }
+        http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(.Post), matcher: .Any, reply: .Ok { status, headers, body: std.bytes.of_str(reply) } })
+        let .Err(f) = try ask_server(HERE, "getTransaction", "[]") else { fail NotFound {} }
+        f
+    }
+}
+
+test "refusals: the HTTP status decides, and the code only when that is good" {
+    let cases: Vec<(u16, str, str, Trouble)> = [
+        // one code with three meanings
+        (429, "-32005", "limit exceeded", .TooMany), (403, "-32005", "monthly quota", .Shut), (200, "-32005", "Node is behind by 42 slots", .Busy)
+        (429, "-32007", "50/second request limit reached", .TooMany), (200, "-32007", "50/second request limit reached", .TooMany)
+        (200, "-32007", "Slot 5 was skipped, or missing due to ledger jump to recent snapshot", .Unclear)
+        (429, "-32011", "x", .TooMany), (200, "-32011", "Transaction history is not available from this node", .Missing)
+        (200, "-32011", "method rate limit reached", .TooMany), (200, "-32029", "x", .TooMany), (200, "-32429", "x", .TooMany)
+        (429, "-32601", "Method not found", .Missing), (403, "-32601", "not available", .Missing), (400, "-32601", "Unsupported method", .Missing)
+        (200, "429", "x", .TooMany), (200, "403", "x", .Shut), (200, "503", "x", .Busy), (400, "-32600", "x", .Shut)
+        (413, "413", "Request body too large", .Shut), (410, "410", "x", .Missing), (501, "501", "x", .Shut), (504, "504", "x", .Busy)
+        (500, "500", "x", .Busy), (500, "-32603", "x", .Unclear), (408, "408", "x", .Busy), (200, "0", "x", .Unclear), (200, "-32602", "x", .Refused)
+    ]
+    for c in cases {
+        let (status, code, message, want) = c
+        let f = fault_for(status, refusal_text(code, message), "", "")?
+        assert trouble_of(f) == want && f.status == .Some(status) && f.wait_ns.is_none()
+        // what a program gets is as before
+        assert f.error is .Refused { .. }
+    }
+    for (status, want) in [(429u16, Trouble.TooMany), (401, .Shut), (404, .Shut), (302, .Shut), (500, .Busy), (502, .Busy), (503, .Busy)] {
+        let f = fault_for(status, "", "", "")?
+        assert trouble_of(f) == want && f.error is .Http(_)
+    }
+    assert trouble_of(fault_for(413, refusal_text("413", "You have used your data allowance"), "retry-after", "30")?) == .TooMany
+}
+
+test "refusals: the wait that a server asks for is kept, and nonsense is no wait" {
+    assert fault_for(429, "", "Retry-After", "10")?.wait_ns == .Some(10_000_000_000)
+    assert fault_for(503, "", "retry-after", "99999999999999999999")?.wait_ns.is_none()
+    assert fault_for(429, "", "retry-after", "Wed, 30 Dec 2026 07:28:00 GMT")?.wait_ns.is_none()
+    for reply in [r#"{"error":{"code":1,"message":"","data":"x"}}"#, r#"{"error":{"code":1,"message":"","data":{"try_again_in":5}}}"#, r#"{"error":null}"#, "[", ""] {
+        assert fault_for(429, reply, "", "")?.wait_ns.is_none()
+    }
+    assert duration_ns("292.270667ms") == .Some(292_270_667) && duration_ns("1m2.5s") == .Some(62_500_000_000) && duration_ns("12µs") == .Some(12_000)
+    assert duration_ns("1h0m0.000000001s") == .Some(3_600_000_000_000) && duration_ns("99999999999999999999999h") == .Some(std.u64.MAX)
+    for text in ["", "5", "ms", "1.5", ".5s", "-1s", "1 s", "1d", "1s2"] { assert duration_ns(text).is_none() }
+}
+
+test "refusals: what goes wrong with an address that has no scheme is told without it" {
+    assert detail_of("refused by secret.test", "secret.test/KEY") == "" && detail_of("refused", "secret.test/KEY") == ": refused"
+    assert detail_of("refused", "://") == "" && detail_of("refused", "") == ""
+}
+
+// ---- histories that older versions saved ----
+
+/// Tests run from the top of the repository or from this package's folder.
+priv fn saved_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/histories/$name"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+}
+
+test "saved history: what 0.4.0 and 0.5.0 saved opens, and is saved the same way" {
+    provide { std.sys.Host } {
+        for name in ["0.4.0-half.txt", "0.4.0-unread.txt", "0.4.0-trade.txt", "0.5.0-half.txt", "0.5.0-unread.txt"] {
+            let text = saved_text(name)?
+            let h = WalletHistory.load(text)?
+            assert h.save() == text
+            assert h.progress().is_complete == !name.contains("half")
+        }
+    }
+}
+
+test "saved history: half a history of 0.4.0 or 0.5.0 goes on where it stopped" {
+    for name in ["0.4.0-half.txt", "0.5.0-half.txt"] {
+        let text = provide { std.sys.Host } { saved_text(name)? }
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+            FakeChain.start(short_chain(), [1], 1)
+            let h = WalletHistory.load(text)?
+            assert h.starts_with_sol().is_none()
+            h.read(HERE, HistoryOptions {})?
+            assert h.progress().is_complete && found(h) == "1 2 3 " && h.unread().is_empty() && h.starts_with_sol().is_some()
+        }
+    }
+}
+
+test "saved history: SOL from before the history is known in what 0.4.0 saved" {
+    provide { std.sys.Host } {
+        // a real sale by a wallet that had 20 SOL before it. Its time and the failed one are made up.
+        let h = WalletHistory.load(saved_text("0.4.0-trade.txt")?)?
+        let .Some(s) = h.starts_with_sol() else { fail NotFound {} }
+        assert s.lamports == 20_147_599_967 && s.slot == 486_619_367 && s.time == .Some(1_790_000_000) && s.signature == h.activity()[0].signature
+        // here the oldest could not be read, so nobody knows what it brought
+        let other = WalletHistory.load(saved_text("0.4.0-unread.txt")?)?
+        assert other.unread().any { u => u is .Transaction { .. } } && other.starts_with_sol().is_none()
+    }
+}
+
+// ---- SOL from before the history ----
+
+/// A complete history of transactions with these slots and the wallet's SOL before and after. A slot
+/// alone is a failed one.
+priv fn history_of(list: [(u64, Option<(u64, u64)>)]) -> WalletHistory fails { BadHistory } {
+    let text = "blood-solana wallet history 1\nwallet\t${who(0)}\t1\nlist\t${who(0)}\t1\t-\t-\t-\n"
+    for i in 0..list.len() {
+        let (slot, sol) = list[i]
+        text.push("transaction\t${sig(i + 1)}\t$slot\t-\t$i\t")
+        text.push(if sol is .Some((before, after)) { "read\t$before\t$after\t0\n" } else { "failed\n" })
+    }
+    WalletHistory.load("${text}end\n")?
+}
+
+test "history: SOL that was there before the oldest transaction is noticed, also after saving" {
+    let h = history_of([(9, .Some((7, 6))), (5, .Some((8, 7)))])?
+    assert h.starts_with_sol() == .Some(StartsWithSol { signature: sig(2), slot: 5, time: .None, lamports: 8 })
+    assert WalletHistory.load(h.save())?.starts_with_sol() == h.starts_with_sol()
+    // one that only mentions the wallet shows it too, and a failed one before it brought nothing
+    assert history_of([(4, .None), (5, .Some((8, 8)))])?.starts_with_sol().is_some()
+    // a stranger made a token account for the wallet first, which says nothing about its SOL
+    assert history_of([(4, .Some((0, 2_039_280))), (5, .Some((5_000_000_000, 4_000_000_000)))])?.starts_with_sol() is .Some(s) && s.lamports == 5_000_000_000
+}
+
+test "history: a wallet that its first transaction funded has no SOL from before" {
+    assert history_of([])?.starts_with_sol().is_none()
+    assert history_of([(5, .Some((0, 8))), (6, .Some((8, 1)))])?.starts_with_sol().is_none()
+    // all of it in one slot, found in any order
+    assert history_of([(5, .Some((8, 1))), (5, .Some((0, 8))), (5, .Some((1, 9)))])?.starts_with_sol().is_none()
+    // the deposit of a token account whose owner the server did not know at first
+    assert history_of([(4, .Some((0, 0))), (5, .Some((2_039_280, 2_039_280)))])?.starts_with_sol().is_none()
+    assert history_of([(4, .None)])?.starts_with_sol().is_none()
+}

@@ -45,18 +45,18 @@ pub fn Endpoint.signatures_after(e: Endpoint, address: solana.Pubkey, after: sol
 
 /// The same between two transactions, neither of which is listed.
 priv fn Endpoint.signatures_between(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, before: Option<solana.Signature>, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
-    let until = if after is .Some(s) { "\"until\":\"$s\"," } else { "" }
-    let from = if before is .Some(s) { "\"before\":\"$s\"," } else { "" }
-    let body = call_server(e, "getSignaturesForAddress", "[\"$address\",{$until$from\"limit\":$limit,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
-    read_signatures(body) catch {
-        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
-        _ => ?
-    }
+    signatures_page(e, address, after, before, limit) catch { Fault { error, .. } => fail error }
 }
 
-/// A page of `signatures_between` for the other files of this package.
-priv fn signatures_page(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, before: Option<solana.Signature>, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Error } {
-    e.signatures_between(address, after, before, limit)?
+/// The same for callers that try again.
+priv fn signatures_page(e: Endpoint, address: solana.Pubkey, after: Option<solana.Signature>, before: Option<solana.Signature>, limit: u64) -> Vec<SignatureInfo> needs { http.Client } fails { Fault } {
+    let until = if after is .Some(s) { "\"until\":\"$s\"," } else { "" }
+    let from = if before is .Some(s) { "\"before\":\"$s\"," } else { "" }
+    let body = ask_server(e, "getSignaturesForAddress", "[\"$address\",{$until$from\"limit\":$limit,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
+    read_signatures(body) catch {
+        std.json.Bad { at, expected, .. } => fail plain(Error.BadReply("expected $expected at byte $at"))
+        error => fail plain(error)
+    }
 }
 
 /// A transaction's place in an address's history.

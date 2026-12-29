@@ -45,12 +45,12 @@ priv struct WholePage {
 }
 
 /// Asks for the next page.
-priv fn quick_step(mut q: Quick, e: Endpoint, wallet: solana.Pubkey) -> WholePage needs { http.Client } fails { Error } {
+priv fn quick_step(mut q: Quick, e: Endpoint, wallet: solana.Pubkey) -> WholePage needs { http.Client } fails { Fault } {
     let token = if q.token is .Some(t) { ",\"paginationToken\":\"$t\"" } else { "" }
-    let body = call_server(e, "getTransactionsForAddress", "[\"$wallet\",{\"transactionDetails\":\"full\",\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"finalized\",\"sortOrder\":\"asc\",\"limit\":${q.size}$token,\"filters\":{\"slot\":{\"gte\":${q.from}},\"tokenAccounts\":\"all\"}}]")?
+    let body = ask_server(e, "getTransactionsForAddress", "[\"$wallet\",{\"transactionDetails\":\"full\",\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"finalized\",\"sortOrder\":\"asc\",\"limit\":${q.size}$token,\"filters\":{\"slot\":{\"gte\":${q.from}},\"tokenAccounts\":\"all\"}}]")?
     read_page(body, q.from) catch {
-        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
-        _ => ?
+        std.json.Bad { at, expected, .. } => fail plain(Error.BadReply("expected $expected at byte $at"))
+        error => fail plain(error)
     }
 }
 

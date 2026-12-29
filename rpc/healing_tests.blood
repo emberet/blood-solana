@@ -461,6 +461,89 @@ test "healing: a server that lists the same page for ever is not asked for ever"
     }
 }
 
+/// The next thing, or that the message was no use.
+priv fn next_or_bad(mut h: HealingStream) -> str needs { Healers } fails { HealingError } {
+    match try h.next(in_ms(100)) {
+        .Ok(.Some(x)) => short(x)
+        .Ok(.None) => "nothing"
+        .Err(.Stream { error: .BadReply { .. } }) => "bad"
+        .Err(e) => fail e
+    }
+}
+
+test "healing: a slot that cannot be is refused, and what is missed later is still found" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 100), live(7, 3, 9_000_000_000_000_000_000), live(7, 4, 101)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert next_or_bad(mut h)? == "2" && next_or_bad(mut h)? == "bad" && next_or_bad(mut h)? == "4"
+        assert h.is_connected() && h.newest_slot == 101
+        drop_in(0)
+        plan([answer(1, 8)])
+        // 5 was in the same slot as 2, and it is looked for from before that
+        Turns.add(history([(4, 101), (5, 100), (2, 100)]))
+        Turns.add(landed(5, 100)?)
+        assert all_for(mut h, 2_000)? == "back(1),5*"
+        assert all_asked()[1].contains("${sig(1)}")
+    }
+}
+
+test "healing: a first slot that is wrong does not stop everything after it" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 9_000_000_000_000_000_000), live(7, 3, 100), live(7, 4, 101), live(7, 5, 102)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert next_or_bad(mut h)? == "2" && next_or_bad(mut h)? == "bad" && next_or_bad(mut h)? == "4" && next_or_bad(mut h)? == "5"
+        assert h.newest_slot == 102
+    }
+}
+
+test "healing: an account read at a slot that cannot be is not taken, so live news of it is not dropped" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7), account_event(7, 100, 5)])
+        let h = open_healing(Healing { most_tries: 2 })?
+        defer h.close()
+        let _ = h.subscribe_account(ADDRESS)?
+        assert all_for(mut h, 100)? == "account 5 at 100"
+        drop_in(0)
+        plan([answer(1, 8), account_event(8, 103, 6)])
+        for _ in 0..2 { Turns.add(account_reply(9_000_000_000_000_000_000, 7)) }
+        assert all_for(mut h, 5_000)? == "back(1),gap:unavailable,account 6 at 103"
+    }
+}
+
+test "healing: a list with a slot that cannot be is not taken" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 100)])
+        let h = open_healing(Healing { most_tries: 2 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "2"
+        drop_in(0)
+        plan([answer(1, 8)])
+        for _ in 0..2 { Turns.add(history([(3, 9_000_000_000_000_000_000), (2, 100)])) }
+        assert all_for(mut h, 5_000)? == "back(1),gap:unavailable" && all_asked().len() == 3
+    }
+}
+
+test "healing: a method that the server does not have is asked for once" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_account(ADDRESS)?
+        drop_in(0)
+        plan([answer(1, 8)])
+        for _ in 0..10 { Turns.add(r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#) }
+        assert all_for(mut h, 60_000)? == "back(1),gap:unavailable" && all_asked().len() == 1
+    }
+}
+
 // ---- a whole pretend chain ----
 
 /// Transaction `n` landed in this slot at this time.

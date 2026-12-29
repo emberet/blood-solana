@@ -1,0 +1,9 @@
+blood-solana wallet history 1
+wallet	3NRRv4VtouzsUe6rB2rD8teAyYJUXhuCAyqyhaqvGZiF	1
+list	3NRRv4VtouzsUe6rB2rD8teAyYJUXhuCAyqyhaqvGZiF	1	-	0,1	-
+list	8r8kfxdBN8zj3runraHuSRB6NHG2AsjZNxY71QzNfz2f	1	-	0,1	-
+transaction	4Umk1E47BhUcNQtUjkvF8JtWZP39D4ZkjGePJWYo6YSmkFX4wMeYX9teSNYhm3vkUgnawrRxiKrcY4znPNtijG4	102	1700000102	-	read	1001000000	1000995000	5000
+change	8r8kfxdBN8zj3runraHuSRB6NHG2AsjZNxY71QzNfz2f	EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v	9	4
+decimals	EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v	6
+transaction	2AFv15MNPuANFZMYZYzP4WAY1wPvD9p6kwK3hMLG6gzFvySgZpLNT4aKQZ7wTp46CJgcsTpYAy1k2cPT6ugQYT2	100	1700000100	-	unread	the server does not have it
+end

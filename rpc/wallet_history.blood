@@ -9,10 +9,12 @@ namespace solana.rpc
 @derive(Copy, Eq)
 pub struct HistoryOptions {
     /// The wait after a failed request. Each one after that waits twice as long, up to
-    /// `longest_wait_ms`, or as long as the server says.
+    /// `longest_wait_ms`, or as long as the server says if that is longer. A server that says more than
+    /// 10 minutes ends the call.
     pub first_wait_ms: u64 = 500
     pub longest_wait_ms: u64 = 60_000
-    /// How many tries in a row may fail before a call fails.
+    /// How many tries in a row may fail before a call fails. A refusal that waiting cannot change, such
+    /// as a wrong key or a used up quota, ends it at once.
     pub most_tries: u64 = 10
     /// The least time between two requests. It grows by itself when the server says that there are
     /// too many, and shrinks again when it does not.
@@ -142,8 +144,9 @@ priv fn WalletHistory.is_complete(h: WalletHistory) -> bool {
     h.has_accounts && h.next_list == h.lists.len() && h.next_entry == h.entries.len() && h.is_ordered
 }
 
-/// Reads until the history is complete. If it fails, for example because the server stays away,
-/// nothing is lost: call it again, or `save` the history and go on another day.
+/// Reads until the history is complete. If it fails, for example because the server stays away or the
+/// quota is used up, nothing is lost: call it again, or `save` the history and go on another day. Until
+/// then `progress().is_complete` is false, and every result is only what is known so far.
 ///
 /// The server must have `getTokenAccountsByOwner`, which Solana's own software drops in version 5.0.
 /// Without it this fails at once, and the history does not count as complete.
@@ -229,39 +232,22 @@ priv fn WalletHistory.take_turn(mut h: WalletHistory, options: HistoryOptions) n
     h.asked_at = std.sys.Clock.now()
 }
 
+/// A server that asks for a longer wait than this ends the call instead: 10 minutes.
+priv const LONGEST_ASKED: u64 = 600_000_000_000
+
 /// What to do about a failed request: the nanoseconds to wait before the next try, or `.None` to
 /// give up.
-priv fn WalletHistory.wait_after(mut h: WalletHistory, error: Error, tries: u64, options: HistoryOptions) -> Option<u64> {
-    // a server that does not have the method will not have it later either
-    if tries >= options.most_tries || error.is_missing_method() { return .None }
+priv fn WalletHistory.wait_after(mut h: WalletHistory, fault: Fault, tries: u64, options: HistoryOptions) -> Option<u64> {
+    let trouble = trouble_of(fault)
+    if trouble is .TooMany { h.pause_ns = std.num.min(std.num.max(h.pause_ns + h.pause_ns / 2, 200_000_000), 2_000_000_000) }
+    // these do not get better by waiting
+    if tries >= options.most_tries || trouble is .Missing | .Shut | .Refused { return .None }
     let longest = options.longest_wait_ms.saturating_mul(1_000_000)
     let wait = options.first_wait_ms.saturating_mul(1_000_000)
     for _ in 1..std.num.min(tries, 40) { wait = std.num.min(wait.saturating_mul(2), longest) }
-    if is_too_many(error) { h.pause_ns = std.num.min(std.num.max(h.pause_ns + h.pause_ns / 2, 200_000_000), 2_000_000_000) }
-    if error is .Http(x) {
-        // a wrong address or a refused key does not get better by waiting
-        let status = x.status() ?? return .Some(std.num.min(wait, longest))
-        if status != 429 && status != 408 && status < 500 { return .None }
-        if asked_wait(x) is .Some(ns) { wait = std.num.max(wait, ns) }
-    }
-    .Some(std.num.min(wait, longest))
-}
-
-/// Whether the server says that there are too many requests. Some say so in the reply's JSON.
-priv fn is_too_many(error: Error) -> bool {
-    match error {
-        .Http(x) => x.status() == .Some(429)
-        .Refused { code, .. } => code == 429 || code == -32429
-        .BadReply(_) => false
-    }
-}
-
-/// The wait that a server asks for, in nanoseconds.
-priv fn asked_wait(x: http.ClientError) -> Option<u64> {
-    let .Response { headers, .. } = x else { return .None }
-    let text = headers.get("retry-after")?
-    let seconds = std.num.parse_u64(std.text.trim(text)) catch { _ => return .None }
-    .Some(seconds.saturating_mul(1_000_000_000))
+    wait = std.num.min(wait, longest)
+    let .Some(asked) = fault.wait_ns else { return .Some(wait) }
+    if asked > LONGEST_ASKED { .None } else { .Some(std.num.max(wait, asked)) }
 }
 
 /// After an answer, the time between requests gets a little shorter: by half in about 180 answers. Going
@@ -275,8 +261,8 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
         h.take_turn(options)
         match try quick_step(mut h.quick, e, h.wallet) {
             .Ok(page) => break page
-            .Err(error) => {
-                if is_too_long(error) {
+            .Err(fault) => {
+                if is_too_long(fault.error) {
                     // even one is too much: leave the rest to the other way
                     if h.quick.size == 1 {
                         h.quick.is_done = true
@@ -286,7 +272,7 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
                     continue
                 }
                 tries += 1
-                let ns = h.wait_after(error, tries, options) ?? fail error
+                let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
         }
@@ -333,9 +319,9 @@ priv fn WalletHistory.find_accounts(mut h: WalletHistory, e: Endpoint, options: 
                     for k in list { found.push(k) }
                     break
                 }
-                .Err(error) => {
+                .Err(fault) => {
                     tries += 1
-                    let ns = h.wait_after(error, tries, options) ?? fail error
+                    let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                     std.sys.Clock.sleep(std.time.nanos(ns))
                 }
             }
@@ -346,13 +332,13 @@ priv fn WalletHistory.find_accounts(mut h: WalletHistory, e: Endpoint, options: 
 }
 
 /// The addresses of a wallet's token accounts in one of the two token programs.
-priv fn Endpoint.token_accounts(e: Endpoint, wallet: solana.Pubkey, extended: bool) -> Vec<solana.Pubkey> needs { http.Client } fails { Error } {
+priv fn Endpoint.token_accounts(e: Endpoint, wallet: solana.Pubkey, extended: bool) -> Vec<solana.Pubkey> needs { http.Client } fails { Fault } {
     let program = token_program(extended)
     // only the 32 bytes that name the wallet
-    let body = call_server(e, "getTokenAccountsByOwner", "[\"$wallet\",{\"programId\":\"$program\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":32,\"length\":32},\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
+    let body = ask_server(e, "getTokenAccountsByOwner", "[\"$wallet\",{\"programId\":\"$program\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":32,\"length\":32},\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
     read_token_accounts(body, wallet, extended) catch {
-        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
-        _ => ?
+        std.json.Bad { at, expected, .. } => fail plain(Error.BadReply("expected $expected at byte $at"))
+        error => fail plain(error)
     }
 }
 
@@ -380,9 +366,9 @@ priv fn WalletHistory.list_page(mut h: WalletHistory, e: Endpoint, options: Hist
         h.take_turn(options)
         match try signatures_page(e, address, until, before, h.page_size) {
             .Ok(page) => break page
-            .Err(error) => {
+            .Err(fault) => {
                 tries += 1
-                let ns = h.wait_after(error, tries, options) ?? fail error
+                let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
         }
@@ -422,15 +408,26 @@ priv fn WalletHistory.list_page(mut h: WalletHistory, e: Endpoint, options: Hist
     }
 }
 
+/// `Endpoint.receipt` for callers that try again.
+priv fn whole_receipt(e: Endpoint, signature: solana.Signature) -> Option<solana.Receipt> needs { http.Client } fails { Fault } {
+    let body = ask_server(e, "getTransaction", "[\"$signature\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
+    let found = read_receipt(body) catch { error => fail plain(error) }
+    if found is .Some(r) && r.transaction.id() != .Some(signature) { fail plain(Error.BadReply("another transaction than the one asked for")) }
+    found
+}
+
 /// Reads the transaction at `next_entry`.
 priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
     let k = h.next_entry
     let signature = h.entries[k].info.signature
     let tries: u64 = 0
+    // answers about this transaction, and not about the server
+    let denials: u64 = 0
+    let most_denials = std.num.min(options.most_tries, 3)
     let reading: Reading = loop {
         h.take_turn(options)
         tries += 1
-        match try e.receipt(signature) {
+        match try whole_receipt(e, signature) {
             .Ok(.Some(r)) => {
                 h.answered()
                 for a in r.accounts_of(h.wallet) { h.add_list(a) }
@@ -441,13 +438,16 @@ priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: His
                 h.answered()
                 // it is final, so a server that has it at all has it now. But one of several behind
                 // the same address can be slower.
-                if tries >= std.num.min(options.most_tries, 3) { break .Unread { why: "the server does not have it" } }
+                denials += 1
+                if denials >= most_denials { break .Unread { why: "the server does not have it" } }
                 std.sys.Clock.sleep(std.time.nanos(options.first_wait_ms.saturating_mul(1_000_000)))
             }
-            .Err(error) => {
+            .Err(fault) => {
                 // what is wrong with this one transaction must not hold up the others
-                if !(error is .Http(_)) && !is_too_many(error) && !error.is_missing_method() && tries >= std.num.min(options.most_tries, 3) { break .Unread { why: "$error" } }
-                let ns = h.wait_after(error, tries, options) ?? fail error
+                let trouble = trouble_of(fault)
+                if trouble is .Unclear { denials += 1 }
+                if trouble is .Refused || (trouble is .Unclear && denials >= most_denials) { break .Unread { why: "${fault.error}" } }
+                let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
         }
@@ -549,6 +549,7 @@ priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: Hist
         return
     }
     let tries: u64 = 0
+    let denials: u64 = 0
     let signatures: Vec<solana.Signature> = loop {
         h.take_turn(options)
         match try e.block_signatures(slot) {
@@ -556,12 +557,13 @@ priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: Hist
                 h.answered()
                 break list
             }
-            .Err(error) => {
+            .Err(fault) => {
                 tries += 1
                 // many servers keep no old blocks, or have none at all
-                if error.is_missing_method() { break [] }
-                if !(error is .Http(_)) && !is_too_many(error) && tries >= std.num.min(options.most_tries, 3) { break [] }
-                let ns = h.wait_after(error, tries, options) ?? fail error
+                let trouble = trouble_of(fault)
+                if trouble is .Unclear { denials += 1 }
+                if trouble is .Missing | .Refused || (trouble is .Unclear && denials >= std.num.min(options.most_tries, 3)) { break [] }
+                let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
         }
@@ -578,11 +580,11 @@ priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: Hist
 }
 
 /// The transactions of a block, in the order they ran.
-priv fn Endpoint.block_signatures(e: Endpoint, slot: u64) -> Vec<solana.Signature> needs { http.Client } fails { Error } {
-    let body = call_server(e, "getBlock", "[$slot,{\"transactionDetails\":\"signatures\",\"rewards\":false,\"maxSupportedTransactionVersion\":1,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
+priv fn Endpoint.block_signatures(e: Endpoint, slot: u64) -> Vec<solana.Signature> needs { http.Client } fails { Fault } {
+    let body = ask_server(e, "getBlock", "[$slot,{\"transactionDetails\":\"signatures\",\"rewards\":false,\"maxSupportedTransactionVersion\":1,\"commitment\":\"${settled_name(e.commitment)}\"}]")?
     read_block_signatures(body) catch {
-        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
-        _ => ?
+        std.json.Bad { at, expected, .. } => fail plain(Error.BadReply("expected $expected at byte $at"))
+        error => fail plain(error)
     }
 }
 
@@ -625,8 +627,56 @@ pub fn WalletHistory.trades(h: WalletHistory) -> Vec<solana.Trade> {
 /// SOL that comes and goes beside a trade, as tips and deposits, is less than this: 0.01 SOL.
 priv const SMALL_SOL: u64 = 10_000_000
 
+/// SOL that was in a wallet before anything that its history has.
+@derive(Copy, Eq)
+pub struct StartsWithSol {
+    /// The oldest transaction that shows it, and when that ran.
+    pub signature: solana.Signature
+    pub slot: u64
+    pub time: Option<i64>
+    /// What the wallet held before it.
+    pub lamports: u64
+}
+
+/// Whether the oldest transaction found starts with SOL that is already in the wallet. Then something
+/// came before it that the server did not list: many servers throw old transactions away, and do not say
+/// so. A server that keeps all of them can fill it in.
+///
+/// `.None` does not prove that nothing is missing. It is also `.None` before the history is complete, if
+/// one of the oldest transactions could not be read, which `unread` tells, and if the server listed
+/// nothing at all. A validator's identity and an account from Solana's first block got SOL without a
+/// transaction, so those have this and lack nothing.
+pub fn WalletHistory.starts_with_sol(h: WalletHistory) -> Option<StartsWithSol> {
+    if !h.is_complete() { return .None }
+    // what the wallet had before each. One that could not be read goes first in its slot, and one that
+    // failed brought nothing.
+    let all: Vec<(u64, u64, u64)> = []
+    for k in 0..h.entries.len() {
+        let slot = h.entries[k].info.slot
+        match h.entries[k].reading {
+            .Read { at } => all.push((slot, h.activities[at].sol_before, k))
+            .Waiting | .Unread { .. } => all.push((slot, 0, k))
+            .Failed => ()
+        }
+    }
+    all.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    // the most that the wallet can have from the transactions so far
+    let gained: u64 = 0
+    for x in all {
+        let .Read { at } = h.entries[x.2].reading else { return .None }
+        let a = h.activities[at]
+        if a.sol_before > gained { return .Some(StartsWithSol { signature: a.signature, slot: a.slot, time: a.time, lamports: a.sol_before }) }
+        if a.sol_before > 0 { return .None }
+        // without any SOL it can be about a token account whose owner the server did not know then, and
+        // that has a deposit
+        gained = gained.saturating_add(if a.sol_after > 0 { a.sol_after } else { SMALL_SOL })
+    }
+    .None
+}
+
 /// Everything in the history that could not be read. An empty list for a complete history means
 /// that every transaction was read, and that each token account's changes follow from one to the next.
+/// It does not mean that the server listed everything: see `starts_with_sol`.
 pub fn WalletHistory.unread(h: WalletHistory) -> Vec<Unread> {
     let out: Vec<Unread> = []
     for x in h.entries {
