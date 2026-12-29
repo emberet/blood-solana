@@ -33,7 +33,7 @@ impl std.Show for Venue {
 /// Who a fee is for.
 @derive(Copy, Eq)
 pub enum FeeKind {
-    /// The pool, and so whoever put tokens in it. Raydium's own part of a CPMM fee is in this too. On
+    /// The pool, and so whoever put tokens in it. Raydium's own part of a CPMM or CLMM fee is in this too. On
     /// Meteora's DBC there is nobody like that yet, and it is for the app that launched the coin and
     /// perhaps its creator.
     Pool
@@ -72,7 +72,8 @@ pub struct Trade {
     pub amount_out: u64
     /// The fees that the venue states, and what the two tokens kept for themselves. They are part of
     /// the trade: the trader paid them within `amount_in`, or got that much less. An empty list does
-    /// not mean the trade was free: Raydium's AMM v4 and CLMM do not state their pool fee.
+    /// not mean the trade was free: Raydium's AMM v4 does not state its pool fee, and CLMM did not
+    /// before a change of its program in 2026.
     pub fees: Vec<TradeFee>
     pub slot: u64
     pub signature: Signature
@@ -501,6 +502,11 @@ priv fn Receipt.clmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records
         for data in records.logged[at] {
             let .Some(e) = raydium.ClmmSwap.parse(data) else { continue }
             if e.pool != pool { continue }
+            if raydium.ClmmTradeFee.parse(data) is .Some(f) {
+                let (pool_in, pool_out) = if e.zero_for_one { (f.fee_0, f.fee_1) } else { (f.fee_1, f.fee_0) }
+                add_fee(mut fees, .Pool, paid.mint, pool_in)
+                add_fee(mut fees, .Pool, got.mint, pool_out)
+            }
             let (fee_in, fee_out) = if e.zero_for_one { (e.transfer_fee_0, e.transfer_fee_1) } else { (e.transfer_fee_1, e.transfer_fee_0) }
             add_fee(mut fees, .Token, paid.mint, fee_in)
             add_fee(mut fees, .Token, got.mint, fee_out)

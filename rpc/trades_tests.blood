@@ -366,3 +366,30 @@ test "instructions: an account that is not there makes them unreadable" {
         assert none.instructions() is .Some(all) && all.is_empty() && none.can_read_trades()
     }
 }
+
+test "trades: CLMM states its pool fee, and older records do not" {
+    provide { std.sys.Host } {
+        let .Some(r) = read_receipt(std.bytes.of_str(replies("clmm_fee.jsonl")?[0]))? else { fail NotFound {} }
+        let trades = r.trades()
+        assert trades.len() == 2 && trades[0].venue == .RaydiumClmm && trades[0].amount_in == 34_419_058
+        assert trades[0].fees == [solana.TradeFee { kind: .Pool, mint: solana.ids.WRAPPED_SOL, amount: 344_191 }]
+        let at = r.logs.find_index { line => line.starts_with("Program data: QMbN6CYIceI") } ?? 0
+        let text = r.logs[at]
+        let record = std.enc.base64_decode_vec(std.bytes.of_str(text[14..]), .Standard)?
+        assert record.len() == 221 && solana.raydium.ClmmTradeFee.parse(record) == .Some(solana.raydium.ClmmTradeFee { fee_0: 344_191, fee_1: 0 })
+        // the record as it was: the same without the last two numbers
+        let shorter = record.view_of()[..205]
+        assert solana.raydium.ClmmTradeFee.parse(shorter).is_none() && solana.raydium.ClmmSwap.parse(shorter) == solana.raydium.ClmmSwap.parse(record)
+        let before = r.clone()
+        before.logs[at] = "Program data: ${std.enc.base64_str(shorter, .Standard)}"
+        let same = before.trades()
+        assert same.len() == 2 && same[0].fees.is_empty() && same[0].amount_in == trades[0].amount_in && same[0].amount_out == trades[0].amount_out
+        // the second number is in the other token
+        for b in 0..8 {
+            record[213 + b] = record[205 + b]
+            record[205 + b] = 0
+        }
+        before.logs[at] = "Program data: ${std.enc.base64_str(record, .Standard)}"
+        assert before.trades()[0].fees == [solana.TradeFee { kind: .Pool, mint: trades[0].token_out, amount: 344_191 }]
+    }
+}

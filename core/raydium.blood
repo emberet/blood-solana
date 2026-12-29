@@ -119,6 +119,23 @@ pub fn ClmmSwap.parse(data: [u8]) -> Option<ClmmSwap> {
     .Some(ClmmSwap { pool, sender, token_account_0, token_account_1, amount_0, transfer_fee_0, amount_1, transfer_fee_1, zero_for_one })
 }
 
+/// The whole pool fee of a CLMM swap, for the pool and Raydium together. It is within the amounts of
+/// `ClmmSwap`. In nearly every pool only the token that went in has one.
+@derive(Copy, Eq)
+pub struct ClmmTradeFee { pub fee_0: u64, pub fee_1: u64 }
+
+/// Reads the fee from the same record as `ClmmSwap`. `.None` for a record from before CLMM stated it,
+/// which does not mean that the swap was free. The two numbers follow the tick, as in `SwapEvent` in
+/// `programs/amm/src/states/pool.rs` of github.com/raydium-io/raydium-clmm at commit 6d7a0f8.
+pub fn ClmmTradeFee.parse(data: [u8]) -> Option<ClmmTradeFee> {
+    if ClmmSwap.parse(data).is_none() { return .None }
+    let r = std.bytes.Reader.new(data)
+    r.skip(8 + 32 * 4 + 8 * 4 + 1 + 16 + 16 + 4)?
+    let fee_0 = r.u64_le()?
+    let fee_1 = r.u64_le()?
+    .Some(ClmmTradeFee { fee_0, fee_1 })
+}
+
 /// A buy or a sell on LaunchLab. The base token is the new coin.
 @derive(Eq)
 pub struct LaunchTrade {
