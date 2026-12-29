@@ -39,6 +39,11 @@ priv fn settled_name(c: Commitment) -> str { if c is .Processed { "finalized" } 
 priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.json.Bad } {
     let result = result_of(reply)?
     if result.kind()? is .Null { return .None }
+    .Some(receipt_in(result)?)
+}
+
+/// A transaction as `getTransaction` gives it, and as a list of whole transactions has it.
+priv fn receipt_in(result: std.json.Cursor) -> solana.Receipt fails { Error, std.json.Bad } {
     let slot = result.field("slot")?.as_u64()?
     let transaction = solana.Transaction.parse(as_data(result.field("transaction")?)?) catch {
         _ => fail Error.BadReply("a transaction this library cannot read")
@@ -69,7 +74,7 @@ priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.
         let lines = found
         while lines.next_elem()? is .Some(line) { logs.push(line.as_str()?) }
     }
-    .Some(solana.Receipt {
+    solana.Receipt {
         transaction
         slot
         failed
@@ -82,7 +87,7 @@ priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.
         tokens_after: as_balances(meta, "postTokenBalances")?
         lamports_before: as_numbers(meta.field("preBalances")?)?
         lamports_after: as_numbers(meta.field("postBalances")?)?
-    })
+    }
 }
 
 /// A field that is there and is not null.

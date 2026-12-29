@@ -11,6 +11,8 @@ priv const FIRST_LINE: str = "blood-solana wallet history 1"
 pub fn WalletHistory.save(h: WalletHistory) -> str {
     let out = ""
     out.push("$FIRST_LINE\nwallet\t${h.wallet}\t${flag_text(h.has_accounts)}\n")
+    // only with something to say, so that version 0.4.0 can read the others
+    if h.quick.reached > 0 { out.push("quick\t${h.quick.reached}\n") }
     for l in h.lists {
         let until = if l.until is .Some(s) { "$s" } else { "-" }
         out.push("list\t${l.address}\t${flag_text(l.is_done)}\t$until\t")
@@ -121,6 +123,10 @@ priv fn WalletHistory.add_line(mut h: WalletHistory, parts: [str]) -> Option<()>
             } else { return .None }
             h.entry_of.insert(signature, h.entries.len())
             h.entries.push(Entry { info: SignatureInfo { signature, slot, block_time, failed: reading is .Failed }, reading, place })
+        }
+        "quick" if count == 2 => {
+            let reached = number_in(parts[1])?
+            h.quick = Quick { from: reached, reached }
         }
         "unordered" if count == 2 => h.unordered.push(number_in(parts[1])?)
         _ => {

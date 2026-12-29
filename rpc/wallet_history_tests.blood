@@ -30,10 +30,17 @@ priv struct Faults {
     is_closed: bool = false
     /// It does not have this method.
     lacks: Method = .None
+    /// Its list of whole transactions has only those that mention the wallet before this slot, as Helius's
+    /// has before servers recorded who owns a token account.
+    old_before: u64 = 0
+    /// It cannot give more whole transactions than this without a reply that is too long. 0 for any.
+    fits: u64 = 0
+    /// Its list of whole transactions says for ever that there is more.
+    has_no_end: bool = false
 }
 
 @derive(Copy, Eq)
-priv enum Method { None, Accounts, Signatures, Transaction, Block }
+priv enum Method { None, Accounts, Signatures, Transaction, Block, Quick }
 
 priv struct ChainState { chain: Vec<FakeTx>, open: Vec<u64>, landed: u64, faults: Faults, rng: std.rand.Rng, asked: u64 }
 
@@ -86,6 +93,7 @@ priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
         .Signatures => "getSignaturesForAddress"
         .Transaction => "getTransaction"
         .Block => "getBlock"
+        .Quick => "getTransactionsForAddress"
     }
     if method == lacked { return (200, r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#) }
     if s.faults.one_in > 0 && s.rng.below(s.faults.one_in) == 0 {
@@ -118,6 +126,27 @@ priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
             if params.contains("\"before\":\"$name\"") { is_past = true }
         }
         return result_text("[${std.text.join(list, ",")}]")
+    }
+    if method == "getTransactionsForAddress" {
+        let limit = number_after(params, "\"limit\":")
+        // over the 8 MiB that the client takes
+        if s.faults.fits > 0 && limit > s.faults.fits { return (200, std.text.repeat(" ", 8_388_609)) }
+        let from = number_after(params, "\"gte\":")
+        // the token is the place in the chain, after a slot that means nothing
+        let i = number_after(params, "\"paginationToken\":\"7:")
+        let list: Vec<str> = []
+        while i < s.landed && list.len() < limit {
+            let t = s.chain[i]
+            i += 1
+            let is_wallets = t.mentions.any { a => a == 0 }
+            if t.slot < from || t.n == s.faults.hides || (t.slot < s.faults.old_before && !is_wallets) { continue }
+            let text = if t.n == s.faults.forgot { "{\"slot\":${t.slot}}" } else { fake_receipt(t) }
+            let place: u64 = 0
+            for o in s.chain[..i - 1] { if o.slot == t.slot { place += 1 } }
+            list.push(std.text.replace(text, "\"blockTime\":null", "\"transactionIndex\":$place,\"blockTime\":${1_700_000_000 + t.slot}"))
+        }
+        let next = if i < s.landed || s.faults.has_no_end { "\"7:$i\"" } else { "null" }
+        return result_text("{\"data\":[${std.text.join(list, ",")}],\"paginationToken\":$next}")
     }
     if method == "getBlock" {
         if s.faults.no_blocks { return (200, r#"{"jsonrpc":"2.0","error":{"code":-32001,"message":"Block cleaned up"},"id":1}"#) }
@@ -181,7 +210,7 @@ priv fn fake_receipt(t: FakeTx) -> str {
     let header = solana.Header { required_signatures: 1, readonly_signed: 0, readonly_unsigned: 0 }
     let message = solana.Message { version: .Legacy, header, keys, recent_blockhash: who(200), instructions: [], lookups: [], config: solana.Config {} }
     let text = solana.Transaction { signatures: [sig(t.n)], message }.to_base64()
-    "{\"slot\":${t.slot},\"blockTime\":null,\"transaction\":[\"$text\",\"base64\"],\"meta\":{\"err\":null,\"fee\":$FEE,\"preBalances\":[${list_text(had)}],\"postBalances\":[${list_text(has)}],\"preTokenBalances\":[${std.text.join(before, ",")}],\"postTokenBalances\":[${std.text.join(after, ",")}]}}"
+    "{\"slot\":${t.slot},\"blockTime\":null,\"transaction\":[\"$text\",\"base64\"],\"meta\":{\"err\":${if t.failed { "{}" } else { "null" }},\"fee\":$FEE,\"preBalances\":[${list_text(had)}],\"postBalances\":[${list_text(has)}],\"preTokenBalances\":[${std.text.join(before, ",")}],\"postTokenBalances\":[${std.text.join(after, ",")}]}}"
 }
 
 priv fn list_text(numbers: [u64]) -> str {
@@ -496,4 +525,120 @@ test "history: without blocks, what it cannot order is told" {
         h.read(HERE, HistoryOptions {})?
         assert h.unread() == [Unread.Order { slot: 101 }]
     }
+}
+
+/// Reads the whole history one way or the other, and gives it as text without what differs between them:
+/// the order in which things were found.
+priv fn read_all(options: HistoryOptions) -> WalletHistory needs { http.Client, std.sys.Clock } fails { Error } {
+    let h = WalletHistory.new(who(0))
+    h.read(HERE, options)?
+    h
+}
+
+priv fn same(a: WalletHistory, b: WalletHistory) -> bool {
+    let (x, y) = (a.activity(), b.activity())
+    x == y && a.unread() == b.unread() && a.trades() == b.trades() && a.progress() == b.progress()
+}
+
+test "quick history: it gives the same as the other way, whatever the server does" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..10 {
+        let count = 5 + rng.below(60)
+        let (chain, open) = made_up(mut rng, count)
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+            FakeChain.start(chain, open, rng.next())
+            let slow = read_all(HistoryOptions {})?
+            let old_before = 100 + rng.below(60)
+            FakeChain.set(Faults { one_in: 3 + rng.below(8), old_before })
+            // with news in between, stopped, saved and read back at any point, and sometimes the other way
+            let first = rng.below(count + 1)
+            FakeChain.land(first)
+            let h = WalletHistory.new(who(0))
+            h.quick.size = 1 + rng.below(9)
+            for _ in 0..2 {
+                while h.step(HERE, HistoryOptions { most_tries: 60, quick: rng.below(8) > 0 })? {
+                    if rng.below(5) == 0 {
+                        let text = h.save()
+                        h = WalletHistory.load(text)?
+                        assert h.save() == text
+                        h.quick.size = 1 + rng.below(9)
+                    }
+                }
+                h.refresh()
+                FakeChain.land(count)
+            }
+            h.read(HERE, HistoryOptions { most_tries: 60, quick: true })?
+            for _ in 0..30 {
+                if h.unread().is_empty() { break }
+                h.refresh()
+                h.read(HERE, HistoryOptions { most_tries: 60, quick: true })?
+            }
+            assert h.progress().is_complete && h.unread().is_empty()
+            std.test.assert_eq("all of them", found(h), wanted(chain, count))
+            assert same(slow, h)
+        }
+    }
+}
+
+test "quick history: it asks far less, and what the quick list lacks is read the other way" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        let rng = std.rand.seeded(3)
+        let (chain, open) = made_up(mut rng, 60)
+        FakeChain.start(chain, open, 1)
+        let slow = read_all(HistoryOptions {})?
+        let asked = FakeChain.count()
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+        let quickly = FakeChain.count() - asked
+        // one page, the two programs' accounts, a list for each account, and the wallet's own until it is empty
+        assert quickly == 1 + 2 + slow.progress().accounts + 1 && asked > quickly + 30
+        // the time before servers recorded owners, and one that the list has but cannot be read there
+        FakeChain.set(Faults { old_before: 120 })
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+        FakeChain.set(Faults { forgot: 20 })
+        let one = read_all(HistoryOptions { quick: true })?
+        assert one.unread() == read_all(HistoryOptions {})?.unread() && one.unread().any { x => x is .Transaction { .. } }
+    }
+}
+
+test "quick history: pages get shorter until they fit, and a list without an end is left" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        let rng = std.rand.seeded(4)
+        let (chain, open) = made_up(mut rng, 60)
+        FakeChain.start(chain, open, 1)
+        let slow = read_all(HistoryOptions {})?
+        FakeChain.set(Faults { fits: 20 })
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+        FakeChain.set(Faults { has_no_end: true })
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+    }
+}
+
+test "quick history: a server without it says so at once, and the other way still works" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.set(Faults { lacks: .Quick })
+        let h = WalletHistory.new(who(0))
+        let .Err(e) = try h.read(HERE, HistoryOptions { quick: true }) else { fail NotFound {} }
+        assert e.is_missing_method() && "$e".contains("getTransactionsForAddress. Only Helius") && !h.progress().is_complete
+        h.read(HERE, HistoryOptions {})?
+        assert found(h) == "1 2 3 " && h.progress().is_complete
+    }
+}
+
+test "quick history: a hidden transaction is noticed, and a history that did not use it is saved as before" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(short_chain(), [1], 1)
+        FakeChain.set(Faults { hides: 2 })
+        let h = read_all(HistoryOptions { quick: true })?
+        assert h.unread() == [Unread.Stretch { account: who(1), mint: solana.ids.USDC, after: .Some(sig(1)), before: sig(3) }]
+        assert h.save().contains("\nquick\t102\n")
+        let other = read_all(HistoryOptions {})?
+        other.refresh()
+        assert !other.save().contains("quick")
+    }
+}
+
+test "quick history: a server cannot put anything into the next request" {
+    for t in ["", "7:1\"", "7:1,", "7 1", "\\u0022"] { assert (try checked_token(t)) is .Err(.BadReply(_)) }
+    assert checked_token("1055:5")? == "1055:5"
 }

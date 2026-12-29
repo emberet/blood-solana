@@ -51,6 +51,7 @@ priv fn missing_method(method: str) -> Error {
     let why = match method {
         "getTokenAccountsByOwner" => "Solana's own server software has none since Agave 5.0. Use a provider that still has it, such as Helius, or Endpoint.holdings_of for tokens you know"
         "getTransaction" | "getBlock" | "getSignaturesForAddress" | "getSignatureStatuses" => "Servers that keep no history leave it out. Use a provider that keeps it, such as Helius"
+        "getTransactionsForAddress" => "Only Helius has it. Leave out HistoryOptions.quick on other servers"
         _ => "Use another server, such as a provider's"
     }
     Error.Refused { code: NO_METHOD, message: "this server does not have $method. $why" }

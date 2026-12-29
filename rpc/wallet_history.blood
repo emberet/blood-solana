@@ -17,6 +17,10 @@ pub struct HistoryOptions {
     /// The least time between two requests. It grows by itself when the server says that there are
     /// too many, and shrinks again when it does not.
     pub least_pause_ms: u64 = 0
+    /// Gets most transactions many at a time, with `getTransactionsForAddress`. Only Helius's servers
+    /// have it, and it costs credits there. After that everything is listed as it is without this, and
+    /// what did not come is read one at a time. So the result is the same, only sooner.
+    pub quick: bool = false
 }
 
 /// How far a history has come.
@@ -105,12 +109,14 @@ pub struct WalletHistory {
     priv asked_at: u64
     /// How many transactions a server lists at once.
     priv page_size: u64
+    priv quick: Quick
 }
 
 pub fn WalletHistory.new(wallet: solana.Pubkey) -> WalletHistory {
     let h = WalletHistory {
         wallet, lists: [], list_of: .new(), entries: [], entry_of: .new(), activities: [], has_accounts: false
         next_entry: 0, next_list: 0, unordered: [], is_ordered: false, pause_ns: 0, asked_at: 0, page_size: MOST_LISTED
+        quick: Quick {}
     }
     h.add_list(wallet)
     h
@@ -150,6 +156,10 @@ pub fn WalletHistory.read(mut h: WalletHistory, e: Endpoint, options: HistoryOpt
 pub fn WalletHistory.step(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) -> bool needs { http.Client, std.sys.Clock } fails { Error } {
     // what is not final yet can still be undone, and then it never happened
     let final = Endpoint { url: e.url.clone(), commitment: .Finalized }
+    if options.quick && !h.quick.is_done && !h.is_complete() {
+        h.quick_page(final, options)?
+        return true
+    }
     if !h.has_accounts {
         h.find_accounts(final, options)?
         return true
@@ -188,6 +198,10 @@ pub fn WalletHistory.refresh(mut h: WalletHistory) {
         l.until = if l.order.is_empty() { .None } else { .Some(h.entries[l.order[0]].info.signature) }
     }
     for x in mut h.entries { if x.reading is .Unread { .. } { x.reading = .Waiting } }
+    // all that came before the newest one is known
+    let newest = h.quick.from
+    for x in h.entries { newest = std.num.max(newest, x.info.slot) }
+    h.quick = Quick { from: newest }
     h.unordered = []
     h.next_list = 0
     h.next_entry = 0
@@ -253,6 +267,58 @@ priv fn asked_wait(x: http.ClientError) -> Option<u64> {
 /// After an answer, the time between requests gets a little shorter: by half in about 180 answers. Going
 /// over a server's limit costs a long wait, so it pays to come near it slowly.
 priv fn WalletHistory.answered(mut h: WalletHistory) { h.pause_ns -= h.pause_ns / 256 }
+
+/// Gets the next page of whole transactions.
+priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
+    let tries: u64 = 0
+    let page = loop {
+        h.take_turn(options)
+        match try quick_step(mut h.quick, e, h.wallet) {
+            .Ok(page) => break page
+            .Err(error) => {
+                if is_too_long(error) {
+                    // even one is too much: leave the rest to the other way
+                    if h.quick.size == 1 {
+                        h.quick.is_done = true
+                        return
+                    }
+                    h.quick.size /= 2
+                    continue
+                }
+                tries += 1
+                let ns = h.wait_after(error, tries, options) ?? fail error
+                std.sys.Clock.sleep(std.time.nanos(ns))
+            }
+        }
+    }
+    h.answered()
+    let has_new = false
+    for x in page.list {
+        let signature = x.info.signature
+        let k = h.entry_of.lookup(signature) ?? h.entries.len()
+        if k == h.entries.len() {
+            h.entry_of.insert(signature, k)
+            h.entries.push(Entry { info: x.info.clone(), reading: .Waiting, place: .None })
+            h.is_ordered = false
+        }
+        if h.entries[k].place.is_none() { h.entries[k].place = x.place }
+        if !(h.entries[k].reading is .Waiting) && !(h.entries[k].reading is .Unread { .. }) { continue }
+        has_new = true
+        h.is_ordered = false
+        if x.receipt.failed {
+            h.entries[k].reading = .Failed
+            continue
+        }
+        for a in x.receipt.accounts_of(h.wallet) { h.add_list(a) }
+        h.activities.push(x.receipt.activity(h.wallet, h.entries[k].info.block_time))
+        h.entries[k].reading = .Read { at: h.activities.len() - 1 }
+    }
+    h.quick.reached = std.num.max(h.quick.reached, page.last ?? h.quick.from)
+    h.quick.empty = if has_new { 0 } else { h.quick.empty + 1 }
+    if page.next.is_none() || page.next == h.quick.token || h.quick.empty > MOST_EMPTY { h.quick.is_done = true }
+    h.quick.token = page.next.clone()
+    if page.bytes < SMALL_REPLY { h.quick.size = std.num.min(h.quick.size * 2, LARGEST_PAGE) }
+}
 
 /// Finds the token accounts that the wallet has now, empty ones included.
 priv fn WalletHistory.find_accounts(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {

@@ -1,0 +1,86 @@
+/// Reading most of a wallet's history many transactions at a time, from Helius.
+///
+/// `getTransactionsForAddress` gives whole transactions, oldest first, also those of the wallet's token
+/// accounts. For the time before servers recorded who owns a token account it leaves those out. So this
+/// only fetches ahead: `WalletHistory` lists every account afterwards, and reads what is not here.
+namespace solana.rpc
+
+/// How many transactions to ask for at first, and at most. Helius counts each 100 it gives, or a part.
+priv const FIRST_PAGE: u64 = 100
+priv const LARGEST_PAGE: u64 = 1_000
+
+/// Under this many bytes, a page twice as long still fits in the 8 MiB that `http.Client` takes.
+priv const SMALL_REPLY: u64 = 2_500_000
+
+/// How many pages in a row may have nothing new. More, and the server repeats itself.
+priv const MOST_EMPTY: u64 = 50
+
+/// How far the quick way has come.
+@derive(Eq)
+priv struct Quick {
+    /// The slot it started from. What is before that is here already.
+    from: u64 = 0
+    /// Everything it gives before this slot is here. This is all that is saved, and 0 if it was not used.
+    reached: u64 = 0
+    /// Where the next page starts, in the server's words.
+    token: Option<str> = .None
+    size: u64 = FIRST_PAGE
+    empty: u64 = 0
+    is_done: bool = false
+}
+
+/// One transaction of a page.
+priv struct Whole {
+    info: SignatureInfo
+    place: Option<u64>
+    receipt: solana.Receipt
+}
+
+priv struct WholePage {
+    list: Vec<Whole>
+    /// The slot of the last one, also if it could not be read.
+    last: Option<u64>
+    next: Option<str>
+    bytes: u64
+}
+
+/// Asks for the next page.
+priv fn quick_step(mut q: Quick, e: Endpoint, wallet: solana.Pubkey) -> WholePage needs { http.Client } fails { Error } {
+    let token = if q.token is .Some(t) { ",\"paginationToken\":\"$t\"" } else { "" }
+    let body = call_server(e, "getTransactionsForAddress", "[\"$wallet\",{\"transactionDetails\":\"full\",\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"finalized\",\"sortOrder\":\"asc\",\"limit\":${q.size}$token,\"filters\":{\"slot\":{\"gte\":${q.from}},\"tokenAccounts\":\"all\"}}]")?
+    read_page(body, q.from) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_page(body: [u8], from: u64) -> WholePage fails { Error, std.json.Bad } {
+    let result = result_of(body)?
+    let page = WholePage { list: [], last: .None, next: .None, bytes: body.len() }
+    if present(result, "paginationToken")? is .Some(t) { page.next = .Some(checked_token(t.as_str()?)?) }
+    let items = result.field("data")?
+    let oldest = from
+    while items.next_elem()? is .Some(c) {
+        let slot = c.field("slot")?.as_u64()?
+        if slot < oldest { fail Error.BadReply("transactions that are not in order") }
+        oldest = slot
+        page.last = .Some(slot)
+        // one that cannot be read is asked for by itself later, and is reported then
+        let receipt = receipt_in(c) catch { _ => continue }
+        let .Some(signature) = receipt.transaction.id() else { continue }
+        let info = SignatureInfo { signature, slot, block_time: c.opt_i64("blockTime")?, failed: receipt.failed }
+        let place: Option<u64> = if present(c, "transactionIndex")? is .Some(n) { .Some(n.as_u64()?) } else { .None }
+        page.list.push(Whole { info, place, receipt })
+    }
+    page
+}
+
+/// The token goes back into a request as it is, so it must not be able to change that.
+priv fn checked_token(t: str) -> str fails { Error } {
+    let is_plain = !t.is_empty() && t.len() <= 200 && (std.bytes.of_str(t).all { b => (b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 })
+    if !is_plain { fail Error.BadReply("a place in a list that is not plain text") }
+    t.clone()
+}
+
+/// Whether the reply was longer than `http.Client` takes.
+priv fn is_too_long(error: Error) -> bool { error is .Http(.Response { kind: .BodyTooLarge { .. }, .. }) }
