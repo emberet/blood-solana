@@ -340,7 +340,7 @@ The tests also compare built messages, lookup tables, derived addresses, token a
 - New: the [wallet report](#make-a-wallet-report), `Endpoint.holdings_of`, `HistoryOptions.quick`, `Error.is_missing_method` and `Message.build_v1_up_to`.
 - **`Endpoint` and Yellowstone's `Filters` now ask for `.Finalized` by default**, and not `.Confirmed`. Calls that cannot use `.Processed` ask for `.Finalized` too. To keep the old way, set `commitment: .Confirmed`.
 - `HistoryOptions` has a new field, `quick`. Code that names every field needs it.
-- A server that does not have a method gives an error that names it, with the same code as before, -32601. A wallet history then stops at once and does not try again.
+- A server that does not have a method gives an error that names it, with the code -32601. That includes one that Solana's public server has shut off, which it says with HTTP 429. A wallet history then stops at once and does not try again.
 - Needs Blood 0.0.26.
 - Histories saved by 0.4.0 still open. One that was read with `quick` does not open in 0.4.0.
 

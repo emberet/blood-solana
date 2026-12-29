@@ -162,6 +162,8 @@ priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { 
     let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body)) catch {
         error => fail Error.Http { error }
     }
+    // Solana's public server shuts a method off by allowing no requests for it at all
+    if reply.status == 429 && reply.headers.get("x-ratelimit-method-limit") is .Some(most) && most == "0" { fail missing_method(method) }
     // Solana answers refusals with 200, but some providers use 4xx with the same JSON inside
     if !reply.is_ok() || reply.body.len() <= REFUSAL_BYTES {
         if refusal(reply.body) is .Some(r) { fail if r.is_missing_method() { missing_method(method) } else { r } }

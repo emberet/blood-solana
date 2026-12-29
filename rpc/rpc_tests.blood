@@ -197,3 +197,18 @@ test "rpc: other refusals keep the server's words" {
         assert !e.is_missing_method() && e is .Refused { code: -32602, message } && message == "Invalid params"
     }
 }
+
+test "rpc: a method that the server has shut off counts as missing, and being asked to slow down does not" {
+    for (limit, is_missing) in [("0", true), ("150", false)] {
+        provide { http.Client.Stub(.empty()) } {
+            // as Solana's public server answers, on 29 December 2026
+            let headers = http.ClientHeaders.new()
+            headers.set("retry-after", "10")?
+            headers.set("x-ratelimit-method-limit", limit)?
+            let body = std.bytes.of_str(r#" {"jsonrpc":"2.0","error":{"code": 429,"message":"Too many requests for a specific RPC call"}, "id": 1 } "#)
+            http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(.Post), matcher: .Any, reply: .Ok { status: 429, headers, body } })
+            let got = (try Endpoint.new(MAINNET).holdings(solana.ids.USDC)).err()
+            assert if is_missing { names(got, "getTokenAccountsByOwner") } else { got is .Some(.Refused { code: 429, .. }) }
+        }
+    }
+}
