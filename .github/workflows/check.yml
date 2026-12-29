@@ -1,0 +1,57 @@
+# Runs the checks and tests. It can only read this repository, uses no keys, and never pushes.
+name: check
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # every day, against the newest Blood
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pinned:
+    name: the Blood this repository names
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Blood's own action, as it was in v0.0.26. It installs what workspace.blood names.
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      - run: blood check
+      - run: blood test
+
+  newest:
+    name: the newest Blood
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the newest release
+        id: blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      # with a version given, it is used whatever workspace.blood names
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          version: ${{ steps.blood.outputs.version }}
+      # Blood's own packages of that version. This changes package.lock only here.
+      - run: blood pkg update
+      - run: blood check
+      - run: blood test
