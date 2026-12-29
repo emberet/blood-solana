@@ -167,7 +167,7 @@ test "receipt: it asks for the transaction, and null means the server does not h
         let id = solana.Signature { bytes: [7; 64] }
         let e = Endpoint { commitment: .Processed, ..Endpoint.new(MAINNET) }
         assert e.receipt(id)?.is_none() && e.trades(id)?.is_none()
-        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$id\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"confirmed\"}]}"
+        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$id\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"finalized\"}]}"
     }
 }
 

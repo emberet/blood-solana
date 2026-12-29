@@ -31,7 +31,7 @@ test "simulate: it asks for no signature check and a fresh blockhash" {
     provide { http.Client.Stub(.empty()) } {
         asked(200, WORKS)
         let _ = Endpoint.new(MAINNET).simulate(t)?
-        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"simulateTransaction\",\"params\":[\"${t.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"confirmed\"}]}"
+        assert last_body() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"simulateTransaction\",\"params\":[\"${t.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"finalized\"}]}"
     }
 }
 

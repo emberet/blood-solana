@@ -33,8 +33,8 @@ pub fn read_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error } {
     }
 }
 
-/// Solana keeps no history for `.Processed`, so those calls ask for `.Confirmed` instead.
-priv fn settled_name(c: Commitment) -> str { if c is .Processed { "confirmed" } else { commitment_name(c) } }
+/// Solana keeps no history for `.Processed`, so those calls ask for `.Finalized` instead.
+priv fn settled_name(c: Commitment) -> str { if c is .Processed { "finalized" } else { commitment_name(c) } }
 
 priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.json.Bad } {
     let result = result_of(reply)?

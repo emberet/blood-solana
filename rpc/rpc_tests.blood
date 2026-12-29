@@ -21,7 +21,15 @@ test "rpc: balance asks the right question and reads the answer" {
     provide { http.Client.Stub(.empty()) } {
         asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":486278017},"value":564857690633},"id":1}"#)
         assert Endpoint.new(MAINNET).balance(solana.ids.USDC)? == 564_857_690_633
-        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",{"commitment":"confirmed"}]}"#
+        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",{"commitment":"finalized"}]}"#
+    }
+}
+
+test "rpc: a caller who asks for confirmed answers still gets them" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":[],"id":1}"#)
+        let _ = Endpoint { commitment: .Confirmed, ..Endpoint.new(MAINNET) }.signatures_for(solana.ids.PUMP_FUN, 2)?
+        assert last_body().contains(r#""limit":2,"commitment":"confirmed""#)
     }
 }
 
@@ -72,7 +80,7 @@ test "rpc: recent signatures, one failed" {
         assert got.len() == 2
         assert !got[0].failed && got[0].block_time == .Some(1_798_305_604)
         assert got[1].failed && got[1].block_time.is_none()
-        assert last_body().contains(r#""limit":2,"commitment":"confirmed""#)
+        assert last_body().contains(r#""limit":2,"commitment":"finalized""#)
     }
 }
 

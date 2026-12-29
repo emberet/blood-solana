@@ -80,7 +80,7 @@ test "stream: a real change to an account" {
         let .Account(a) = got.what else { fail NotFound {} }
         assert a.lamports == 1_169_280 && a.data.len() == 40 && !a.executable
         assert "${a.owner}" == "Sysvar1111111111111111111111111111111111111"
-        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"accountSubscribe","params":["SysvarC1ock11111111111111111111111111111111",{"encoding":"base64","commitment":"confirmed"}]}"#]
+        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"accountSubscribe","params":["SysvarC1ock11111111111111111111111111111111",{"encoding":"base64","commitment":"finalized"}]}"#]
     }
 }
 
@@ -101,7 +101,7 @@ test "stream: a real pump.fun sale" {
         assert "${trades[0].user}" == "H9kuqGKNYgPFYCA17uUTkaqXGum7MK8y1GwbS7cxsjDg"
         assert !trades[0].is_buy && trades[0].timestamp == 1_798_313_431
         assert trades[0].lamports == 199_926_144 && trades[0].tokens == 7_103_353_569_960
-        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"logsSubscribe","params":[{"mentions":["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"]},{"commitment":"confirmed"}]}"#]
+        assert asked_for() == [r#"{"jsonrpc":"2.0","id":1,"method":"logsSubscribe","params":[{"mentions":["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"]},{"commitment":"finalized"}]}"#]
     }
 }
 

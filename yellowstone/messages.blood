@@ -44,7 +44,7 @@ pub struct Filters {
     /// Whether to tell each slot that reached the commitment.
     pub slots: bool = false
     /// How settled things must be before they are told.
-    pub commitment: solana.rpc.Commitment = .Confirmed
+    pub commitment: solana.rpc.Commitment = .Finalized
 }
 
 /// The most filters of one kind, which is far more than servers allow.

@@ -86,7 +86,7 @@ test "healing: what was missed is fetched in order, and nothing comes twice" {
         // it looked from before the first event, because the newest ones may be told out of order
         let asked = all_asked()
         assert asked.len() == 4
-        assert asked[1] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignaturesForAddress\",\"params\":[\"$ADDRESS\",{\"until\":\"${sig(1)}\",\"limit\":1000,\"commitment\":\"confirmed\"}]}"
+        assert asked[1] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignaturesForAddress\",\"params\":[\"$ADDRESS\",{\"until\":\"${sig(1)}\",\"limit\":1000,\"commitment\":\"finalized\"}]}"
     }
 }
 

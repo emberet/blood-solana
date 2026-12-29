@@ -12,7 +12,8 @@ pub struct Instruction { pub program: Pubkey, pub accounts: Vec<AccountMeta>, pu
 @derive(Copy, Eq)
 pub enum BuildError {
     NoInstructions
-    /// More than 256 different accounts or 127 signers. For v1, more than 64 or 12.
+    /// More than 256 different accounts or 127 signers. For v1, more than 64 (or what was given to
+    /// `Message.build_v1_up_to`) or 12.
     TooManyAccounts
     /// v1 allows 64.
     TooManyInstructions
@@ -191,17 +192,30 @@ pub fn Message.build_legacy(payer: Pubkey, instructions: [Instruction], recent_b
     number_accounts(payer, instructions, recent_blockhash, .Legacy, MAX_TRANSACTION_BYTES, [])?
 }
 
+/// How many different accounts a v1 message may have on mainnet today, programs included.
+pub const V1_ACCOUNTS: u64 = 64
+
+/// How many it may have once Solana turns on SIMD-0596, which was not on yet on 29 December 2026.
+pub const V1_ACCOUNTS_SIMD_0596: u64 = 96
+
 /// A v1 message, which may be up to 4,096 bytes. Compute budget instructions do nothing in v1.
 /// The fee and limits are in `config`, and both limits must be set, because a missing one means
-/// 0 and the transaction would fail.
+/// 0 and the transaction would fail. It may have up to 64 accounts.
 pub fn Message.build_v1(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey, config: Config) -> Message fails { BuildError } {
+    Message.build_v1_up_to(payer, instructions, recent_blockhash, config, V1_ACCOUNTS)?
+}
+
+/// `Message.build_v1` with up to `most_accounts` accounts, for a network that takes more than 64:
+/// give `V1_ACCOUNTS_SIMD_0596` where SIMD-0596 is on. Elsewhere such a transaction is refused.
+/// Over 96 counts as 96.
+pub fn Message.build_v1_up_to(payer: Pubkey, instructions: [Instruction], recent_blockhash: Pubkey, config: Config, most_accounts: u64) -> Message fails { BuildError } {
     if config.compute_unit_limit.is_none() || config.loaded_accounts_bytes.is_none() { fail .MissingLimit }
     if config.heap_bytes is .Some(h) {
         if h % 1024 != 0 || h < 32_768 || h > 262_144 { fail .BadHeapSize }
     }
     if instructions.len() > 64 { fail .TooManyInstructions }
     let m = number_accounts(payer, instructions, recent_blockhash, .V1, MAX_V1_TRANSACTION_BYTES, [])?
-    if m.keys.len() > 64 { fail .TooManyAccounts }
+    if m.keys.len() > std.num.min(most_accounts, V1_ACCOUNTS_SIMD_0596) { fail .TooManyAccounts }
     if m.header.required_signatures > 12 { fail .TooManyAccounts }
     m.config = config
     m

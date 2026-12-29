@@ -76,6 +76,6 @@ test "rpc: the epoch" {
     provide { http.Client.Stub(.empty()) } {
         asked(200, r#"{"jsonrpc":"2.0","result":{"absoluteSlot":486629422,"blockHeight":464000000,"epoch":1126,"slotIndex":197422,"slotsInEpoch":432000,"transactionCount":1},"id":1}"#)
         assert Endpoint.new(MAINNET).epoch()? == 1126
-        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getEpochInfo","params":[{"commitment":"confirmed"}]}"#
+        assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getEpochInfo","params":[{"commitment":"finalized"}]}"#
     }
 }

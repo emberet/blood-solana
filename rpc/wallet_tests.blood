@@ -49,7 +49,7 @@ test "wallet: it asks both token programs, and for each mint once" {
             let _ = Endpoint.new(MAINNET).holdings(solana.Pubkey.parse(WALLET)?)?
             let asked = all_asked()
             assert asked.len() == 3
-            assert asked[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTokenAccountsByOwner\",\"params\":[\"$WALLET\",{\"programId\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":166},\"commitment\":\"confirmed\"}]}"
+            assert asked[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTokenAccountsByOwner\",\"params\":[\"$WALLET\",{\"programId\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\"},{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":166},\"commitment\":\"finalized\"}]}"
             assert asked[1].contains("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
             assert asked[2].contains("getMultipleAccounts")
         }
