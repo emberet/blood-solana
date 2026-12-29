@@ -14,3 +14,5 @@ tools/token2022/target/
 # answers from Helius, which tools/trade_indexer.py saves
 testdata/trades/helius.json
 tools/yellowstone/target/
+# a Helius key for live checks, which stays on this computer
+.helius-key
