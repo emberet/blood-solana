@@ -410,3 +410,66 @@ test "receipt: a transaction of a later version says so" {
     assert (try read_receipt(std.bytes.of_str(of_version(0x82)))) is .Err(e) && "$e" == "unexpected reply: this library cannot read transactions of version 2" && is_other_version(e)
     assert (try read_receipt(std.bytes.of_str(of_version(0x81)))) is .Err(e) && "$e" == "unexpected reply: a transaction this library cannot read" && !is_other_version(e)
 }
+
+/// A server with one transaction, for which it always sends the same reply.
+priv layer OneReply(reply: str): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text: str = match req.body {
+            .Json(data) => data.clone()
+            _ => ""
+        }
+        let answer = if text.contains("getTokenAccountsByOwner") {
+            r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[]}}"#
+        } else if text.contains("getSignaturesForAddress") {
+            if text.contains("\"before\"") { r#"{"jsonrpc":"2.0","id":1,"result":[]}"# } else { "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"signature\":\"$OLD_SWAP\",\"slot\":100000003,\"err\":null,\"blockTime\":1633504706}]}" }
+        } else { reply.clone() }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, answer)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv const OLD_SWAP: str = "4mchG4hZ43ZX1FrEqywFzNRbirqPnHaHGygjzPqV5XjkapL7Y1XKVEas8t6yvqg77VtM85sfbJogYeVgTV8is3zS"
+
+/// Reads the history of the wallet that made that swap, and says how often it asked for the transaction.
+priv fn old_history() -> (WalletHistory, u64) needs { http.Client, http.ClientStubCtrl, std.sys.Clock } fails { Error, solana.base58.Error } {
+    let h = WalletHistory.new(solana.Pubkey.parse("7znLGd8GEnj9xDzZAXvvg8AgMDxTWRYuWkskSGQZM1Du")?)
+    h.read(Endpoint.new("http://localhost"), HistoryOptions {})?
+    let asks: u64 = 0
+    for r in http.ClientStubCtrl.requests() { if r.body is .Json(text) && text.contains("\"getTransaction\"") { asks += 1 } }
+    (h, asks)
+}
+
+test "history: an old trade is in it, and one that cannot be read is in its list of those" {
+    provide { std.sys.Host } {
+        let reply = replies("old_trades.jsonl")?[0]
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), OneReply(reply.clone()) } {
+            let (h, asks) = old_history()?
+            assert asks == 1 && h.progress().is_complete && h.unread().is_empty()
+            assert h.trades().len() == 1 && h.trades()[0].amount_in == 588_655_803
+        }
+        let cut = std.text.replace(reply, "\"Program log: Instruction: CloseAccount\"", "\"Log truncated\"")
+        assert cut != reply
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), OneReply(cut.clone()) } {
+            let (h, asks) = old_history()?
+            assert asks == 1 && h.progress().is_complete && h.trades().is_empty()
+            let unread = h.unread()
+            assert unread.len() == 1 && unread[0] is .Transaction { signature, slot, why, .. } && "$signature" == OLD_SWAP && slot == 100_000_003 && why == UNCLEAR_TRADES
+            // it stays so in a saved history
+            assert WalletHistory.load(h.save())?.unread() == unread
+        }
+    }
+}
+
+test "history: a transaction of a later version is asked for once" {
+    // as the bytes have it, and as servers refuse it
+    let refusal = r#"{"jsonrpc":"2.0","error":{"code":-32015,"message":"Transaction version (2) is not supported by the requesting client."},"id":1}"#
+    for reply in [of_version(0x82), refusal] {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), OneReply(reply.clone()) } {
+            let (h, asks) = old_history()?
+            assert asks == 1 && h.progress().is_complete
+            assert h.unread().len() == 1 && h.unread()[0] is .Transaction { why, .. } && why.contains("version")
+        }
+    }
+}

@@ -296,6 +296,10 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
             continue
         }
         for a in x.receipt.accounts_of(h.wallet) { h.add_list(a) }
+        if !x.receipt.can_read_trades() {
+            h.entries[k].reading = .Unread { why: UNCLEAR_TRADES }
+            continue
+        }
         h.activities.push(x.receipt.activity(h.wallet, h.entries[k].info.block_time))
         h.entries[k].reading = .Read { at: h.activities.len() - 1 }
     }
@@ -431,6 +435,7 @@ priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: His
             .Ok(.Some(r)) => {
                 h.answered()
                 for a in r.accounts_of(h.wallet) { h.add_list(a) }
+                if !r.can_read_trades() { break .Unread { why: UNCLEAR_TRADES } }
                 h.activities.push(r.activity(h.wallet, h.entries[k].info.block_time))
                 break .Read { at: h.activities.len() - 1 }
             }
@@ -443,6 +448,7 @@ priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: His
                 std.sys.Clock.sleep(std.time.nanos(options.first_wait_ms.saturating_mul(1_000_000)))
             }
             .Err(fault) => {
+                if is_other_version(fault.error) { break .Unread { why: "${fault.error}" } }
                 // what is wrong with this one transaction must not hold up the others
                 let trouble = trouble_of(fault)
                 if trouble is .Unclear { denials += 1 }
