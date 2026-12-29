@@ -140,7 +140,7 @@ blood run examples.history.main -- WALLET trades.csv progress.txt
 ```
 
 - **It takes time.** Each transaction is one request, and Solana's free server answers about one a second. It waits when the server says there are too many. A provider's server is faster: put its address in `SOLANA_RPC_URL`.
-- **It is quicker on Helius:** with `HistoryOptions { quick: true }`, or `--quick` for the example, it first gets up to 1,000 transactions at a time with Helius's own `getTransactionsForAddress`. That costs [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress). Then it lists everything as it does without this and reads what is missing, such as token accounts before December 2022, so the result is the same. Other servers do not have it.
+- **It is quicker on Helius:** with `HistoryOptions { quick: true }`, or `--quick` for the example, it first gets up to 1,000 transactions at a time with Helius's own `getTransactionsForAddress`. That costs [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress). Then it lists everything as it does without this and reads what is missing, such as token accounts before December 2022, so the result is the same. A wallet with many token accounts gains less, because each still takes a request: one with 394 transactions and about 300 accounts took two minutes. Other servers do not have it.
 - **It needs `getTokenAccountsByOwner`**, as [above](#list-a-wallet). On a server without it, it fails at once and never counts as complete.
 - **`unread` tells what is missing:** transactions that the server does not have, stretches where a token account changed in between, and exchanges by means that this library does not read.
 - **Trades that an app makes from its own account** count as the wallet's if one instruction shows what the wallet gave and got. Otherwise they are in `unread`.
@@ -313,7 +313,7 @@ These were measured for 0.5.0 with Blood 0.0.26. **Reading base58 depends on the
 - **Wallet history:** three wallets of 29, 321 and 2,847 transactions, with 824 trades, by [`tools/history_check.py`](tools/history_check.py). It follows each of their 138 token accounts from nothing through every change. 137 end at what the chain says they hold, and one had moved since. `unread` names 3 transactions: two go through venues that are not here, and one pays a taxed token twice into one account.
 - **Profit:** the same as a second program, [`tools/profit_check.py`](tools/profit_check.py), on those wallets and on 3,000 made-up histories.
 - **New coins:** in two runs of 4 minutes on mainnet, through 13 forced drops, 393 launches and 2 moves came, which is all that the chain has, each once. The ones that did not come live were fetched.
-- **Yellowstone:** 183 trades in 144 mainnet transactions, sent by a server that uses the project's own messages, came once each and in order through 6 forced drops, and with a server that failed when asked to go on. Where the server could not go on, every trade that was lost was in a `Gap`: [`tools/yellowstone_check.py`](tools/yellowstone_check.py). It has not run against a provider's server with a token.
+- **Yellowstone:** 183 trades in 144 mainnet transactions, sent by a server that uses the project's own messages, came once each and in order through 6 forced drops, and with a server that failed when asked to go on. Where the server could not go on, every trade that was lost was in a `Gap`: [`tools/yellowstone_check.py`](tools/yellowstone_check.py).
 - **Token-2022:** 401 mainnet mints and 120 made-up mints and accounts read the same as Token-2022's own Rust code, and 564 fees come to the same.
 - **Healing streams:** 2,000 pretend chains with random drops, refusals, failed requests and news left out. Every transaction came exactly once.
 
@@ -325,7 +325,8 @@ The tests also compare built messages, lookup tables, derived addresses, token a
 - 1,325 trades in 1,415 new mainnet transactions, every venue included, went through `tools/trade_check.py`, and it found no wrong trade. For one transaction it could not prove the balances, because a token's tax was collected and the account closed in the same transaction.
 - v1 messages with 64, 65 and 96 accounts are built as solders does, and ones with 128 accounts or over 4,096 bytes are read as it writes them.
 - **The report:** every number is the same as in a second program, [`tools/report_check.py`](tools/report_check.py), for 500 made-up histories and for two real wallets with 27 and 390 transactions. All 303 token accounts of those two end at what the chain says they hold.
-- **The quick history gives the same as the other way** on a pretend server that fails, leaves things out and sends too much. **It has not run against Helius.**
+- **The quick history gives the same as the other way** on a pretend server that fails, leaves things out and sends too much. **Against Helius** it was used on two real wallets with 32 and 394 transactions: every transaction, trade and profit was the same as when read the other way from Solana's own server.
+- **Yellowstone on Helius's devnet server:** an account that changes in every slot was followed for 106 slots in a row, with none missed or repeated, and a wrong token was refused with a clear error. No trades came there, and it was not tried on mainnet or through a drop on a provider's server.
 
 ## Not here yet
 
