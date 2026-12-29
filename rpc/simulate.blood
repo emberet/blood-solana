@@ -171,8 +171,8 @@ pub struct PriorityFees {
     pub middle: u64
     /// Nine in ten did.
     pub high: u64
-    /// How many blocks these come from, usually 150, which is about a minute. With 0 the server knew
-    /// of none, and the fees mean nothing.
+    /// How many blocks these come from, usually 150, which was about 30 seconds in December 2026. With 0
+    /// the server knew of none, and the fees mean nothing.
     pub blocks: u64
 }
 

@@ -427,7 +427,8 @@ priv fn read_accounts(body: [u8]) -> Vec<Option<Account>> fails { Error, std.jso
     out
 }
 
-/// A recent blockhash for a new transaction. It lasts about a minute.
+/// A recent blockhash for a new transaction. It lasts 150 blocks, which was about 30 seconds in December
+/// 2026, so get it just before signing. Some of that is over already with `.Finalized`.
 pub fn Endpoint.latest_blockhash(e: Endpoint) -> Blockhash needs { http.Client } fails { Error } {
     let body = e.send("getLatestBlockhash", "[{\"commitment\":\"${e.commitment.name()}\"}]")?
     read_blockhash(body) catch {
