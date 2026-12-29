@@ -134,6 +134,34 @@ test "yellowstone: a slot that cannot be is refused, and does not make everythin
     }
 }
 
+test "yellowstone: a first slot that is wrong does not stop everything after it" {
+    provide { std.sys.Host } {
+        for wrong in [std.u64.MAX, 9_000_000_000_000_000_000, 5] {
+            let g = quiet_stream(true)
+            defer g.close()
+            assert told(mut g, [slot_message(wrong)])? == "s$wrong"
+            assert (try told(mut g, [slot_message(20_000_101)])) is .Err(.BadReply(_))
+            // two that fit each other are right, in either order, and the one that was refused is in the gap
+            assert told(mut g, [slot_message(20_000_100), slot_message(20_000_102)])? == "gap 20000100-20000101 s20000100 s20000102"
+            assert g.newest == 20_000_102 && g.start == 20_000_100
+            // and it goes on from there after a drop, with memory that is let go of as before
+            for n in 20_000_103u64..20_000_403 { let _ = told(mut g, [slot_message(n)])? }
+            assert g.given.len() < 100 && g.given_order.len() == g.given.len()
+            go_down(mut g)
+            assert behind(g) == 20_000_370
+            came_back(mut g, .Some(20_000_370))
+            assert told(mut g, [slot_message(20_000_370), slot_message(20_000_403)])? == "s20000403"
+        }
+        // a right one in between means that the odd ones were wrong
+        let g = quiet_stream(true)
+        defer g.close()
+        let _ = told(mut g, [slot_message(1_000)])?
+        assert (try told(mut g, [slot_message(20_000_000)])) is .Err(_)
+        assert told(mut g, [slot_message(1_001)])? == "s1001"
+        assert (try told(mut g, [slot_message(20_000_001)])) is .Err(_) && g.newest == 1_001
+    }
+}
+
 test "yellowstone: old things are forgotten, so memory does not grow" {
     provide { std.sys.Host } {
         let g = quiet_stream(false)

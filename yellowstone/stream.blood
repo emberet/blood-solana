@@ -68,6 +68,8 @@ pub struct GrpcStream {
     /// The first slot that was heard of, and the newest.
     priv start: u64
     priv newest: u64
+    /// The last slot that was refused for being too far from that one, or 0.
+    priv odd_slot: u64
     priv resume: Resume
     /// How many times in a row the server refused, and whether it was ever because of the slot.
     priv refusals: u64
@@ -151,7 +153,7 @@ priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) 
         server: GrpcServer { url: server.url.clone(), token: server.token.clone() }
         filters: Filters { transactions: filters.transactions.clone(), accounts: filters.accounts.clone(), slots: filters.slots, commitment: filters.commitment }
         options: GrpcOptions { ..options }
-        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, refusals: 0, is_slot_refused: false, untold: 0, margin: FIRST_MARGIN, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
+        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, odd_slot: 0, resume: .Behind, refusals: 0, is_slot_refused: false, untold: 0, margin: FIRST_MARGIN, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
         line_newest: 0, moved_at: 0, token_accounts: .None, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
     }
 }
@@ -391,6 +393,21 @@ priv fn first_number(data: [u8]) -> Option<u64> {
 
 // ---- what comes ----
 
+priv fn is_far(slot: u64, from: u64) -> bool { slot > from.saturating_add(MOST_APART) || slot.saturating_add(MOST_APART) < from }
+
+/// Forgets everything that rests on a slot that was wrong. What was refused from `first` on is gone, so the
+/// next thing tells a gap.
+priv fn start_over(mut g: GrpcStream, first: u64) {
+    g.start = first
+    g.newest = 0
+    g.line_newest = 0
+    g.floor = 0
+    g.unsure_from = .Some(first)
+    g.starts_by = .None
+    g.given = .new()
+    g.given_order = std.VecDeque.new()
+}
+
 /// The event in a message, unless there is none or it was given before.
 priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs { Wires } fails { YellowstoneError } {
     let update = read_update(bytes, g.options.most_message_bytes) catch { BadMessage { detail } => fail YellowstoneError.BadReply { detail } }
@@ -407,9 +424,17 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
         .Other => return .None
     }
     // a wrong number would make everything after it look old
-    if g.newest > 0 && (slot > g.newest.saturating_add(MOST_APART) || slot.saturating_add(MOST_APART) < g.newest) {
-        fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot ${g.newest}" }
+    let last = slot
+    if g.newest > 0 && is_far(slot, g.newest) {
+        if g.odd_slot == 0 || is_far(slot, g.odd_slot) {
+            g.odd_slot = slot
+            fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot ${g.newest}" }
+        }
+        // the number before was the wrong one, because two in a row fit each other
+        last = std.num.max(slot, g.odd_slot)
+        start_over(mut g, std.num.min(slot, g.odd_slot))
     }
+    g.odd_slot = 0
     // old ones tell it too: a server that starts from far back is on its way
     if slot > g.line_newest {
         g.line_newest = slot
@@ -421,7 +446,7 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
     if g.unsure_from is .Some(first) {
         // one that started where it was asked to begins with a slot that is known
         let is_whole = if g.starts_by is .Some(by) { slot <= by } else { false }
-        if !is_whole { gap = .Some(.Gap { first: std.num.min(first, slot), last: slot }) }
+        if !is_whole { gap = .Some(.Gap { first: std.num.min(first, slot), last }) }
     }
     g.unsure_from = .None
     g.note(slot)
