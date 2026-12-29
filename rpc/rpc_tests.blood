@@ -164,3 +164,36 @@ test "rpc: an error never tells the server's address, which can hold a key" {
     }
     assert "${Error.Http(http.ClientError.Request { method: .Post, url: url.clone(), kind: .Connect { detail: "refused" } })}" == "cannot connect to the server: refused"
 }
+
+priv const NO_SUCH: str = r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#
+
+/// Whether this is the error for a server without `method`, and says so.
+priv fn names(error: Option<Error>, method: str) -> bool {
+    let .Some(e) = error else { return false }
+    e.is_missing_method() && "$e".contains("this server does not have $method.") && !"$e".contains("solana.com")
+}
+
+test "rpc: a method that the server does not have is named, with 200 and with 4xx" {
+    let id = solana.Signature { bytes: [7; 64] }
+    for status in [200u16, 404] {
+        provide { http.Client.Stub(.empty()) } {
+            asked(status, NO_SUCH)
+            let e = Endpoint.new(MAINNET)
+            assert names((try e.holdings(solana.ids.USDC)).err(), "getTokenAccountsByOwner")
+            assert names((try e.account(solana.ids.USDC)).err(), "getAccountInfo")
+            assert names((try e.transaction(id)).err(), "getTransaction")
+            assert names((try e.receipt(id)).err(), "getTransaction")
+            assert names((try e.trades(id)).err(), "getTransaction")
+            assert names((try e.signatures_for(solana.ids.USDC, 5)).err(), "getSignaturesForAddress")
+            assert names((try e.holdings_of(solana.ids.USDC, [solana.ids.USDC])).err(), "getMultipleAccounts")
+        }
+    }
+}
+
+test "rpc: other refusals keep the server's words" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params"},"id":1}"#)
+        let .Err(e) = try Endpoint.new(MAINNET).holdings(solana.ids.USDC) else { fail NotFound {} }
+        assert !e.is_missing_method() && e is .Refused { code: -32602, message } && message == "Invalid params"
+    }
+}

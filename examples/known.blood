@@ -1,0 +1,42 @@
+/// Prints how much a wallet holds of the tokens you name. It only reads, and works on servers that no
+/// longer list a wallet's token accounts.
+///
+///     blood run examples.known.main -- WALLET MINT [MINT ...]
+///
+/// It looks only at the wallet's standard token accounts. To use a provider, put its address in
+/// SOLANA_RPC_URL. It is not printed, because it can hold a key.
+namespace examples.known
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: known WALLET MINT [MINT ...]")
+        return 2
+    }
+    let keys: Vec<solana.Pubkey> = []
+    for a in args {
+        keys.push(solana.Pubkey.parse(a) catch {
+            _ => {
+                std.sys.Stdio.eprintln("$a: not an address")
+                return 2
+            }
+        })
+    }
+    let found = provide { solana.rpc.Host } {
+        let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+        try solana.rpc.Endpoint.new(url).holdings_of(keys[0], keys[1..])
+    }
+    match found {
+        .Ok(holdings) => {
+            for h in holdings {
+                let note = if h.frozen { " (frozen)" } else { "" }
+                std.sys.Stdio.write_out("${examples.wallet.amount(h.amount, h.decimals)} of ${h.mint}$note\n") catch { std.sys.IoError { .. } => return 1 }
+            }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}

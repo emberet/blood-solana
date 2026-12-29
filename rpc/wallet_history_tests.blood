@@ -28,7 +28,12 @@ priv struct Faults {
     no_blocks: bool = false
     /// It never answers anything but 429.
     is_closed: bool = false
+    /// It does not have this method.
+    lacks: Method = .None
 }
+
+@derive(Copy, Eq)
+priv enum Method { None, Accounts, Signatures, Transaction, Block }
 
 priv struct ChainState { chain: Vec<FakeTx>, open: Vec<u64>, landed: u64, faults: Faults, rng: std.rand.Rng, asked: u64 }
 
@@ -75,6 +80,14 @@ priv fn result_text(value: str) -> (u16, str) { (200, "{\"jsonrpc\":\"2.0\",\"id
 priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
     s.asked += 1
     if s.faults.is_closed { return (429, "") }
+    let lacked = match s.faults.lacks {
+        .None => ""
+        .Accounts => "getTokenAccountsByOwner"
+        .Signatures => "getSignaturesForAddress"
+        .Transaction => "getTransaction"
+        .Block => "getBlock"
+    }
+    if method == lacked { return (200, r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#) }
     if s.faults.one_in > 0 && s.rng.below(s.faults.one_in) == 0 {
         match s.rng.below(4) {
             0 => return (429, "")
@@ -444,5 +457,43 @@ test "activity: a real route by an app is the wallet's, from the SOL it gave to 
         assert a.trades[0].fees.any { f => f == solana.TradeFee { kind: .Platform, mint: solana.ids.WRAPPED_SOL, amount: 240_000 } }
         // all that is left is SOL for deposits and tips
         for m in a.other_moves() { assert m.mint == solana.ids.WRAPPED_SOL && !m.came && m.amount < SMALL_SOL }
+    }
+}
+
+test "history: a server without a method that it needs ends the call at once, and it never looks complete" {
+    for (lacks, name) in [(Method.Accounts, "getTokenAccountsByOwner"), (Method.Signatures, "getSignaturesForAddress"), (Method.Transaction, "getTransaction")] {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+            FakeChain.start(short_chain(), [1], 1)
+            FakeChain.set(Faults { lacks })
+            let h = WalletHistory.new(who(0))
+            let start = std.sys.Clock.now()
+            let .Err(e) = try h.read(HERE, HistoryOptions {}) else { fail NotFound {} }
+            assert e.is_missing_method() && "$e".contains(name)
+            // it did not wait and try again
+            assert std.sys.Clock.now() - start < 1_000_000_000
+            assert !h.progress().is_complete && h.activity().is_empty()
+            // nor when it is saved and loaded
+            h = WalletHistory.load(h.save())?
+            assert !h.progress().is_complete
+            // another server goes on with it
+            FakeChain.set(Faults {})
+            h.read(HERE, HistoryOptions {})?
+            assert h.progress().is_complete && found(h) == "1 2 3 " && h.unread().is_empty()
+        }
+    }
+}
+
+test "history: without blocks, what it cannot order is told" {
+    let chain: Vec<FakeTx> = [
+        FakeTx { n: 1, slot: 100, mentions: [0, 1, 2], changes: [(1, 0, 5), (2, 0, 5)], failed: false }
+        FakeTx { n: 2, slot: 101, mentions: [2], changes: [(2, 5, 6)], failed: false }
+        FakeTx { n: 3, slot: 101, mentions: [1], changes: [(1, 5, 7)], failed: false }
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(chain, [1, 2], 1)
+        FakeChain.set(Faults { lacks: .Block })
+        let h = WalletHistory.new(who(0))
+        h.read(HERE, HistoryOptions {})?
+        assert h.unread() == [Unread.Order { slot: 101 }]
     }
 }

@@ -142,6 +142,66 @@ test "wallet: more than 100 tokens are asked for in parts" {
     }
 }
 
+/// An account as `getMultipleAccounts` gives it.
+priv fn bare(listed_account: str) -> str {
+    let from = (listed_account.find("\"account\":") ?? 0) + 10
+    "${listed_account[from..listed_account.len() - 1]}"
+}
+
+/// What `holdings_of` makes of these replies, and the bodies it sent.
+priv fn held_of_with(mints: [solana.Pubkey], replies: [str]) -> (Result<Vec<Holding>, Error>, Vec<str>) fails { solana.base58.Error } {
+    let wallet = solana.Pubkey.parse(WALLET)?
+    provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        for r in replies { Turns.add(r) }
+        let got = try Endpoint.new(MAINNET).holdings_of(wallet, mints)
+        (got, all_asked())
+    }
+}
+
+test "wallet: tokens that are known are looked up at their standard addresses, in both programs" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let (old, new) = (solana.ids.USDC, solana.ids.PUMP_FUN)
+        let mints = listing("${mint_account(6, solana.ids.TOKEN)},${mint_account(9, solana.ids.TOKEN_2022)}")
+        let accounts = listing("${bare(listed(old, me, 5, 1, solana.ids.TOKEN))},${bare(listed(new, me, 7, 2, solana.ids.TOKEN_2022))}")
+        // asked for twice, listed once
+        let (got, asked) = held_of_with([old, new, old], [mints, accounts])?
+        let .Ok(all) = got else { fail NotFound {} }
+        let (one, two) = (solana.associated_token_address(me, old, solana.ids.TOKEN)?, solana.associated_token_address(me, new, solana.ids.TOKEN_2022)?)
+        assert all == [
+            Holding { mint: old, amount: 5, decimals: 6, account: one, token_2022: false, frozen: false }
+            Holding { mint: new, amount: 7, decimals: 9, account: two, token_2022: true, frozen: true }
+        ]
+        assert asked.len() == 2 && asked[0].contains("[\"$old\",\"$new\"]") && asked[1].contains("[\"$one\",\"$two\"]")
+        assert !asked[0].contains("getTokenAccountsByOwner") && !asked[1].contains("getTokenAccountsByOwner")
+    }
+}
+
+test "wallet: a known token that the wallet does not have is left out, and a wrong answer is an error" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let token = solana.ids.TOKEN
+        let mint = listing(mint_account(6, token))
+        // no account, an empty one, one that was given away, and SOL without a token account
+        let system = "{\"lamports\":1,\"data\":[\"\",\"base64\"],\"owner\":\"${solana.ids.SYSTEM}\",\"executable\":false}"
+        let empty = bare(listed(solana.ids.USDC, me, 0, 1, token))
+        let given = bare(listed(solana.ids.USDC, solana.ids.USDC, 5, 1, token))
+        let nothing: Vec<str> = ["null", empty, given, system]
+        for a in nothing {
+            assert held_of_with([solana.ids.USDC], [mint.clone(), listing(a)])?.0 is .Ok(list) && list.is_empty()
+        }
+        // another token's account, not a token account, too many, and something that is not a token
+        let other = bare(listed(solana.ids.WRAPPED_SOL, me, 5, 1, token))
+        let wrong: Vec<str> = [other, mint_account(6, token), "null,null", ""]
+        for a in wrong {
+            assert held_of_with([solana.ids.USDC], [mint.clone(), listing(a)])?.0 is .Err(.BadReply(_))
+        }
+        assert held_of_with([solana.ids.USDC], [listing("null")])?.0 is .Err(.BadReply(_))
+        let none: Vec<solana.Pubkey> = []
+        assert held_of_with(none, [])?.0 is .Ok(list) && list.is_empty()
+    }
+}
+
 test "wallet: damaged replies never crash it" (seed: u64) {
     provide { std.sys.Host } {
         let rng = std.rand.seeded(seed)

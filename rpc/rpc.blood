@@ -21,7 +21,8 @@ pub struct Endpoint { pub url: str, pub commitment: Commitment = .Finalized }
 pub enum Error {
     /// The request did not get a good HTTP answer. 429 means too many requests.
     Http { error: http.ClientError }
-    /// The server understood the request and refused it.
+    /// The server understood the request and refused it. The code is -32601 if it does not have what was
+    /// asked for at all: see `Error.is_missing_method`.
     Refused { code: i64, message: str }
     /// The reply was not what the RPC documentation describes.
     BadReply { detail: str }
@@ -31,11 +32,32 @@ impl std.Show for Error {
     fn show(x: Error, mut s: str) {
         match x {
             .Http(e) => s.push(without_address(e))
-            .Refused { code, message } => s.push("the server refused: $message ($code)")
+            .Refused { code, message } => if code == NO_METHOD { s.push(message) } else { s.push("the server refused: $message ($code)") }
             .BadReply(d) => s.push("unexpected reply: $d")
         }
     }
 }
+
+/// The code for a method that a server does not have.
+priv const NO_METHOD: i64 = -32601
+
+/// Whether the server does not have the method that this call needs, so that only another server helps.
+/// The error's text names the method. Solana's own server software drops `getTokenAccountsByOwner` in
+/// version 5.0, which `Endpoint.holdings` and `WalletHistory` need.
+pub fn Error.is_missing_method(e: Error) -> bool { e is .Refused { code, .. } && code == NO_METHOD }
+
+/// What to tell about a method that a server does not have.
+priv fn missing_method(method: str) -> Error {
+    let why = match method {
+        "getTokenAccountsByOwner" => "Solana's own server software has none since Agave 5.0. Use a provider that still has it, such as Helius, or Endpoint.holdings_of for tokens you know"
+        "getTransaction" | "getBlock" | "getSignaturesForAddress" | "getSignatureStatuses" => "Servers that keep no history leave it out. Use a provider that keeps it, such as Helius"
+        _ => "Use another server, such as a provider's"
+    }
+    Error.Refused { code: NO_METHOD, message: "this server does not have $method. $why" }
+}
+
+/// The longest reply that is looked through for that code. A refusal is short.
+priv const REFUSAL_BYTES: u64 = 4_096
 
 /// What went wrong with a request, without the server's address, because that can hold a key.
 /// `ClientError.describe` tells it.
@@ -139,7 +161,9 @@ priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { 
         error => fail Error.Http { error }
     }
     // Solana answers refusals with 200, but some providers use 4xx with the same JSON inside
-    if !reply.is_ok() && refusal(reply.body) is .Some(r) { fail r }
+    if !reply.is_ok() || reply.body.len() <= REFUSAL_BYTES {
+        if refusal(reply.body) is .Some(r) { fail if r.is_missing_method() { missing_method(method) } else { r } }
+    }
     let good = reply.filter_status_ok() catch { error => fail Error.Http { error } }
     good.body
 }

@@ -26,6 +26,9 @@ priv const MOST_ACCOUNTS: u64 = 100
 /// It takes two requests, and one more for each 100 different tokens, because an account does not
 /// say how many decimals its token has. It fails for a wallet with more than about 20,000 accounts,
 /// because the reply is then over the 8 MiB that `http.Client` takes.
+///
+/// The server must have `getTokenAccountsByOwner`, which Solana's own software drops in version 5.0. A
+/// server without it gives an error for which `Error.is_missing_method` is true. `holdings_of` works there.
 pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> needs { http.Client } fails { Error } {
     let out: Vec<Holding> = []
     for extended in [false, true] {
@@ -39,6 +42,54 @@ pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> nee
     }
     e.add_decimals(mut out)?
     out
+}
+
+/// How much a wallet holds of these tokens, in the same order, in its standard token accounts: the ones
+/// that wallets and apps make, whose address comes from the wallet and the token. Tokens it has none of
+/// are left out. It works on every server, with two requests for each 100 tokens.
+///
+/// It misses what the wallet keeps in any other token account, and tokens that are not in `mints`, so
+/// it does not show that a wallet holds nothing else. `Endpoint.holdings` finds all of them. It fails
+/// if one of `mints` is not a token.
+pub fn Endpoint.holdings_of(e: Endpoint, wallet: solana.Pubkey, mints: [solana.Pubkey]) -> Vec<Holding> needs { http.Client } fails { Error } {
+    let seen: Set<solana.Pubkey> = .new()
+    let wanted: Vec<solana.Pubkey> = []
+    for m in mints { if seen.insert(m) { wanted.push(m) } }
+    let out: Vec<Holding> = []
+    let from: u64 = 0
+    while from < wanted.len() {
+        let some: [solana.Pubkey] = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
+        // a token belongs to one of the two programs, and the account's address depends on which
+        let kinds = e.exactly(some)?
+        let known: Vec<(u8, bool)> = []
+        let addresses: Vec<solana.Pubkey> = []
+        for i in 0..some.len() {
+            let (decimals, extended) = read_decimals(some[i], kinds[i])?
+            known.push((decimals, extended))
+            addresses.push(solana.find_associated_token(wallet, some[i], token_program(extended)).address)
+        }
+        let accounts = e.exactly(addresses)?
+        for i in 0..some.len() {
+            let .Some(a) = accounts[i] else { continue }
+            let (decimals, extended) = known[i]
+            // anybody can send SOL to an address before there is a token account
+            if a.owner != token_program(extended) { continue }
+            let .Some(t) = solana.TokenAccount.parse(a.data) else { fail Error.BadReply("${addresses[i]} is not a token account") }
+            if t.mint != some[i] { fail Error.BadReply("${addresses[i]} is of another token") }
+            // the original program lets a wallet give such an account away
+            if t.owner != wallet || t.amount == 0 || t.state is .Uninitialized { continue }
+            out.push(Holding { mint: t.mint, amount: t.amount, decimals, account: addresses[i], token_2022: extended, frozen: t.state is .Frozen })
+        }
+        from += some.len()
+    }
+    out
+}
+
+/// `Endpoint.accounts`, with as many answers as questions.
+priv fn Endpoint.exactly(e: Endpoint, addresses: [solana.Pubkey]) -> Vec<Option<Account>> needs { http.Client } fails { Error } {
+    let accounts = e.accounts(addresses)?
+    if accounts.len() != addresses.len() { fail Error.BadReply("${accounts.len()} accounts for ${addresses.len()} addresses") }
+    accounts
 }
 
 priv fn token_program(extended: bool) -> solana.Pubkey { if extended { solana.ids.TOKEN_2022 } else { solana.ids.TOKEN } }
@@ -71,8 +122,7 @@ priv fn Endpoint.add_decimals(e: Endpoint, mut holdings: Vec<Holding>) needs { h
     let from: u64 = 0
     while from < wanted.len() {
         let some: [solana.Pubkey] = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
-        let accounts = e.accounts(some)?
-        if accounts.len() != some.len() { fail Error.BadReply("${accounts.len()} accounts for ${some.len()} addresses") }
+        let accounts = e.exactly(some)?
         for i in 0..some.len() { found.push(read_decimals(some[i], accounts[i])?) }
         from += some.len()
     }

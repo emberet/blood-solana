@@ -138,6 +138,9 @@ priv fn WalletHistory.is_complete(h: WalletHistory) -> bool {
 
 /// Reads until the history is complete. If it fails, for example because the server stays away,
 /// nothing is lost: call it again, or `save` the history and go on another day.
+///
+/// The server must have `getTokenAccountsByOwner`, which Solana's own software drops in version 5.0.
+/// Without it this fails at once, and the history does not count as complete.
 pub fn WalletHistory.read(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
     while h.step(e, options)? {}
 }
@@ -215,7 +218,8 @@ priv fn WalletHistory.take_turn(mut h: WalletHistory, options: HistoryOptions) n
 /// What to do about a failed request: the nanoseconds to wait before the next try, or `.None` to
 /// give up.
 priv fn WalletHistory.wait_after(mut h: WalletHistory, error: Error, tries: u64, options: HistoryOptions) -> Option<u64> {
-    if tries >= options.most_tries { return .None }
+    // a server that does not have the method will not have it later either
+    if tries >= options.most_tries || error.is_missing_method() { return .None }
     let longest = options.longest_wait_ms.saturating_mul(1_000_000)
     let wait = options.first_wait_ms.saturating_mul(1_000_000)
     for _ in 1..std.num.min(tries, 40) { wait = std.num.min(wait.saturating_mul(2), longest) }
@@ -376,7 +380,7 @@ priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: His
             }
             .Err(error) => {
                 // what is wrong with this one transaction must not hold up the others
-                if !(error is .Http(_)) && !is_too_many(error) && tries >= std.num.min(options.most_tries, 3) { break .Unread { why: "$error" } }
+                if !(error is .Http(_)) && !is_too_many(error) && !error.is_missing_method() && tries >= std.num.min(options.most_tries, 3) { break .Unread { why: "$error" } }
                 let ns = h.wait_after(error, tries, options) ?? fail error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
@@ -488,7 +492,8 @@ priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: Hist
             }
             .Err(error) => {
                 tries += 1
-                // many servers keep no old blocks
+                // many servers keep no old blocks, or have none at all
+                if error.is_missing_method() { break [] }
                 if !(error is .Http(_)) && !is_too_many(error) && tries >= std.num.min(options.most_tries, 3) { break [] }
                 let ns = h.wait_after(error, tries, options) ?? fail error
                 std.sys.Clock.sleep(std.time.nanos(ns))
