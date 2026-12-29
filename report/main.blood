@@ -1,0 +1,129 @@
+/// Writes a wallet's trades and profit into a folder, as files for a spreadsheet. It only reads.
+///
+///     blood run report.main -- WALLET FOLDER [--average] [--quick] [--offline]
+///
+/// The folder gets `trades.csv`, `profit.csv` with a line for each token, and `not_included.csv` with
+/// everything that could not be read or is in no profit. It can be stopped at any time: run it again
+/// with the same folder and it goes on, from `progress.txt`. After it has finished, that adds what
+/// happened since.
+///
+/// It runs on your computer and needs only the wallet's address, which it sends to one server. That is
+/// Solana's own, or the one in SOLANA_RPC_URL. The server's address is not printed or saved, because it can
+/// hold a key. It never asks for a wallet's private key or recovery words.
+///
+/// This is arithmetic and not tax advice.
+namespace report
+
+/// How many requests to make between two saves.
+priv const SAVE_EVERY: u64 = 200
+
+priv const USAGE: str = "usage: report WALLET FOLDER [--average] [--quick] [--offline]\n  --average  use the average cost and not first in first out\n  --quick    fetch many transactions at a time, on Helius's servers only\n  --offline  only write the files again, from the progress.txt of a finished run"
+
+/// Something to tell the person who ran this.
+priv struct Problem { text: str }
+
+priv struct Task { wallet: solana.Pubkey, folder: str, method: solana.CostMethod, quick: bool, offline: bool }
+
+/// Writes a file so that a stop halfway leaves the old one whole.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let part = "$path.part"
+    std.sys.write_text(part, text) catch { _ => fail Problem { text: "$part: cannot write this file" } }
+    std.sys.Fs.rename(part, path) catch { _ => fail Problem { text: "$path: cannot write this file" } }
+}
+
+/// A new history, or the one in the folder.
+priv fn start(t: Task) -> solana.rpc.WalletHistory needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(t.folder) catch { _ => fail Problem { text: "${t.folder}: cannot make this folder" } }
+    let path = "${t.folder}/progress.txt"
+    let exists = std.sys.Fs.exists(path) catch { _ => fail Problem { text: "$path: cannot look for this file" } }
+    if !exists {
+        // files that are not from here stay as they are
+        for name in ["trades.csv", "profit.csv", "not_included.csv"] {
+            let other = std.sys.Fs.exists("${t.folder}/$name") catch { _ => true }
+            if other { fail Problem { text: "${t.folder} has a $name but no progress.txt, so it is not from an earlier run. Choose another folder" } }
+        }
+        return solana.rpc.WalletHistory.new(t.wallet)
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
+    let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$path: $e" } }
+    if h.wallet() != t.wallet { fail Problem { text: "${t.folder} has the history of another wallet. Choose another folder" } }
+    if !t.offline { h.refresh() }
+    h
+}
+
+/// Reads what is new, and saves it on the way.
+priv fn read_on(mut h: solana.rpc.WalletHistory, t: Task) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
+    let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+    let server = solana.rpc.Endpoint.new(url)
+    let options = solana.rpc.HistoryOptions { quick: t.quick }
+    let progress = "${t.folder}/progress.txt"
+    let count: u64 = 0
+    loop {
+        let more = h.step(server, options) catch {
+            e => {
+                put(progress, h.save())?
+                // the address can hold a key
+                fail Problem { text: std.text.replace("stopped: $e\nNo report was written, because the history is not complete. Run this again to go on.", url, "the server") }
+            }
+        }
+        count += 1
+        if count % SAVE_EVERY == 0 || !more {
+            put(progress, h.save())?
+            let p = h.progress()
+            std.sys.Stdio.eprintln("${p.accounts_listed} of ${p.accounts} accounts listed, ${p.transactions_read} of ${p.transactions} transactions read")
+        }
+        if !more { break }
+    }
+}
+
+priv fn run(t: Task) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
+    let h = start(t)?
+    if !t.offline { read_on(mut h, t)? }
+    if !h.progress().is_complete { fail Problem { text: "the history in ${t.folder} is not complete. Run this without --offline first" } }
+    let all = h.activity()
+    let unread = h.unread()
+    let f = files(all, unread, t.method) ?? fail Problem { text: "the amounts are too large to add up" }
+    put("${t.folder}/trades.csv", f.trades)?
+    put("${t.folder}/profit.csv", f.profit)?
+    put("${t.folder}/not_included.csv", f.not_included)?
+    let trades: u64 = 0
+    for a in all { trades += a.trades.len() }
+    std.sys.Stdio.eprintln("$trades trades, in ${t.folder}: trades.csv, profit.csv and not_included.csv")
+    if unread.len() > 0 { std.sys.Stdio.eprintln("${unread.len()} things could not be read. They are at the top of not_included.csv, and the profit is without them") }
+    std.sys.Stdio.eprintln("This is arithmetic and not tax advice.")
+}
+
+/// What the words after the command ask for. `.None` if they do not make sense.
+priv fn task_from(args: [str]) -> Option<Task> {
+    let rest: Vec<str> = []
+    let method: solana.CostMethod = .Fifo
+    let quick = false
+    let offline = false
+    for a in args {
+        match a {
+            "--average" => method = .AverageCost
+            "--quick" => quick = true
+            "--offline" => offline = true
+            _ => rest.push(a.clone())
+        }
+    }
+    if rest.len() != 2 || rest[1].is_empty() || rest[1].starts_with("--") { return .None }
+    let wallet = solana.Pubkey.parse(rest[0]) catch { _ => return .None }
+    .Some(Task { wallet, folder: rest[1].clone(), method, quick, offline })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(t) = task_from(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        provide { solana.rpc.Host } { run(t)? }
+        0
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+    }
+}

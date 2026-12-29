@@ -1,0 +1,209 @@
+/// A wallet's history as three CSV files. Nothing here uses the network or the disk.
+///
+/// Every amount is worked out in whole numbers of smallest units, and only written with a point. A
+/// token whose decimals are not known has its plain number of units, and says so.
+namespace report
+
+pub struct Files {
+    pub trades: str
+    pub profit: str
+    /// What could not be read, and what is in no profit.
+    pub not_included: str
+}
+
+/// The kinds of money that `solana.profit` tells apart, and their columns.
+priv const MONEY: [(solana.Pubkey, str, u8); 3] = [(solana.ids.WRAPPED_SOL, "sol", 9), (solana.ids.USDC, "usdc", 6), (solana.ids.USDT, "usdt", 6)]
+
+/// What is known about a whole history: each token's decimals, and when each transaction was.
+priv struct Known { decimals: Map<solana.Pubkey, u8>, times: Map<solana.Signature, i64> }
+
+priv fn known_from(all: [solana.WalletActivity]) -> Known {
+    let k = Known { decimals: .new(), times: .new() }
+    for m in MONEY { k.decimals.insert(m.0, m.2) }
+    for a in all {
+        for d in a.decimals { k.decimals.insert(d.mint, d.decimals) }
+        if a.time is .Some(t) { k.times.insert(a.signature, t) }
+    }
+    k
+}
+
+/// `1.500000` for 1,500,000 and 6 decimals.
+pub fn amount(units: u64, decimals: Option<u8>) -> str {
+    let digits = "$units"
+    let after = (decimals ?? return "$units units").to_u64()
+    if after == 0 { return digits }
+    let out = ""
+    for _ in digits.len()..after + 1 { out.push("0") }
+    out.push(digits)
+    let point = out.len() - after
+    "${out[..point]}.${out[point..]}"
+}
+
+priv fn Known.amount(k: Known, units: u64, mint: solana.Pubkey) -> str { amount(units, k.decimals.lookup(mint)) }
+
+/// A profit, or a loss with a minus.
+priv fn signed(n: i64, decimals: u8) -> str {
+    if n >= 0 { return amount(n.to_u64(), .Some(decimals)) }
+    // the lowest `i64` has no positive one
+    "-${amount((-(n + 1)).to_u64() + 1, .Some(decimals))}"
+}
+
+/// `2026-12-28 01:20:33` in UTC. Nothing for a time before 1970, which no transaction has.
+pub fn time_text(seconds: i64) -> str {
+    if seconds < 0 { return "" }
+    let rest = seconds % 86_400
+    // the date from the days since 1970, by way of 400-year eras that start in March
+    let days = seconds / 86_400 + 719_468
+    let era = days / 146_097
+    let of_era = days % 146_097
+    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let shifted = (5 * of_year + 2) / 153
+    let date = of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let shown = year + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$shown-${two(month)}-${two(date)} ${two(rest / 3_600)}:${two(rest / 60 % 60)}:${two(rest % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn when(t: Option<i64>) -> str { if t is .Some(s) { time_text(s) } else { "" } }
+
+/// Text as one cell. A spreadsheet runs text that starts like a formula, and a server or a token can choose
+/// some of these words, so such text gets a quote mark in front. Numbers do not go through here.
+pub fn cell(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = ""
+    if !bytes.is_empty() {
+        let first = bytes[0]
+        // = + - @ and the tab, line feed and carriage return that some programs skip before them
+        if first == 61 || first == 43 || first == 45 || first == 64 || first == 9 || first == 10 || first == 13 { out.push("'") }
+    }
+    out.push(text)
+    if !(bytes.any { b => b == 34 || b == 44 || b == 10 || b == 13 }) && !text.starts_with(" ") { return out }
+    "\"${std.text.replace(out, "\"", "\"\"")}\""
+}
+
+priv fn fee_name(k: solana.FeeKind) -> str {
+    match k {
+        .Pool => "pool"
+        .Protocol => "protocol"
+        .Creator => "creator"
+        .Cashback => "cashback"
+        .Platform => "platform"
+        .Token => "token"
+    }
+}
+
+/// The three files. `.None` if the amounts are too large to add up, which no real ones are.
+pub fn files(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod) -> Option<Files> {
+    let report = solana.profit(all, solana.ProfitOptions { method })?
+    let k = known_from(all)
+    .Some(Files { trades: trades_file(all, k), profit: profit_file(report, k), not_included: not_included_file(report, unread, k) })
+}
+
+priv fn trades_file(all: [solana.WalletActivity], k: Known) -> str {
+    let out = "time_utc,token_in,amount_in,token_out,amount_out,exchange,fees,signature\n"
+    for a in all {
+        for t in a.trades {
+            let fees: Vec<str> = []
+            for f in t.fees { fees.push("${fee_name(f.kind)} ${k.amount(f.amount, f.mint)} ${f.mint}") }
+            out.push("${when(a.time)},${t.token_in},${k.amount(t.amount_in, t.token_in)},${t.token_out},${k.amount(t.amount_out, t.token_out)},${cell("${t.venue}")},${cell(std.text.join(fees, "; "))},${t.signature}\n")
+        }
+    }
+    out
+}
+
+priv fn profit_file(r: solana.ProfitReport, k: Known) -> str {
+    let out = "token,held"
+    for m in MONEY { out.push(",${m.1}_paid,${m.1}_got,${m.1}_cost_of_sold,${m.1}_got_for_sold,${m.1}_profit,${m.1}_cost_of_held") }
+    out.push(",things_not_included\n")
+    for t in r.tokens {
+        out.push("${t.mint},${k.amount(t.held, t.mint)}")
+        for m in MONEY {
+            let found: Option<solana.MoneyResult> = .None
+            for x in t.results { if x.money == m.0 { found = .Some(x) } }
+            if found is .Some(x) {
+                let d: Option<u8> = .Some(m.2)
+                out.push(",${amount(x.paid, d)},${amount(x.got, d)},${amount(x.cost, d)},${amount(x.proceeds, d)},${signed(x.realised(), m.2)},${amount(x.held_cost, d)}")
+            } else { out.push(",,,,,,") }
+        }
+        out.push(",${t.flags.len()}\n")
+    }
+    out
+}
+
+/// A line of the third file.
+priv struct Line {
+    what: str
+    time: Option<i64>
+    token: Option<solana.Pubkey>
+    units: u64 = 0
+    other: Option<solana.Pubkey> = .None
+    other_units: Option<u64> = .None
+    signature: Option<solana.Signature>
+    why: str
+}
+
+priv fn push_line(mut out: str, x: Line, k: Known) {
+    let token = if x.token is .Some(m) { "$m,${k.amount(x.units, m)}" } else { "," }
+    let other = if x.other is .Some(m) { "$m,${if x.other_units is .Some(n) { k.amount(n, m) } else { "" }}" } else { "," }
+    let signature = if x.signature is .Some(s) { "$s" } else { "" }
+    out.push("${cell(x.what)},${when(x.time)},$token,$other,$signature,${cell(x.why)}\n")
+}
+
+priv fn not_included_file(r: solana.ProfitReport, unread: [solana.rpc.Unread], k: Known) -> str {
+    let out = "what,time_utc,token,amount,other_token,other_amount,signature,explanation\n"
+    for x in unread { push_line(mut out, unread_line(x, k), k) }
+    for t in r.tokens { for f in t.flags { push_line(mut out, flag_line(t.mint, f, k), k) } }
+    for x in r.exchanges { push_line(mut out, exchange_line("money exchanged", x, "SOL or a stablecoin was changed for another. That is no profit or loss here", k), k) }
+    for x in r.round_trips { push_line(mut out, exchange_line("round trip", x, "One transaction went through several tokens and back to the money it started with. The difference is in no profit", k), k) }
+    let sol = solana.ids.WRAPPED_SOL
+    push_line(mut out, Line { what: "network fees", time: .None, token: .Some(sol), units: r.network_fees, signature: .None, why: "All that the wallet paid the network for the transactions that did something. It is in no profit. Fees of failed transactions are not counted" }, k)
+    out
+}
+
+priv fn exchange_line(what: str, x: solana.MoneyExchange, why: str, k: Known) -> Line {
+    Line { what: what.clone(), time: k.times.lookup(x.signature), token: .Some(x.gave.money), units: x.gave.amount, other: .Some(x.got.money), other_units: .Some(x.got.amount), signature: .Some(x.signature), why: why.clone() }
+}
+
+priv fn unread_line(x: solana.rpc.Unread, k: Known) -> Line {
+    match x {
+        .Transaction { signature, time, why, .. } => Line { what: "transaction not read", time, token: .None, signature: .Some(signature), why: why.clone() }
+        .Stretch { account, mint, after, before } => {
+            let from = if after is .Some(s) { "after $s" } else { "from its start" }
+            Line { what: "transactions missing", time: k.times.lookup(before), token: .None, other: .Some(mint), signature: .Some(before), why: "The token account $account changed $from and before this transaction, in something that the server did not list" }
+        }
+        .Exchange { signature, time, gave, got, .. } => Line { what: "exchange not read", time, token: .Some(gave.mint), units: gave.amount, other: .Some(got.mint), other_units: .Some(got.amount), signature: .Some(signature), why: "One token went and another came, but not by a trade that this library reads" }
+        .Order { slot } => Line { what: "order not known", time: .None, token: .None, signature: .None, why: "The server could not say in which order the transactions of slot $slot ran" }
+    }
+}
+
+/// What something cost, for an explanation.
+priv fn cost_text(cost: [solana.MoneyAmount], k: Known) -> str {
+    if cost.is_empty() { return "Its cost is not known" }
+    let out: Vec<str> = []
+    for m in cost { out.push("${k.amount(m.amount, m.money)} ${money_name(m.money)}") }
+    "It had cost ${std.text.join(out, " and ")}"
+}
+
+priv fn money_name(mint: solana.Pubkey) -> str {
+    for m in MONEY { if m.0 == mint { return m.1.upper() } }
+    "$mint"
+}
+
+priv fn flag_line(mint: solana.Pubkey, f: solana.ProfitFlag, k: Known) -> Line {
+    let token: Option<solana.Pubkey> = .Some(mint)
+    let line = match f {
+        .Arrived { signature, units } => Line { what: "arrived", time: .None, token, units, signature: .Some(signature), why: "It came without a trade that could be read. Its cost is not known" }
+        .Left { signature, units, cost } => Line { what: "left", time: .None, token, units, signature: .Some(signature), why: "It left without a trade that could be read. ${cost_text(cost, k)}" }
+        .BoughtWithToken { signature, units, other } => Line { what: "bought with a token", time: .None, token, units, other: .Some(other), signature: .Some(signature), why: "It was paid for with another token, so its cost in money is not known" }
+        .SoldForToken { signature, units, other, cost } => Line { what: "sold for a token", time: .None, token, units, other: .Some(other), signature: .Some(signature), why: "It was sold for another token, so what it brought in money is not known. ${cost_text(cost, k)}" }
+        .SoldWithoutCost { signature, units, got } => Line { what: "sold without a cost", time: .None, token, units, other: .Some(got.money), other_units: .Some(got.amount), signature: .Some(signature), why: "It was sold for money, but its own cost is not known" }
+        .SoldForOtherMoney { signature, units, cost, got } => Line { what: "sold for other money", time: .None, token, units, other: .Some(got.money), other_units: .Some(got.amount), signature: .Some(signature), why: "It was bought with one kind of money and sold for another. ${cost_text([cost], k)}" }
+        .Mixed { signature, units, came } => Line { what: if came { "came in a mixed trade" } else { "went in a mixed trade" }, time: .None, token, units, signature: .Some(signature), why: "One transaction traded several tokens at once, which does not tell what each cost or brought" }
+        .NotInHistory { signature, units } => Line { what: "not in the history", time: .None, token, units, signature: .Some(signature), why: "More went than the history has, so something before this is missing" }
+    }
+    if line.signature is .Some(s) { line.time = k.times.lookup(s) }
+    line
+}
