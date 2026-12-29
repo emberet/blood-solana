@@ -16,7 +16,7 @@ It reads and builds **legacy, v0 and v1** transactions, with address lookup tabl
 
 ## Try it
 
-Needs Blood 0.0.23.
+Needs Blood 0.0.26. Newer ones may need changes here first: Blood breaks things between versions.
 
 ```sh
 git clone https://github.com/emberet/blood-solana && cd blood-solana
@@ -48,8 +48,8 @@ Blood has no central registry, so point at this repository in `package.blood`. T
 
 ```blood
 deps: [
-    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "core" }, caps: [] }
-    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.0", path: "core" }, caps: [] }
+    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
@@ -199,7 +199,7 @@ Solana's servers know only the lowest fee that got into each block, which is oft
 
 Calls need `http.Client`. Provide `solana.rpc.Host` in `main`, and `http.Client.Stub` in tests. [`examples/token.blood`](examples/token.blood) is a whole program, and [`rpc/rpc_tests.blood`](rpc/rpc_tests.blood) shows the stub.
 
-`solana.rpc.Host` prefers IPv4. Blood 0.0.23 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
+`solana.rpc.Host` prefers IPv4. Blood 0.0.26 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
 
 **Answers are final by default.** `Endpoint` asks for `.Finalized`, which cannot be undone. On mainnet that came 0.04 seconds after `.Confirmed` (the middle of 211 slots on 29 December 2026). For `.Confirmed`, write `Endpoint { commitment: .Confirmed, ..Endpoint.new(url) }`.
 
@@ -276,7 +276,7 @@ fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) 
 - To add it to a project, put these two beside the [other lines](#add-it-to-a-project), one in `deps` and one in `grants`:
 
 ```blood
-Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.4.0", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.0", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Grant { via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
@@ -286,19 +286,19 @@ Middle times in nanoseconds on an Apple M4, one thread, on real mainnet data. Ev
 
 | Operation | This library | Fastest Rust | |
 |---|---:|---:|---|
-| Address to base58 | 11.9 | 38.4 (five8) | 3.2 times faster |
-| Address to an owned string | 20.3 | 65.4 (solana-address) | 3.2 times faster |
-| Base58 to address | 8.0 | 34.1 (solana-address) | 4.3 times faster |
-| Signature to base58 | 25.0 | 86.3 (five8) | 3.4 times faster |
-| Base58 to signature | 16.8 | 100.4 (five8) | 6.0 times faster |
-| Read a transaction in place | 15.1 | 24.6 (agave-transaction-view) | 1.6 times faster |
-| Read a transaction into an owned value | 115 | 227 (solana-transaction) | 2.0 times faster |
-| Write a transaction | 56.7 | 92.5 (solana-transaction) | 1.6 times faster |
-| Build a v0 message | 242 | 2,957 (solana-message) | 12 times faster |
-| **Is an address on the curve?** | 48,506 | 466 (solana-address) | **104 times slower** |
-| **Find a token account's address** | 97,923 | 1,110 (solana-address) | **88 times slower** |
+| Address to base58 | 12.3 | 39.6 (five8) | 3.2 times faster |
+| Address to an owned string | 24.1 | 66.7 (solana-address) | 2.7 times faster |
+| Base58 to address | 23.0 | 34.7 (solana-address) | 1.5 times faster |
+| Signature to base58 | 25.4 | 90.4 (five8) | 3.6 times faster |
+| Base58 to signature | 25.7 | 101.9 (five8) | 4.0 times faster |
+| Read a transaction in place | 20.7 | 30.4 (agave-transaction-view) | 1.5 times faster |
+| Read a transaction into an owned value | 125 | 239 (solana-transaction) | 1.9 times faster |
+| Write a transaction | 55.6 | 99.5 (solana-transaction) | 1.8 times faster |
+| Build a v0 message | 241 | 3,235 (solana-message) | 13 times faster |
+| **Is an address on the curve?** | 49,933 | 490 (solana-address) | **102 times slower** |
+| **Find a token account's address** | 100,300 | 1,159 (solana-address) | **87 times slower** |
 
-These were measured for 0.2.0, and 0.4.0 is as fast. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
+These were measured for 0.5.0 with Blood 0.0.26. **Reading base58 depends on the program around it:** the same instructions took between 7 and 35 nanoseconds for an address in different builds. With Blood 0.0.23 it was between 8 and 15. An address to an owned string is about 20% slower than with 0.0.23, because of a change in Blood. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in, for 0.2.0. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
 
 ## How it was checked
 
@@ -319,6 +319,14 @@ These were measured for 0.2.0, and 0.4.0 is as fast. If you derive many addresse
 
 The tests also compare built messages, lookup tables, derived addresses, token accounts and mints with solders. The test data comes from the scripts in [`tools/`](tools/).
 
+**New for 0.5.0**, on 29 December 2026:
+
+- 1,768 transactions from two new mainnet blocks read the same as with Solana's own code.
+- 1,325 trades in 1,415 new mainnet transactions, every venue included, went through `tools/trade_check.py`, and it found no wrong trade. For one transaction it could not prove the balances, because a token's tax was collected and the account closed in the same transaction.
+- v1 messages with 64, 65 and 96 accounts are built as solders does, and ones with 128 accounts or over 4,096 bytes are read as it writes them.
+- **The report:** every number is the same as in a second program, [`tools/report_check.py`](tools/report_check.py), for 500 made-up histories and for two real wallets with 27 and 390 transactions. All 303 token accounts of those two end at what the chain says they hold.
+- **The quick history gives the same as the other way** on a pretend server that fails, leaves things out and sends too much. **It has not run against Helius.**
+
 ## Not here yet
 
 - Fast address derivation (see [Speed](#speed))
@@ -333,6 +341,7 @@ The tests also compare built messages, lookup tables, derived addresses, token a
 - **`Endpoint` and Yellowstone's `Filters` now ask for `.Finalized` by default**, and not `.Confirmed`. Calls that cannot use `.Processed` ask for `.Finalized` too. To keep the old way, set `commitment: .Confirmed`.
 - `HistoryOptions` has a new field, `quick`. Code that names every field needs it.
 - A server that does not have a method gives an error that names it, with the same code as before, -32601. A wallet history then stops at once and does not try again.
+- Needs Blood 0.0.26.
 - Histories saved by 0.4.0 still open. One that was read with `quick` does not open in 0.4.0.
 
 ## Changes in 0.4.0
