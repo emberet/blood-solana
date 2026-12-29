@@ -80,6 +80,7 @@ priv fn without_address(e: http.ClientError) -> str {
             .Downgrade { .. } => "the server sent the request on to an address without TLS"
             .BadRedirect { .. } | .TooManyRedirects { .. } => "the server sent the request on to an address that does not work"
             .Dns { .. } => "the server's name could not be looked up"
+            .PrivateAddress { .. } => "the server's name leads to a private address, which is refused"
             .Connect { detail } => "cannot connect to the server${detail_of(detail, url)}"
             .Tls { detail, .. } => "no safe connection to the server${detail_of(detail, url)}"
             .Timeout { .. } => "the server took too long"
