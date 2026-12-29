@@ -7,7 +7,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let wallet = solana.Pubkey.parse(if args.len() > 0 { args[0] } else { "" }) catch {
         _ => {
-            std.sys.Stdio.eprintln("usage: blood run -- WALLET")
+            std.sys.Stdio.eprintln("give it one Solana address")
             return 2
         }
     }

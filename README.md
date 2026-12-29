@@ -25,15 +25,15 @@ blood pkg lock
 blood run -- WALLET
 ```
 
-The program is [`starter/main.blood`](starter/main.blood).
+`WALLET` is any Solana address. The first `blood pkg lock` fetches Blood's own packages from GitHub, which takes about 20 seconds and prints nothing until it is done. The program is [`starter/main.blood`](starter/main.blood).
 
-**To add it to a project you have**, without the network:
+**To add it to a project you have** that needs no network access, only `solana`:
 
 ```sh
 blood pkg add github:emberet/blood-solana@v0.5.1 --path core --name solana
 ```
 
-The `--name` is needed, because Blood does not take a name from the address. For the network, `blood pkg add` wants the access of Blood's own `http` package written down first. So put these lines in `package.blood` by hand, and then run `blood pkg lock`:
+The `--name` is needed, because Blood does not take a name from the address. For the network, `blood pkg add` wants the access of Blood's own `http` package written down first. So put these lines inside `Package { }` in `package.blood` by hand, in place of a `deps` that is there already, and then run `blood pkg lock`:
 
 ```blood
 deps: [
@@ -52,16 +52,16 @@ Yellowstone needs [two more lines](#yellowstone-grpc).
 
 ## First program
 
-This is a whole `main.blood` for a package called `my_app`. It prints how much SOL a wallet has:
+This is a whole program that prints how much SOL a wallet has. Put it in `main.blood` in your copy of the starter. In a package with another name, that name goes after `namespace`:
 
 ```blood
-namespace my_app
+namespace starter
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let wallet = solana.Pubkey.parse(if args.len() > 0 { args[0] } else { "" }) catch {
         _ => {
-            std.sys.Stdio.eprintln("usage: blood run -- WALLET")
+            std.sys.Stdio.eprintln("give it one Solana address")
             return 2
         }
     }
@@ -89,7 +89,7 @@ Each one is a small whole program. Run them from a clone of this repository, suc
 | | |
 |---|---|
 | **Read** | [`first`](examples/first.blood), [`token`](examples/token.blood), [`wallet`](examples/wallet.blood), [`known`](examples/known.blood), [`trades`](examples/trades.blood), [`block`](examples/block.blood), [`inspect`](examples/inspect.blood) |
-| **History** | [`history`](examples/history.blood) first, and then [`profit`](examples/profit.blood) on the file that it saved |
+| **History** | [`history`](examples/history.blood) first, and then [`profit`](examples/profit.blood) on the progress file that it saved, not on the CSV |
 | **Live** | [`watch`](examples/watch.blood), [`follow`](examples/follow.blood), [`coins`](examples/coins.blood), [`yellowstone`](examples/yellowstone.blood) |
 | **Prepare** | [`simulate`](examples/simulate.blood) |
 
@@ -323,7 +323,7 @@ It follows two quiet addresses and not every trade, so Solana's free server is e
 
 ### Yellowstone gRPC
 
-`solana.yellowstone` is a package of its own, because it needs Blood's `grpc`. It takes a provider's address and token.
+`solana.yellowstone` is a package of its own, because it needs Blood's `grpc`. It takes a provider's address and token: `solana.yellowstone.GrpcServer { url: "https://HOST", token: "..." }`.
 
 ```blood
 fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) needs { solana.yellowstone.Callers, std.sys.Stdio } fails { solana.yellowstone.YellowstoneError } {
@@ -382,7 +382,7 @@ blood run report.main -- WALLET FOLDER
 
 - **`trades.csv`** has a line for each trade, with the time in UTC, both tokens and amounts, the exchange, the fees and the signature. **`profit.csv`** has a line for each token. **`not_included.csv`** has everything that could not be read or is in no profit, with the reason, and the money that moved beside trades. If something could not be read, its first line says so.
 - **Amounts are the exact ones.** For tokens with a factor, the columns with `shown_now` have what wallets show today.
-- **It can be stopped.** Run it again with the same folder and it goes on. After it has finished, that adds what is new. No report is written for a history that is not complete.
+- **It can be stopped.** What it has read is in `progress.txt` in the same folder. Run it again with the same folder and it goes on. After it has finished, that adds what is new. No report is written for a history that is not complete.
 - **It runs on your computer** and sends the wallet's address to one server: Solana's own, or the one in `SOLANA_RPC_URL`. It never asks for a private key or recovery words.
 - A spreadsheet can round long numbers when it shows them. Fees of failed transactions are not counted. **This is arithmetic, not tax advice.**
 

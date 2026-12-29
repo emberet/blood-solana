@@ -80,7 +80,7 @@ priv fn without_address(e: http.ClientError) -> str {
             }
         }
         .Request { url, kind, .. } => match kind {
-            .InvalidUrl { .. } => "the server's address is not valid"
+            .InvalidUrl { .. } => "the server's address is not valid: it must be a whole one that starts with https://"
             .InvalidHeader { .. } => "a header of the request is not valid"
             .Insecure => "the server's address must start with https://"
             .Downgrade { .. } => "the server sent the request on to an address without TLS"

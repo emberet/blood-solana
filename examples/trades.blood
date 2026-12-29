@@ -74,6 +74,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         for i in first..args.len() {
             let trades = provide { solana.rpc.Host } { if from_files { saved(args[i])? } else { landed(args[i])? } }
             for t in trades { std.sys.Stdio.write_out(line(t))? }
+            if trades.is_empty() { std.sys.Stdio.eprintln("${args[i]}: no trade that this library can read") }
         }
         0
     } catch {

@@ -106,7 +106,7 @@ priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { Problem } {
         }
     }
     let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
-    let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$path: $e" } }
+    let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$path: $e. Give the progress file that examples.history saved, and not the CSV" } }
     let all = h.activity()
     let r = solana.profit(all, options) ?? fail Problem { text: "the amounts are too large to add up" }
     let beside = solana.money_beside_trades(all, options) ?? fail Problem { text: "the amounts are too large to add up" }
