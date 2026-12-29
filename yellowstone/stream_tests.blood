@@ -130,7 +130,7 @@ test "yellowstone: a slot that cannot be is refused, and does not make everythin
         defer g.close()
         assert told(mut g, [slot_message(1_000)])? == "s1000"
         for wrong in [std.u64.MAX, 20_000_000] { assert (try told(mut g, [slot_message(wrong)])) is .Err(.BadReply(_)) }
-        assert told(mut g, [slot_message(1_001)])? == "s1001" && g.newest == 1_001
+        assert told(mut g, [slot_message(1_001)])? == "s1001" && top(g) == 1_001
     }
 }
 
@@ -143,7 +143,7 @@ test "yellowstone: a first slot that is wrong does not stop everything after it"
             assert (try told(mut g, [slot_message(20_000_101)])) is .Err(.BadReply(_))
             // two that fit each other are right, in either order, and the one that was refused is in the gap
             assert told(mut g, [slot_message(20_000_100), slot_message(20_000_102)])? == "gap 20000100-20000101 s20000100 s20000102"
-            assert g.newest == 20_000_102 && g.start == 20_000_100
+            assert top(g) == 20_000_102 && g.start == 20_000_100
             // and it goes on from there after a drop, with memory that is let go of as before
             for n in 20_000_103u64..20_000_403 { let _ = told(mut g, [slot_message(n)])? }
             assert g.given.len() < 100 && g.given_order.len() == g.given.len()
@@ -158,7 +158,126 @@ test "yellowstone: a first slot that is wrong does not stop everything after it"
         let _ = told(mut g, [slot_message(1_000)])?
         assert (try told(mut g, [slot_message(20_000_000)])) is .Err(_)
         assert told(mut g, [slot_message(1_001)])? == "s1001"
-        assert (try told(mut g, [slot_message(20_000_001)])) is .Err(_) && g.newest == 1_001
+        assert (try told(mut g, [slot_message(20_000_001)])) is .Err(_) && top(g) == 1_001
+    }
+}
+
+test "yellowstone: one wrong slot, near or far, does not silence the stream after a drop" {
+    provide { std.sys.Host } {
+        for wrong in [1_020u64, 1_040, 1_900, 9_000_000] {
+            let g = quiet_stream(true)
+            defer g.close()
+            for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+            // it comes, and nothing after it is lost
+            assert told(mut g, [slot_message(wrong), slot_message(1_001), slot_message(1_002)])? == "s$wrong s1001 s1002"
+            // slots after it still are a sign of life, or are again after a few seconds
+            if wrong > 1_034 {
+                g.moved_at = 7
+                let _ = told(mut g, [slot_message(1_003)])?
+                assert g.moved_at > 7
+            }
+            go_down(mut g)
+            let from = behind(g)
+            assert from <= 1_001
+            came_back(mut g, .Some(from))
+            let again: Vec<Vec<u8>> = []
+            for n in from..1_003 { again.push(slot_message(n)) }
+            assert told(mut g, again)?.is_empty()
+            assert told(mut g, [slot_message(1_004), slot_message(1_005)])? == "s1004 s1005"
+        }
+    }
+}
+
+test "yellowstone: a first slot that is a little wrong, or the only one before a drop, does not silence the stream" {
+    provide { std.sys.Host } {
+        for wrong in [1_020u64, 1_900, 5_000_000] {
+            let g = quiet_stream(true)
+            defer g.close()
+            assert told(mut g, [slot_message(wrong), slot_message(1_000), slot_message(1_001)])? == "s$wrong s1000 s1001"
+            go_down(mut g)
+            assert behind(g) <= 1_000
+            // here nothing else had come, so the stream can only go on from the wrong one
+            let alone = quiet_stream(true)
+            defer alone.close()
+            let _ = told(mut alone, [slot_message(wrong)])?
+            go_down(mut alone)
+            let from = behind(alone)
+            came_back(mut alone, .Some(from))
+            let after = told(mut alone, [slot_message(1_000), slot_message(1_001), slot_message(1_002)])?
+            assert after.ends_with("s1000 s1001 s1002") && (wrong < 1_032 || after.starts_with("gap 1000-1000"))
+        }
+    }
+}
+
+test "yellowstone: a wrong answer about the oldest slot does not silence the stream" {
+    provide { std.sys.Host } {
+        for oldest in [1_500u64, 5_000_000, std.u64.MAX] {
+            let g = quiet_stream(true)
+            defer g.close()
+            for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+            go_down(mut g)
+            let from = oldest_start(g, oldest)
+            came_back(mut g, .Some(from))
+            assert told(mut g, [slot_message(1_010), slot_message(1_011)])? == "gap 990-1010 s1010 s1011"
+        }
+    }
+}
+
+test "yellowstone: an oldest slot that cannot be is no answer, and one after a long break is" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+        assert furthest(g, g.top_at) == 2_000 && furthest(g, 0) == 2_000
+        // three hours are about 50,000 slots
+        let later = furthest(g, g.top_at + 10_800 * 1_000_000_000)
+        assert later > 51_000 && later < 5_000_000
+        // a server that never said that the slot is gone is asked for it
+        for oldest in [1_500u64, 5_000_000, std.u64.MAX] { assert replay_from(g, oldest, g.top_at) == .Some(990) }
+        g.is_slot_refused = true
+        assert replay_from(g, 1_500, g.top_at) == .Some(1_504) && replay_from(g, 900, g.top_at) == .Some(990)
+        for oldest in [5_000_000u64, std.u64.MAX] { assert replay_from(g, oldest, g.top_at).is_none() }
+    }
+}
+
+test "yellowstone: a stream that stays below where it should start is believed in the end" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+        // two wrong ones that fit each other
+        assert told(mut g, [slot_message(9_000_000), slot_message(9_000_001), slot_message(9_000_002)])? == "s9000000 s9000001 s9000002"
+        go_down(mut g)
+        came_back(mut g, .Some(behind(g)))
+        let all: Vec<Vec<u8>> = []
+        for n in 1_001u64..2_100 { all.push(slot_message(n)) }
+        let after = told(mut g, all)?
+        assert after.starts_with("gap 1001-2000 s2000 s2001 ") && after.ends_with(" s2099") && top(g) == 2_099
+        assert g.given.len() == g.given_order.len() && g.given.len() < 200
+    }
+}
+
+test "yellowstone: a wrong slot does not keep memory from being let go" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        let _ = told(mut g, [slot_message(1_000), slot_message(1_001), slot_message(9_000_000)])?
+        for n in 1_002u64..3_000 { let _ = told(mut g, [slot_message(n)])? }
+        assert g.given.len() < 100 && g.given_order.len() == g.given.len()
+    }
+}
+
+test "yellowstone: a long break is no wrong slot" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(true)
+        defer g.close()
+        for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
+        go_down(mut g)
+        came_back(mut g, .None)
+        // two days
+        assert told(mut g, [slot_message(800_000), slot_message(800_001), slot_message(800_002)])? == "gap 990-800000 s800000 s800001 s800002"
+        go_down(mut g)
+        assert behind(g) == 799_970
     }
 }
 
@@ -235,7 +354,7 @@ test "yellowstone: a server's oldest slot is not asked for itself, and never one
     provide { std.sys.Host } {
         let g = quiet_stream(false)
         defer g.close()
-        let _ = told(mut g, [slot_message(500), slot_message(1_000)])?
+        let _ = told(mut g, [slot_message(500), slot_message(999), slot_message(1_000)])?
         assert oldest_start(g, 980) == 984 && oldest_start(g, 900) == 968 && oldest_start(g, 966) == 970
         // what is between is told as a gap
         go_down(mut g)

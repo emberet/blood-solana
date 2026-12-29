@@ -479,7 +479,7 @@ test "healing: a slot that cannot be is refused, and what is missed later is sti
         defer h.close()
         let _ = h.subscribe_logs(ADDRESS)?
         assert next_or_bad(mut h)? == "2" && next_or_bad(mut h)? == "bad" && next_or_bad(mut h)? == "4"
-        assert h.is_connected() && h.newest_slot == 101
+        assert h.is_connected() && top_slot(h) == 101
         drop_in(0)
         plan([answer(1, 8)])
         // 5 was in the same slot as 2, and it is looked for from before that
@@ -498,7 +498,7 @@ test "healing: a first slot that is wrong does not stop everything after it" {
         defer h.close()
         let _ = h.subscribe_logs(ADDRESS)?
         assert next_or_bad(mut h)? == "2" && next_or_bad(mut h)? == "bad" && next_or_bad(mut h)? == "4" && next_or_bad(mut h)? == "5"
-        assert h.newest_slot == 102
+        assert top_slot(h) == 102
     }
 }
 
@@ -513,6 +513,60 @@ test "healing: an account read at a slot that cannot be is not taken, so live ne
         plan([answer(1, 8), account_event(8, 103, 6)])
         for _ in 0..2 { Turns.add(account_reply(9_000_000_000_000_000_000, 7)) }
         assert all_for(mut h, 5_000)? == "back(1),gap:unavailable,account 6 at 103"
+    }
+}
+
+test "healing: an account read at a slot that is wrong but could be does not silence it" {
+    for wrong in [200u64, 5_000_000] {
+        provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            plan([answer(1, 7), account_event(7, 100, 5)])
+            let h = open_healing(Healing {})?
+            defer h.close()
+            let _ = h.subscribe_account(ADDRESS)?
+            assert all_for(mut h, 100)? == "account 5 at 100"
+            drop_in(0)
+            plan([answer(1, 8)])
+            Turns.add(account_reply(wrong, 7))
+            assert all_for(mut h, 2_000)? == "back(1),account 7 at $wrong*,gap:newest"
+            say(account_event(8, 103, 6))
+            say(account_event(8, 120, 8))
+            assert all_for(mut h, 2_000)? == "account 6 at 103,account 8 at 120"
+        }
+    }
+}
+
+test "healing: news that came while the account was read is not lost to a wrong slot" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        plan([answer(1, 7), account_event(7, 100, 5)])
+        let h = open_healing(Healing {})?
+        defer h.close()
+        let _ = h.subscribe_account(ADDRESS)?
+        assert all_for(mut h, 100)? == "account 5 at 100"
+        drop_in(0)
+        plan([answer(1, 8), account_event(8, 103, 6), account_event(8, 5_000, 8)])
+        Turns.add(account_reply(5_000_000, 7))
+        assert all_for(mut h, 2_000)? == "back(1),account 7 at 5000000*,gap:newest,account 6 at 103,account 8 at 5000"
+    }
+}
+
+test "healing: a live event with a wrong slot does not stop the search for what is missed" {
+    provide { FakeHost, http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(history([(1, 90)]))
+        plan([answer(1, 7), live(7, 2, 100), live(7, 3, 5_000_000), live(7, 4, 101), live(7, 6, 110)])
+        let h = open_healing(Healing { check_every_ms: 1_000 })?
+        defer h.close()
+        let _ = h.subscribe_logs(ADDRESS)?
+        assert all_for(mut h, 100)? == "2,3,4,6"
+        // 5 never came. It is found although the server's list has the wrong slot for one, too.
+        let list = history([(6, 110), (4, 101), (7, 4_000_000), (5, 101), (2, 100)])
+        for _ in 0..2 { Turns.add(list) }
+        Turns.add(landed(5, 101)?)
+        Turns.add(landed(7, 102)?)
+        for _ in 0..4 { Turns.add(list) }
+        let out: Vec<str> = []
+        while out.len() < 2 && h.next(in_ms(5_000))? is .Some(x) { out.push(short(x)) }
+        assert std.text.join(out, ",") == "5*,7*"
+        assert top_slot(h) < 200 && h.watches[0].checked_to.all { x => x < 200 }
     }
 }
 

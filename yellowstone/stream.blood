@@ -70,9 +70,14 @@ pub struct GrpcStream {
     priv line: Vec<Line>
     /// To give out next.
     priv ready: std.VecDeque<GrpcEvent>
-    /// The first slot that was heard of, and the newest.
+    /// The first slot that was heard of, and the newest that a later one has confirmed, or 0.
     priv start: u64
     priv newest: u64
+    /// The last slot that came from ahead of that one. A single number can be wrong, so nothing rests on it
+    /// until another slot is ahead of it. See `top`.
+    priv ahead: u64
+    /// When `top` last changed.
+    priv top_at: u64
     /// The last slot that was refused for being too far from that one, or 0.
     priv odd_slot: u64
     priv resume: Resume
@@ -92,6 +97,11 @@ pub struct GrpcStream {
     priv floor: u64
     priv given: Set<Given>
     priv given_order: std.VecDeque<(Given, u64)>
+    /// How many new slots in a row this connection told from before `floor`, and the first of them.
+    priv under: u64
+    priv under_from: u64
+    /// How many connections in a row ended without a slot.
+    priv mute: u64
     /// The newest slot that this connection told, and when it did, or when the connection was made.
     priv line_newest: u64
     priv moved_at: u64
@@ -124,6 +134,15 @@ priv const MOST_UNTOLD: u64 = 3
 
 /// Two slots of one stream are never further apart than this, which is more than a month.
 priv const MOST_APART: u64 = 10_000_000
+
+/// How far a number may be from what it should be before it is taken for a wrong one: a fixed part, and more
+/// for each second since the newest slot. Solana has about 4.6 slots a second.
+priv const NEAR: u64 = 1_000
+priv const SLOTS_A_SECOND: u64 = 10
+
+/// After so many connections without a slot the stream goes on from now, because the slot that it asks for
+/// may be one that never comes.
+priv const MOST_MUTE: u64 = 2
 
 /// Connects to a server. If this first try fails, so does the call: the address or the token may be
 /// wrong.
@@ -158,8 +177,8 @@ priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) 
         server: GrpcServer { url: server.url.clone(), token: server.token.clone() }
         filters: Filters { transactions: filters.transactions.clone(), accounts: filters.accounts.clone(), slots: filters.slots, commitment: filters.commitment }
         options: GrpcOptions { ..options }
-        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, odd_slot: 0, resume: .Behind, refusals: 0, is_slot_refused: false, untold: 0, margin: FIRST_MARGIN, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
-        line_newest: 0, moved_at: 0, token_accounts: .None, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
+        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, ahead: 0, top_at: 0, odd_slot: 0, resume: .Behind, refusals: 0, is_slot_refused: false, untold: 0, margin: FIRST_MARGIN, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
+        under: 0, under_from: 0, mute: 0, line_newest: 0, moved_at: 0, token_accounts: .None, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
     }
 }
 
@@ -210,8 +229,9 @@ priv fn GrpcStream.is_down(g: GrpcStream) -> bool { g.line.is_empty() }
 
 /// Lets go of a connection that ended, and sets the time of the next try.
 priv fn go_down(mut g: GrpcStream) needs { Wires } {
+    if !g.is_down() && g.line_newest == 0 { g.mute = g.mute.saturating_add(1) }
     for l in move std.mem.take(mut g.line) { line_close(move l) }
-    if g.unsure_from.is_none() && g.newest > 0 { g.unsure_from = .Some(behind(g)) }
+    if g.unsure_from.is_none() && top(g) > 0 { g.unsure_from = .Some(behind(g)) }
     let now = std.sys.Clock.now()
     // a server that drops each new connection must not be asked again and again without a pause
     if now.saturating_sub(g.up_since) > g.options.longest_wait_ms.saturating_mul(1_000_000) { g.waits = 0 }
@@ -265,7 +285,7 @@ priv fn is_about_slot(code: grpc.Code, message: str) -> bool {
 /// A server that will not go on from a slot is asked for less the next time. But it can have a short
 /// fault of its own, and going on from now loses something for sure, so that comes last.
 priv fn step_back(mut g: GrpcStream, code: grpc.Code, message: str) {
-    if g.newest == 0 || is_about_caller(code) { return }
+    if top(g) == 0 || is_about_caller(code) { return }
     let is_slot = is_about_slot(code, message)
     g.refusals = g.refusals.saturating_add(1)
     if is_slot { g.is_slot_refused = true }
@@ -302,8 +322,12 @@ priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { Yellowst
     g.up_since = now
 }
 
+/// The newest slot that was heard of, as far as it can be believed. One that is only a little ahead of a
+/// confirmed one does no harm if it is wrong, because the stream starts again from further back than that.
+priv fn top(g: GrpcStream) -> u64 { if g.newest == 0 || (g.ahead > g.newest && g.ahead - g.newest <= LOOK_BACK) { g.ahead } else { g.newest } }
+
 /// A little before the newest slot that was heard of.
-priv fn behind(g: GrpcStream) -> u64 { std.num.max(g.start, g.newest.saturating_sub(LOOK_BACK)) }
+priv fn behind(g: GrpcStream) -> u64 { if g.newest == 0 { g.ahead } else { std.num.max(g.start, top(g).saturating_sub(LOOK_BACK)) } }
 
 /// Takes note of where the server was asked to start.
 priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
@@ -313,13 +337,16 @@ priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
     g.untold = 0
     g.margin = FIRST_MARGIN
     g.line_newest = 0
-    g.floor = from ?? behind(g)
+    g.under = 0
+    // a later start leaves a gap, but what comes from before it is still new. If only one slot was heard of,
+    // it can be a wrong one, and `given` knows all that came.
+    g.floor = if g.newest == 0 { 0 } else { std.num.min(from ?? behind(g), behind(g)) }
     g.starts_by = .None
     let asked = from ?? return
     // one that has to start later than that leaves something out for sure
     if asked > (g.unsure_from ?? 0) { return }
     // the first slot from there on that is known to have something, because some have no block
-    let first = std.num.max(g.newest, asked)
+    let first = std.num.max(top(g), asked)
     for i in 0..g.given_order.len() {
         if g.given_order.get(i) is .Some(x) && x.1 >= asked { first = std.num.min(first, x.1) }
     }
@@ -328,11 +355,11 @@ priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
 
 /// What is wrong, if the server will not send. `from` becomes the slot it was asked to start at.
 priv fn GrpcStream.ask(mut g: GrpcStream, mut line: Line, mut from: Option<u64>, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
-    if g.newest > 0 {
+    if top(g) > 0 && g.mute < MOST_MUTE {
         match g.resume {
             .Behind => from = .Some(behind(g))
             .Oldest => match oldest_slot(mut line, deadline)? {
-                .Slot { slot } => from = .Some(oldest_start(g, slot))
+                .Slot { slot } => from = replay_from(g, slot, std.sys.Clock.now())
                 .Nothing => ()
                 .Refused { code, message } => {
                     // a short fault, or a server that never answers this
@@ -366,6 +393,17 @@ priv fn is_never(code: grpc.Code) -> bool {
 
 /// Where to start with a server that has nothing older than `oldest`.
 priv fn oldest_start(g: GrpcStream, oldest: u64) -> u64 { std.num.max(behind(g), oldest.saturating_add(g.margin)) }
+
+/// Where to start when a server says that this is its oldest slot, or `.None` for from now.
+priv fn replay_from(g: GrpcStream, oldest: u64, now: u64) -> Option<u64> {
+    // it did not say that the slot is gone, so a number from after that need not be right
+    if oldest > top(g) && !g.is_slot_refused { return .Some(behind(g)) }
+    // a number that cannot be is no answer, and a server would wait for that slot
+    if oldest <= furthest(g, now) { .Some(oldest_start(g, oldest)) } else { .None }
+}
+
+/// The newest slot that Solana can have reached by now.
+priv fn furthest(g: GrpcStream, now: u64) -> u64 { top(g).saturating_add(NEAR).saturating_add((now.saturating_sub(g.top_at) / 1_000_000_000).saturating_mul(SLOTS_A_SECOND)) }
 
 /// What a server says about the oldest slot that it can start from.
 priv enum Oldest {
@@ -404,7 +442,9 @@ priv fn is_far(slot: u64, from: u64) -> bool { slot > from.saturating_add(MOST_A
 /// next thing tells a gap.
 priv fn start_over(mut g: GrpcStream, first: u64) {
     g.start = first
-    g.newest = 0
+    g.newest = first
+    g.ahead = 0
+    g.under = 0
     g.line_newest = 0
     g.floor = 0
     g.unsure_from = .Some(first)
@@ -430,10 +470,11 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
     }
     // a wrong number would make everything after it look old
     let last = slot
-    if g.newest > 0 && is_far(slot, g.newest) {
+    let known = top(g)
+    if known > 0 && is_far(slot, known) {
         if g.odd_slot == 0 || is_far(slot, g.odd_slot) {
             g.odd_slot = slot
-            fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot ${g.newest}" }
+            fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot $known" }
         }
         // the number before was the wrong one, because two in a row fit each other
         last = std.num.max(slot, g.odd_slot)
@@ -441,20 +482,34 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
     }
     g.odd_slot = 0
     // old ones tell it too: a server that starts from far back is on its way
-    if slot > g.line_newest {
+    let is_new_here = slot > g.line_newest
+    if is_new_here {
         g.line_newest = slot
         g.moved_at = std.sys.Clock.now()
+        g.mute = 0
+    } else if slot.saturating_add(LOOK_BACK) < g.line_newest {
+        // one of the two is wrong. If it is the one before, the slots from here on must count again.
+        g.line_newest = slot
     }
-    if slot < g.floor { return .None }
+    if slot < g.floor {
+        if is_new_here {
+            if g.under == 0 { g.under_from = slot }
+            g.under += 1
+        }
+        // a server that starts from further back gets there. If this one does not, the floor is wrong.
+        if g.under < NEAR || slot.saturating_add(NEAR) >= g.floor { return .None }
+        start_over(mut g, std.num.min(slot, g.under_from))
+    }
     if g.start == 0 { g.start = slot }
     let gap: Option<GrpcEvent> = .None
     if g.unsure_from is .Some(first) {
         // one that started where it was asked to begins with a slot that is known
-        let is_whole = if g.starts_by is .Some(by) { slot <= by } else { false }
+        let is_whole = if g.starts_by is .Some(by) { slot <= by && (g.newest > 0 || slot.saturating_add(LOOK_BACK) >= by) } else { false }
         if !is_whole { gap = .Some(.Gap { first: std.num.min(first, slot), last }) }
     }
     g.unsure_from = .None
     g.note(slot)
+    if top(g) != known { g.top_at = std.sys.Clock.now() }
     let event = g.new_event(move update, slot)
     if gap.is_none() { return event }
     if event is .Some(x) { g.ready.push_back(x) }
@@ -483,12 +538,21 @@ priv fn GrpcStream.new_event(mut g: GrpcStream, move update: Update, slot: u64) 
     }
 }
 
-/// Moves on to a slot, and forgets what cannot come again.
+/// Moves on to a slot, and forgets what cannot come again. A slot is confirmed by the next one that is ahead
+/// of it, so a wrong one never is: the right one after it is lower, and takes its place.
 priv fn GrpcStream.note(mut g: GrpcStream, slot: u64) {
-    if slot <= g.newest { return }
-    g.newest = slot
+    if slot <= g.newest || slot == g.ahead { return }
+    let before = top(g)
+    if slot > g.ahead && g.ahead > g.newest {
+        // what was heard of first can have been the wrong one
+        if g.newest == 0 { g.start = if g.start > g.ahead.saturating_add(LOOK_BACK) || g.start.saturating_add(LOOK_BACK) < g.ahead { g.ahead } else { std.num.min(g.start, g.ahead) } }
+        g.newest = g.ahead
+    }
+    g.ahead = slot
+    let now = top(g)
+    if now == before { return }
     while g.given_order.pop_front() is .Some((x, at)) {
-        if at.saturating_add(2 * LOOK_BACK) >= slot {
+        if at.saturating_add(2 * LOOK_BACK) >= now && at <= now.saturating_add(LOOK_BACK) {
             g.given_order.push_front((x, at))
             break
         }
