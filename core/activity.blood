@@ -55,8 +55,8 @@ pub struct Moved { pub mint: Pubkey, pub amount: u64, pub came: bool }
 /// token and got another, and that all the app's trades together turned the one into the other. What
 /// the app kept is then in `amount_in` or `amount_out`, and listed as a `.Platform` fee.
 ///
-/// It needs the server to say who controls each token account, which servers do for transactions
-/// since December 2022.
+/// It needs the server to say who controls each token account. Solana's public server does that for
+/// transactions since 14 December 2021. Before that `changes` is empty: see `WalletActivity.knows_accounts`.
 pub fn Receipt.activity(r: Receipt, wallet: Pubkey, time: Option<i64>) -> WalletActivity {
     let changes: Vec<AccountChange> = []
     let decimals: Vec<MintDecimals> = []
@@ -140,11 +140,24 @@ priv fn decimals_in(balances: [TokenBalance], mint: Pubkey) -> Option<u8> {
     .None
 }
 
+/// The first slot, about, for which Solana's public server says who controls a token account: 14 December
+/// 2021. It said so in every one of the blocks looked at from slot 111,499,023 on, and in none up to 111,484,382.
+priv const OWNERS_SINCE: u64 = 111_500_000
+
+/// Whether what the wallet's token accounts gained and lost is known. False if it traded in a transaction
+/// from before 14 December 2021 and the server does not say whose any of the token accounts were. The
+/// trades are right then, but what else moved is not known: `other_moves` is empty.
+///
+/// For such an old transaction without a trade this is true, because nothing shows that tokens moved.
+pub fn WalletActivity.knows_accounts(a: WalletActivity) -> bool { a.slot >= OWNERS_SINCE || a.trades.is_empty() || !a.changes.is_empty() }
+
 /// What the wallet gained and lost other than by its trades and the network's fee: transfers, tips,
 /// rewards, and trades that this library does not read. SOL counts as `solana.ids.WRAPPED_SOL`,
-/// with the deposits for accounts that belong to others.
+/// with the deposits for accounts that belong to others. Empty if `knows_accounts` is false.
 pub fn WalletActivity.other_moves(a: WalletActivity) -> Vec<Moved> {
     let out: Vec<Moved> = []
+    // the trades would look like tokens that vanished
+    if !a.knows_accounts() { return out }
     let sol = Tally { amount: a.sol_after, came: true }
     sol.add(a.sol_before, false)
     sol.add(a.network_fee, true)

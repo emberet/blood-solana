@@ -69,6 +69,9 @@ pub struct MoneyBesideTrades {
 /// deposit for a new token account of its own is not listed, because the wallet still has it and gets it
 /// back when it closes the account. A deposit for an account of somebody else or of a program is
 /// listed as left, and as come if it is paid back.
+///
+/// A trade for which `WalletActivity.knows_accounts` is false counts in the totals, but what else moved with
+/// it is not known, so they can be wrong for a wallet that traded before 14 December 2021.
 pub fn money_beside_trades(history: [WalletActivity], options: ProfitOptions) -> Option<MoneyBesideTrades> {
     let moves: Vec<MoneyMove> = []
     let totals: Vec<MoneyTotal> = [no_money(ids.WRAPPED_SOL)]

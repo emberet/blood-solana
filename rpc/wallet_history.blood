@@ -41,7 +41,8 @@ pub struct HistoryProgress {
 /// Something in a wallet's history that could not be read.
 @derive(Eq)
 pub enum Unread {
-    /// The server lists this transaction, but does not have it or not in a form that can be read.
+    /// The server lists this transaction, but does not have it or not in a form that can be read. Or it does
+    /// not say whose token accounts it changed, and then its trades are in the history all the same.
     Transaction { signature: solana.Signature, slot: u64, time: Option<i64>, why: str }
     /// A token account held something else before the transaction `before` than after `after`, so at
     /// least one transaction between the two is missing. Without `after`, it is missing from the
@@ -685,6 +686,9 @@ pub fn WalletHistory.starts_with_sol(h: WalletHistory) -> Option<StartsWithSol> 
     .None
 }
 
+/// Why a trade is listed as not wholly read: `solana.WalletActivity.knows_accounts` is false.
+priv const OWNERS_UNKNOWN: str = "its trades are known, but not what else moved, because the server does not say whose token accounts these were"
+
 /// Everything in the history that could not be read. An empty list for a complete history means
 /// that every transaction was read, and that each token account's changes follow from one to the next.
 /// It does not mean that the server listed everything: see `starts_with_sol`.
@@ -699,6 +703,7 @@ pub fn WalletHistory.unread(h: WalletHistory) -> Vec<Unread> {
     for k in order {
         let .Read { at } = h.entries[k].reading else { continue }
         let activity = h.activities[at]
+        if !activity.knows_accounts() { out.push(.Transaction { signature: activity.signature, slot: activity.slot, time: activity.time, why: OWNERS_UNKNOWN }) }
         for c in activity.changes {
             let known = last.lookup(c.account)
             let (amount, after): (u64, Option<solana.Signature>) = if known is .Some((n, s)) { (n, .Some(s)) } else { (0, .None) }

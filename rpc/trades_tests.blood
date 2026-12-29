@@ -446,8 +446,12 @@ test "history: an old trade is in it, and one that cannot be read is in its list
         let reply = replies("old_trades.jsonl")?[0]
         provide { std.sys.Clock.Test, http.Client.Stub(.empty()), OneReply(reply.clone()) } {
             let (h, asks) = old_history()?
-            assert asks == 1 && h.progress().is_complete && h.unread().is_empty()
+            assert asks == 1 && h.progress().is_complete
             assert h.trades().len() == 1 && h.trades()[0].amount_in == 588_655_803
+            // in 2021 servers did not say whose the token accounts were, so the 91.33 USDT must not look as if they had left
+            let a = h.activity()[0]
+            assert !a.knows_accounts() && a.other_moves().is_empty()
+            assert h.unread().len() == 1 && h.unread()[0] is .Transaction { signature, why, .. } && "$signature" == OLD_SWAP && why == OWNERS_UNKNOWN
         }
         let cut = std.text.replace(reply, "\"Program log: Instruction: CloseAccount\"", "\"Log truncated\"")
         assert cut != reply
