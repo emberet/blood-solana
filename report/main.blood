@@ -13,6 +13,10 @@
 /// Solana's own, or the one in SOLANA_RPC_URL. The server's address is not printed or saved, because it can
 /// hold a key. It never asks for a wallet's private key or recovery words.
 ///
+/// Some tokens, such as those of shares, ask apps to multiply amounts by a factor. The amounts in the files are
+/// the exact ones without it, and the columns with `shown_now` have what wallets show today, with the factor
+/// and since when it counts. It is not what they showed on the day of a trade.
+///
 /// This is arithmetic and not tax advice.
 namespace report
 
@@ -78,13 +82,25 @@ priv fn read_on(mut h: solana.rpc.WalletHistory, t: Task) needs { http.Client, s
     }
 }
 
+/// What wallets show for the amounts of tokens with a factor. The report is right without it, so a server
+/// that does not answer is no reason to have none.
+priv fn look_up(all: [solana.WalletActivity], method: solana.CostMethod) -> Shown needs { http.Client, std.sys.Env } fails { Problem } {
+    let amounts = amounts_to_show(all, method) ?? fail Problem { text: "the amounts are too large to add up" }
+    let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
+    match try server.shown_amounts(amounts) {
+        .Ok(list) => .Known { list }
+        .Err(_) => .Unknown { why: "not known: the server did not answer" }
+    }
+}
+
 priv fn run(t: Task) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
     let h = start(t)?
     if !t.offline { read_on(mut h, t)? }
     if !h.progress().is_complete { fail Problem { text: "the history in ${t.folder} is not complete. Run this without --offline first" } }
     let all = h.activity()
     let unread = h.unread()
-    let f = files(all, unread, t.method) ?? fail Problem { text: "the amounts are too large to add up" }
+    let shown: Shown = if t.offline { .Unknown { why: "not looked up" } } else { look_up(all, t.method)? }
+    let f = files_with_shown(all, unread, t.method, shown) ?? fail Problem { text: "the amounts are too large to add up" }
     put("${t.folder}/trades.csv", f.trades)?
     put("${t.folder}/profit.csv", f.profit)?
     put("${t.folder}/not_included.csv", f.not_included)?

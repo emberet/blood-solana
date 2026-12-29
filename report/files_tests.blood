@@ -38,6 +38,27 @@ test "report: a profit stands next to what left beside the trades, and nothing m
     assert missing.not_included.contains("signature,explanation\nREAD THIS FIRST,,,,,,,\"2 things in this history could not be read")
 }
 
+/// What a token shows after a split into ten.
+priv fn split_shows(text: str) -> Result<solana.ShownAmount, solana.NotShown> { .Ok(solana.ShownAmount { text: text.clone(), factor: .Some(10.0), since: .Some(1_763_337_300), until: .None }) }
+
+test "report: the exact amount stays, and what wallets show stands beside it with its factor" {
+    let all = [through_app(1, true, 1_000_000_000, 5_000_000_000, 3_989_995_000), through_app(2, false, 1_010_000_000, 3_989_995_000, 4_989_890_000)]
+    let wanted = amounts_to_show(all, .Fifo) ?? fail NotFound {}
+    let (coin, sol) = (solana.ids.SYSTEM, solana.ids.WRAPPED_SOL)
+    assert wanted == [(coin, 0), (sol, 1_000_000_000), (coin, 7), (coin, 7), (sol, 1_010_000_000)]
+    let list: Vec<Result<solana.ShownAmount, solana.NotShown>> = [split_shows("0"), split_shows("x"), split_shows("0.7"), split_shows("0.7"), split_shows("x")]
+    let f = files_with_shown(all, [], .Fifo, .Known { list }) ?? fail NotFound {}
+    let lines: Vec<str> = []
+    for l in std.text.split_views(f.trades, "\n") { lines.push(l.to_owned()) }
+    assert lines[1].contains("11111111111111111111111111111111,7 units,") && lines[1].ends_with(",,,0.7,10.0 since 2025-11-16 23:55:00")
+    assert lines[2].ends_with(",0.7,10.0 since 2025-11-16 23:55:00,,")
+    assert f.profit.contains(",0,0,10.0 since 2025-11-16 23:55:00\n")
+    // a reason stands beside the amount too, and an ordinary token has nothing there
+    let plain = files_with_shown(all, [], .Fifo, .Known { list: [.Ok(solana.ShownAmount { text: "0", factor: .None, since: .None, until: .None }), .Err(.Unreadable), .Err(.BearsInterest)] }) ?? fail NotFound {}
+    assert plain.profit.ends_with(",0,,\n") && plain.trades.contains(",,,,\"not known: the token asks apps to add interest, which") && plain.trades.contains(",,not looked up,,\n")
+    assert (files(all, [], .Fifo) ?? fail NotFound {}).profit.ends_with(",0,,not looked up\n")
+}
+
 test "report: no text can run as a formula, and commas and quotes stay in their cell" {
     assert cell("=1+1") == "'=1+1" && cell("+1") == "'+1" && cell("-1") == "'-1" && cell("@SUM(A1)") == "'@SUM(A1)"
     assert cell("\t=1") == "'\t=1" && cell("\r=1") == "\"'\r=1\"" && cell("\n=1") == "\"'\n=1\""

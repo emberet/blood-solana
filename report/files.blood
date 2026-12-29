@@ -96,12 +96,62 @@ priv fn fee_name(k: solana.FeeKind) -> str {
     }
 }
 
+/// Some tokens, such as those of shares, ask apps to multiply amounts by a factor, for example after a split.
+/// This has the answer of `solana.rpc.Endpoint.shown_amounts` for `amounts_to_show`, or why there is none.
+pub enum Shown {
+    Known { list: Vec<Result<solana.ShownAmount, solana.NotShown>> }
+    /// Nobody asked, or the server did not answer. The files say so beside each amount.
+    Unknown { why: str }
+}
+
+/// Every amount in the files that wallets may show in another way: what is held of each token, and then
+/// both sides of each trade.
+pub fn amounts_to_show(all: [solana.WalletActivity], method: solana.CostMethod) -> Option<Vec<(solana.Pubkey, u64)>> {
+    let report = solana.profit(all, solana.ProfitOptions { method })?
+    let out: Vec<(solana.Pubkey, u64)> = []
+    for t in report.tokens { out.push((t.mint, t.held)) }
+    for a in all {
+        for t in a.trades {
+            out.push((t.token_in, t.amount_in))
+            out.push((t.token_out, t.amount_out))
+        }
+    }
+    .Some(out)
+}
+
+/// Amount number `i` of `amounts_to_show` as wallets show it, and the factor that gives it. Both are empty for
+/// a token without a factor, because then the exact amount is what wallets show.
+priv fn shown_cells(s: Shown, i: u64, mint: solana.Pubkey) -> (str, str) {
+    // SOL and the two stablecoins have none
+    if (MONEY.any { m => m.0 == mint }) { return ("", "") }
+    match s {
+        .Unknown { why } => ("", why.clone())
+        .Known { list } => {
+            if i >= list.len() { return ("", "not looked up") }
+            match list[i] {
+                .Ok(x) => {
+                    let .Some(factor) = x.factor else { return ("", "") }
+                    let since = if x.since is .Some(t) && t > 0 { " since ${time_text(t)}" } else { "" }
+                    (x.text.clone(), "$factor$since")
+                }
+                .Err(e) => ("", "not known: $e")
+            }
+        }
+    }
+}
+
 /// The three files. `.None` if the amounts are too large to add up, which no real ones are.
+///
+/// It does not know what wallets show for tokens with a factor, and says so. `files_with_shown` does.
 pub fn files(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod) -> Option<Files> {
+    files_with_shown(all, unread, method, .Unknown { why: "not looked up" })
+}
+
+pub fn files_with_shown(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod, shown: Shown) -> Option<Files> {
     let report = solana.profit(all, solana.ProfitOptions { method })?
     let beside = solana.money_beside_trades(all, solana.ProfitOptions {})?
     let k = known_from(all)
-    .Some(Files { trades: trades_file(all, k), profit: profit_file(report, k), not_included: not_included_file(report, beside, unread, k) })
+    .Some(Files { trades: trades_file(all, k, shown, report.tokens.len()), profit: profit_file(report, k, shown), not_included: not_included_file(report, beside, unread, k) })
 }
 
 /// A line for each kind of money, with the profit next to all that is not in it. A profit by itself can
@@ -135,23 +185,30 @@ pub fn summary(all: [solana.WalletActivity], method: solana.CostMethod) -> Optio
     .Some(out)
 }
 
-priv fn trades_file(all: [solana.WalletActivity], k: Known) -> str {
-    let out = "time_utc,token_in,amount_in,token_out,amount_out,exchange,fees,signature\n"
+/// `first` is where the trades start in `amounts_to_show`.
+priv fn trades_file(all: [solana.WalletActivity], k: Known, shown: Shown, first: u64) -> str {
+    let out = "time_utc,token_in,amount_in,token_out,amount_out,exchange,fees,signature,amount_in_shown_now,factor_in,amount_out_shown_now,factor_out\n"
+    let i = first
     for a in all {
         for t in a.trades {
             let fees: Vec<str> = []
             for f in t.fees { fees.push("${fee_name(f.kind)} ${k.amount(f.amount, f.mint)} ${f.mint}") }
-            out.push("${when(a.time)},${t.token_in},${k.amount(t.amount_in, t.token_in)},${t.token_out},${k.amount(t.amount_out, t.token_out)},${cell("${t.venue}")},${cell(std.text.join(fees, "; "))},${t.signature}\n")
+            out.push("${when(a.time)},${t.token_in},${k.amount(t.amount_in, t.token_in)},${t.token_out},${k.amount(t.amount_out, t.token_out)},${cell("${t.venue}")},${cell(std.text.join(fees, "; "))},${t.signature}")
+            let (in_text, in_factor) = shown_cells(shown, i, t.token_in)
+            let (out_text, out_factor) = shown_cells(shown, i + 1, t.token_out)
+            out.push(",$in_text,${cell(in_factor)},$out_text,${cell(out_factor)}\n")
+            i += 2
         }
     }
     out
 }
 
-priv fn profit_file(r: solana.ProfitReport, k: Known) -> str {
+priv fn profit_file(r: solana.ProfitReport, k: Known, shown: Shown) -> str {
     let out = "token,held"
     for m in MONEY { out.push(",${m.1}_paid,${m.1}_got,${m.1}_cost_of_sold,${m.1}_got_for_sold,${m.1}_profit,${m.1}_cost_of_held") }
-    out.push(",things_not_included\n")
-    for t in r.tokens {
+    out.push(",things_not_included,held_shown_now,factor\n")
+    for i in 0..r.tokens.len() {
+        let t = r.tokens[i]
         out.push("${t.mint},${k.amount(t.held, t.mint)}")
         for m in MONEY {
             let found: Option<solana.MoneyResult> = .None
@@ -161,7 +218,8 @@ priv fn profit_file(r: solana.ProfitReport, k: Known) -> str {
                 out.push(",${amount(x.paid, d)},${amount(x.got, d)},${amount(x.cost, d)},${amount(x.proceeds, d)},${signed(x.realised(), m.2)},${amount(x.held_cost, d)}")
             } else { out.push(",,,,,,") }
         }
-        out.push(",${t.flags.len()}\n")
+        let (text, factor) = shown_cells(shown, i, t.mint)
+        out.push(",${t.flags.len()},$text,${cell(factor)}\n")
     }
     out
 }

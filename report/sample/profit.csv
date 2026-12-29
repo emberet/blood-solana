@@ -1,4 +1,4 @@
-token,held,sol_paid,sol_got,sol_cost_of_sold,sol_got_for_sold,sol_profit,sol_cost_of_held,usdc_paid,usdc_got,usdc_cost_of_sold,usdc_got_for_sold,usdc_profit,usdc_cost_of_held,usdt_paid,usdt_got,usdt_cost_of_sold,usdt_got_for_sold,usdt_profit,usdt_cost_of_held,things_not_included
-KNvBrfdC6YqcYqgfx5cbk6izNabMoxgHuqGift2iLRU,300.000000,1.500000000,1.800000000,1.250000000,1.800000000,0.550000000,0.150000000,,,,,,,,,,,,,1
-4myPoBiRhqkbzA2ysXQ1SjvYpQ1nKtR5pcUN2hpLpQ9L,4.000000000,,,,,,,0.000000,12.340000,0.000000,0.000000,0.000000,0.000000,,,,,,,3
-DA8F67C3A98KbgZFa6JdnwFR9BHxyDdWuJG4gEHSczup,2,,,,,,,10.000000,8.500000,9.523809,8.500000,-1.023809,0.476191,,,,,,,0
+token,held,sol_paid,sol_got,sol_cost_of_sold,sol_got_for_sold,sol_profit,sol_cost_of_held,usdc_paid,usdc_got,usdc_cost_of_sold,usdc_got_for_sold,usdc_profit,usdc_cost_of_held,usdt_paid,usdt_got,usdt_cost_of_sold,usdt_got_for_sold,usdt_profit,usdt_cost_of_held,things_not_included,held_shown_now,factor
+KNvBrfdC6YqcYqgfx5cbk6izNabMoxgHuqGift2iLRU,300.000000,1.500000000,1.800000000,1.250000000,1.800000000,0.550000000,0.150000000,,,,,,,,,,,,,1,,not looked up
+4myPoBiRhqkbzA2ysXQ1SjvYpQ1nKtR5pcUN2hpLpQ9L,4.000000000,,,,,,,0.000000,12.340000,0.000000,0.000000,0.000000,0.000000,,,,,,,3,,not looked up
+DA8F67C3A98KbgZFa6JdnwFR9BHxyDdWuJG4gEHSczup,2,,,,,,,10.000000,8.500000,9.523809,8.500000,-1.023809,0.476191,,,,,,,0,,not looked up

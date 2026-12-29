@@ -49,6 +49,9 @@ def check(folder, average):
     if result != theirs: wrong.append(f"profit.csv: {[(k, result.get(k), theirs.get(k)) for k in result.keys() | theirs.keys() if result.get(k) != theirs.get(k)][:3]}")
     if {r["token"]: n(r["held"], r["token"]) for r in table} != want["held"]: wrong.append("profit.csv: other amounts held")
     if {r["token"]: int(r["things_not_included"]) for r in table if r["things_not_included"] != "0"} != {m: len(f) for m, f in want["flags"].items()}: wrong.append("profit.csv: other counts of things not included")
+    # these runs use no network, so what wallets show is not known, and every token but SOL and the stablecoins must say so
+    beside = [(r["token"], r["held_shown_now"], r["factor"]) for r in table] + [(r[f"token_{w}"], r[f"amount_{w}_shown_now"], r[f"factor_{w}"]) for r in rows(folder, "trades.csv") for w in ("in", "out")]
+    if any((x, f) != ("", "" if m in COLUMNS else "not looked up") for m, x, f in beside): wrong.append("a shown amount that nobody looked up")
     out = rows(folder, "not_included.csv"); kinds = collections.Counter(r["what"] for r in out)
     names = {"arrived": "arrived", "left": "left", "bought-with-token": "bought with a token", "sold-for-token": "sold for a token", "sold-without-cost": "sold without a cost", "sold-for-other-money": "sold for other money", "not-in-history": "not in the history"}
     listed = collections.Counter((r["what"], r["token"], n(r["amount"], r["token"]), r["signature"]) for r in out if r["token"] and r["what"] != "network fees")

@@ -217,7 +217,7 @@ def made_up(rng, path):
         if rng.random() < 0.5: have[rng.choice([SOL, SOL, USDC, USDT])] += rng.choice([1, -1, -1]) * amount()  # a tip, a deposit or a transfer
         fee = rng.randrange(9999); have[SOL] -= fee
         if any(v >= 2 ** 63 for v in have.values()): break
-        s = b58(hashlib.sha512(f"{n}".encode()).digest()); out.append(f"transaction\t{s}\t{n + 1}\t{time}\t-\tread\t{before.get(SOL, 0)}\t{have[SOL]}\t{fee}")
+        s = b58(hashlib.sha512(f"{n}".encode()).digest()); out.append(f"transaction\t{s}\t{300_000_001 + n}\t{time}\t-\tread\t{before.get(SOL, 0)}\t{have[SOL]}\t{fee}")
         out += [f"trade\tJupiter\t-\t{a}\t{x}\t{b}\t{y}" for a, x, b, y in trades]
         out += [f"change\t{name('a' + t)}\t{t}\t{before.get(t, 0)}\t{have[t]}" for t in tokens + [USDC, USDT] if have[t] != before.get(t, 0)]
     count = sum(l.startswith("transaction") for l in out); order = ",".join(str(i) for i in reversed(range(count))) or "-"
