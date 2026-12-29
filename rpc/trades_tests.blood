@@ -393,3 +393,20 @@ test "trades: CLMM states its pool fee, and older records do not" {
         assert before.trades()[0].fees == [solana.TradeFee { kind: .Pool, mint: trades[0].token_out, amount: 344_191 }]
     }
 }
+
+/// A reply with the version of its transaction changed, if it is one that has the mark at its start.
+priv fn of_version(first: u8) -> str {
+    let bytes: Vec<u8> = [first, 1, 0, 0, 9, 9, 9]
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"slot\":1,\"transaction\":[\"${std.enc.base64_str(bytes, .Standard)}\",\"base64\"],\"meta\":null}}"
+}
+
+test "receipt: a transaction of a later version says so" {
+    assert (try solana.Transaction.parse([0x82, 1, 0, 0])) is .Err(e) && e == .UnsupportedVersion(2)
+    assert (try solana.Transaction.parse([0x82])) is .Err(e) && e == .UnsupportedVersion(2)
+    assert (try solana.Transaction.parse([0xff, 0xff, 3])) is .Err(e) && e == .UnsupportedVersion(127)
+    // v1 that ends too soon, and a signature without a message
+    assert (try solana.Transaction.parse([0x81])) is .Err(e) && e == .Truncated
+    assert (try solana.Transaction.parse([1, 2])) is .Err(e) && e == .Truncated
+    assert (try read_receipt(std.bytes.of_str(of_version(0x82)))) is .Err(e) && "$e" == "unexpected reply: this library cannot read transactions of version 2" && is_other_version(e)
+    assert (try read_receipt(std.bytes.of_str(of_version(0x81)))) is .Err(e) && "$e" == "unexpected reply: a transaction this library cannot read" && !is_other_version(e)
+}

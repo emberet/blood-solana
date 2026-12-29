@@ -186,6 +186,8 @@ priv fn careful(bytes: [u8]) -> TransactionView fails { ParseError } {
         if at != bytes.len() { fail ParseError.TrailingBytes }
         return v
     }
+    // no transaction has 128 signatures, so this is the mark of another version
+    if bytes.len() > 0 && bytes[0] >= 0x80 { fail ParseError.UnsupportedVersion(bytes[0] & 0x7f) }
     let count = need_length(bytes, mut at)?
     if count == 0 { fail ParseError.NoSignatures }
     pass(bytes, mut at, count * 64)?

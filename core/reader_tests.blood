@@ -173,6 +173,7 @@ priv fn transaction(bytes: [u8]) -> solana.Transaction fails { solana.ParseError
         if !r.is_empty() { fail solana.ParseError.TrailingBytes }
         return solana.Transaction { signatures, message }
     }
+    if r.peek_u8() is .Some(first) && first > 0x7f { fail solana.ParseError.UnsupportedVersion(first & 0x7f) }
     let count = need_length(mut r)?
     if count == 0 { fail solana.ParseError.NoSignatures }
     let signatures = need_signatures(mut r, count)?
