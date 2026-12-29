@@ -10,7 +10,8 @@ This version fixes answers that were wrong or missing without a warning.
 - **An unfinished history could look finished.** Too many requests never marks a transaction as unread any more, the wait that a server asks for is kept, and a used-up quota or a refused key stops the history at once and leaves it unfinished.
 - A trade from before 14 December 2021 no longer looks as if its tokens had vanished. `unread` names it, because servers did not say then whose the token accounts were.
 - After a split, `examples/wallet` showed a tenth of what wallets show.
-- Yellowstone: a stream that gets pings but no new slots connects again, a short fault of the server no longer skips what was missed, and a wrong first slot no longer blocks the stream. A `HealingStream` refuses impossible slots too.
+- Yellowstone: a stream that gets pings but no new slots connects again, and a short fault of the server no longer skips what was missed.
+- One wrong slot number from a server could silence a Yellowstone stream or a `HealingStream` for good. A slot counts only once a later one confirms it now.
 - A transaction of a later version is called unsupported and not cut short.
 - A blockhash is good for about 30 seconds. The notes said a minute.
 

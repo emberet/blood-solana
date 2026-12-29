@@ -15,7 +15,7 @@ On Solana's public server only. No provider's server was used, paid or free.
 - **Money beside trades:** for three wallets with 35, 87 and 171 transactions, trades, other money and network fees add up to the SOL that they have, to the lamport. A fourth traded again before it could be compared. For USDC and USDT there was no wallet that still held some and could be compared. 3,000 made-up histories agree with a second program.
 - **The wallet report:** every number is the same as in a second program for 500 made-up histories and four real wallets.
 - **Refusals:** pretend servers that answer as Chainstack, QuickNode, Alchemy, Triton and Helius document it. A real used-up quota was not tried.
-- **Yellowstone:** 285 trades in 342 mainnet transactions from a pretend server, through 6 drops, connections cut at 16 chosen places, servers that keep 100 or 150 slots, pings without slots and short faults. **It was not run against any provider's server.**
+- **Yellowstone:** 285 trades in 342 mainnet transactions from a pretend server, through 6 drops, connections cut at 16 chosen places, servers that keep 100 or 150 slots, pings without slots, short faults and wrong slot numbers. **It was not run against any provider's server.**
 - **0.5.0's own examples, report and README code** compile and pass unchanged, and no public name was removed or changed. Histories saved by 0.4.0 and 0.5.0 open.
 - **Not checked again:** anything with Helius, such as the quick history and the comparison of trades.
 
