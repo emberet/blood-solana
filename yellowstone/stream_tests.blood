@@ -159,6 +159,101 @@ test "yellowstone: waits grow, and a server that refuses a slot is asked for les
     assert is_about_caller(.Unauthenticated) && is_about_caller(.Unavailable) && !is_about_caller(.InvalidArgument) && !is_about_caller(.OutOfRange)
 }
 
+/// The stream after one more refusal, in a word.
+priv fn refused(mut g: GrpcStream, code: grpc.Code, message: str) -> str {
+    step_back(mut g, code, message)
+    g.tries += 1
+    match g.resume {
+        .Behind => "behind"
+        .Oldest => "oldest+${g.margin}"
+        .Now => "now"
+    }
+}
+
+test "yellowstone: short faults of a server do not end the replay, and a slot that is gone is asked for a little later" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(false)
+        defer g.close()
+        // nothing to go on from yet
+        assert refused(mut g, .Internal, "") == "behind"
+        let _ = told(mut g, [slot_message(1_000)])?
+        g.tries = 0
+        let faults: Vec<str> = []
+        for i in 0..7 { faults.push(refused(mut g, if i % 2 == 0 { .Internal } else { .Unknown }, "something broke")) }
+        assert std.text.join(faults, " ") == "oldest+4 oldest+4 oldest+4 oldest+4 oldest+4 now now"
+        came_back(mut g, .Some(1_000))
+        g.tries = 0
+        let gone: Vec<str> = []
+        for _ in 0..4 { gone.push(refused(mut g, .OutOfRange, "broadcast from 968 is not available, last available: 990")) }
+        assert std.text.join(gone, " ") == "oldest+4 oldest+8 oldest+16 now"
+        // what is about the caller changes nothing
+        came_back(mut g, .Some(1_000))
+        g.tries = 0
+        for code in [grpc.Code.Unavailable, .ResourceExhausted, .Unauthenticated] { assert refused(mut g, code, "") == "behind" }
+        assert is_about_slot(.Internal, "from_slot is not supported") && !is_about_slot(.Internal, "failed to get replay response")
+    }
+}
+
+test "yellowstone: the last try before giving up asks for the least" {
+    provide { std.sys.Host } {
+        let g = unconnected(GrpcServer { url: "https://solana.test" }, Filters {}, GrpcOptions { most_tries: 3 })
+        defer g.close()
+        let _ = told(mut g, [slot_message(1_000)])?
+        assert refused(mut g, .Internal, "") == "oldest+4" && refused(mut g, .Internal, "") == "now"
+    }
+}
+
+test "yellowstone: a server's oldest slot is not asked for itself, and never one from before the last drop" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(false)
+        defer g.close()
+        let _ = told(mut g, [slot_message(500), slot_message(1_000)])?
+        assert oldest_start(g, 980) == 984 && oldest_start(g, 900) == 968 && oldest_start(g, 966) == 970
+        // what is between is told as a gap
+        go_down(mut g)
+        came_back(mut g, .Some(984))
+        assert told(mut g, [slot_message(984), slot_message(1_001)])?.starts_with("gap 968-984")
+    }
+}
+
+test "yellowstone: only a new slot counts as a sign of life" {
+    provide { std.sys.Host } {
+        let g = quiet_stream(false)
+        defer g.close()
+        let ping = proto.Writer.new()
+        let part = ping.begin_message(6)
+        ping.end_message(6, part)
+        let ping = ping.finish()
+        let _ = told(mut g, [slot_message(1_000)])?
+        assert g.moved_at > 0
+        for m in [ping, slot_message(1_000), slot_message(999), change_message(1, 1_000)] {
+            g.moved_at = 7
+            let _ = told(mut g, [m.clone()])?
+            assert g.moved_at == 7
+        }
+        let _ = told(mut g, [slot_message(1_001)])?
+        assert g.moved_at > 7
+        // after a drop, the way through the old slots counts too
+        go_down(mut g)
+        came_back(mut g, .Some(969))
+        for slot in [500u64, 969, 970] {
+            g.moved_at = 7
+            let _ = told(mut g, [slot_message(slot)])?
+            assert g.moved_at > 7
+        }
+    }
+}
+
+test "yellowstone: a server's answer about its oldest slot is read, and a damaged one is none" {
+    let w = proto.Writer.new()
+    w.present_uint64(1, 0)
+    let whole = proto.Writer.new()
+    whole.present_uint64(1, 487_545_225)
+    let data = whole.finish()
+    assert first_number(data) == .Some(487_545_225) && first_number(w.finish()) == .Some(0) && first_number([]).is_none()
+    assert first_number(data[..3]).is_none() && first_number([255, 255, 255]).is_none()
+}
+
 test "yellowstone: an address that cannot be used says why, and never tells the token" {
     provide { std.sys.Host, http.DnsLookup } {
         for url in ["solana.test:443", "http://solana.test", "ftp://solana.test"] {

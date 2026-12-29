@@ -1,8 +1,10 @@
 /// Solana as it happens over Yellowstone gRPC, from a provider's server.
 ///
 /// One stream carries whole transactions, accounts and slots. After a drop it connects again and asks
-/// for everything from a little before where it was, so nothing is missed as long as the server still
-/// has it. It only reads. Provide `solana.rpc.Host` in a program.
+/// for everything from a little before where it was, so no transaction is missed as long as the server
+/// still has it. An account that changed several times in a slot of that time can come with its last
+/// change only, because servers keep no more, and there is no `Gap` for it. It only reads. Provide
+/// `solana.rpc.Host` in a program.
 namespace solana.yellowstone
 
 pub struct GrpcOptions {
@@ -12,7 +14,10 @@ pub struct GrpcOptions {
     pub longest_wait_ms: u64 = 30_000
     /// How many tries in a row may fail before `next` fails with `.GaveUp`.
     pub most_tries: u64 = 10
-    /// A stream without a word for this long is taken for dead. There is a slot several times a second.
+    /// A stream without a new slot for this long is taken for dead, even if the server still sends pings.
+    /// There are about 4.6 slots a second, so 30 seconds are about 140 of them. Many servers keep the last
+    /// 100 or 150, and the stream starts again 32 slots before its newest one. So a shorter time, such as
+    /// 10 seconds, avoids a `Gap` there, but it also ends a good connection when Solana itself is slow.
     pub silent_ms: u64 = 30_000
     pub connect_timeout_ms: u64 = 10_000
     /// The longest message to take. The largest account is 10 MiB.
@@ -41,9 +46,10 @@ pub enum GrpcEvent {
 priv enum Resume {
     /// From a little before the newest slot that was heard of.
     Behind
-    /// The server refused that. From the oldest slot that it has, but no further back than before.
+    /// The server refused that. From a little after the oldest slot that it has, but no further back than
+    /// before.
     Oldest
-    /// It refused that too. From now on.
+    /// It refused that too, several times. From now on.
     Now
 }
 
@@ -63,6 +69,13 @@ pub struct GrpcStream {
     priv start: u64
     priv newest: u64
     priv resume: Resume
+    /// How many times in a row the server refused, and whether it was ever because of the slot.
+    priv refusals: u64
+    priv is_slot_refused: bool
+    /// How many times in a row it did not tell its oldest slot.
+    priv untold: u64
+    /// How many slots after the server's oldest one to ask for.
+    priv margin: u64
     /// After a drop, the first slot that can have something missing, until something comes that tells
     /// whether there is a gap.
     priv unsure_from: Option<u64>
@@ -72,7 +85,11 @@ pub struct GrpcStream {
     priv floor: u64
     priv given: Set<Given>
     priv given_order: std.VecDeque<(Given, u64)>
-    priv heard_at: u64
+    /// The newest slot that this connection told, and when it did, or when the connection was made.
+    priv line_newest: u64
+    priv moved_at: u64
+    /// How the owners of token accounts count for the transaction filters.
+    priv token_accounts: Option<TokenAccounts>
     /// Failed tries to connect in a row, and why the last one did.
     priv tries: u64
     priv connect_at: u64
@@ -85,13 +102,43 @@ pub struct GrpcStream {
 /// the word that the next one is done.
 priv const LOOK_BACK: u64 = 32
 
+/// How many slots after a server's oldest one to ask for at first. That one is gone by the time the
+/// request is there, because the server forgets one with each new slot. Each refusal doubles this.
+priv const FIRST_MARGIN: u64 = 4
+priv const MOST_MARGIN: u64 = 64
+
+/// How many refusals in a row there are before the stream goes on from now: ones that say that the slot
+/// is not there, and others, which can be a short fault of the server.
+priv const MOST_SLOT_REFUSALS: u64 = 4
+priv const MOST_FAULTS: u64 = 6
+
+/// How many times to ask for the oldest slot when the server fails to answer.
+priv const MOST_UNTOLD: u64 = 3
+
 /// Two slots of one stream are never further apart than this, which is more than a month.
 priv const MOST_APART: u64 = 10_000_000
 
 /// Connects to a server. If this first try fails, so does the call: the address or the token may be
 /// wrong.
 pub fn GrpcStream.open(server: GrpcServer, filters: Filters, options: GrpcOptions) -> GrpcStream needs { Callers } fails { YellowstoneError } {
+    open_stream(server, filters, options, .None)?
+}
+
+/// The same, and a transaction also fits a transaction filter through the owners of its token accounts.
+///
+/// A wallet that is sent tokens is often not named in the transaction. Only its token account is, so
+/// `any_of: [wallet]` alone misses it. This goes for `any_of`, `all_of` and `none_of` of every
+/// transaction filter. Wrapped SOL is a token here, and SOL itself is not.
+///
+/// Yellowstone knows this since June 2026. An older server ignores it without a word, and then such
+/// transactions are missing with no error and no `Gap`. To find out, send a wallet some tokens.
+pub fn GrpcStream.open_with_token_accounts(server: GrpcServer, filters: Filters, token_accounts: TokenAccounts, options: GrpcOptions) -> GrpcStream needs { Callers } fails { YellowstoneError } {
+    open_stream(server, filters, options, .Some(token_accounts))?
+}
+
+priv fn open_stream(server: GrpcServer, filters: Filters, options: GrpcOptions, token_accounts: Option<TokenAccounts>) -> GrpcStream needs { Callers } fails { YellowstoneError } {
     let g = unconnected(server, filters, options)
+    g.token_accounts = token_accounts
     if (try g.connect()) is .Err(e) {
         g.close()
         fail e
@@ -104,8 +151,8 @@ priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) 
         server: GrpcServer { url: server.url.clone(), token: server.token.clone() }
         filters: Filters { transactions: filters.transactions.clone(), accounts: filters.accounts.clone(), slots: filters.slots, commitment: filters.commitment }
         options: GrpcOptions { ..options }
-        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
-        heard_at: 0, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
+        line: [], ready: std.VecDeque.new(), start: 0, newest: 0, resume: .Behind, refusals: 0, is_slot_refused: false, untold: 0, margin: FIRST_MARGIN, unsure_from: .None, starts_by: .None, floor: 0, given: .new(), given_order: std.VecDeque.new()
+        line_newest: 0, moved_at: 0, token_accounts: .None, tries: 0, connect_at: 0, waits: 0, up_since: 0, pings: 0
     }
 }
 
@@ -132,13 +179,10 @@ pub fn GrpcStream.next(mut g: GrpcStream, deadline: u64) -> Option<GrpcEvent> ne
             continue
         }
         // what waits already is taken even by a caller that is late
-        let dead_at = g.heard_at.saturating_add(g.options.silent_ms.saturating_mul(1_000_000))
+        let dead_at = g.moved_at.saturating_add(g.options.silent_ms.saturating_mul(1_000_000))
         let until = std.num.max(std.num.min(deadline, dead_at), now + 1_000_000)
         match try line_hear(mut g.line[0], until) {
-            .Ok(.Message { bytes }) => {
-                g.heard_at = std.sys.Clock.now()
-                if take_message(mut g, bytes)? is .Some(x) { return .Some(x) }
-            }
+            .Ok(.Message { bytes }) => if take_message(mut g, bytes)? is .Some(x) { return .Some(x) }
             .Ok(.Nothing) => if std.sys.Clock.now() >= dead_at { go_down(mut g) }
             .Ok(.Ended { .. }) | .Err(_) => go_down(mut g)
         }
@@ -179,10 +223,7 @@ priv fn GrpcStream.reconnect(mut g: GrpcStream) -> Option<GrpcEvent> needs { Cal
             return .Some(.Reconnected { tries })
         }
         .Err(e) => {
-            // a server that will not start from that slot is asked for less the next time
-            if e is .Refused { code, .. } && g.newest > 0 && !is_about_caller(code) {
-                g.resume = if g.resume is .Behind { .Oldest } else { .Now }
-            }
+            if e is .Refused { code, message } { step_back(mut g, code, message) }
             "$e"
         }
     }
@@ -205,6 +246,34 @@ priv fn is_about_caller(code: grpc.Code) -> bool {
     }
 }
 
+/// Whether a refusal is about the slot to start from, which will not get better. The project's own server
+/// says `OutOfRange` for one that is gone, and `Internal` if it keeps none (`grpc.rs`, version 18.0.2).
+priv fn is_about_slot(code: grpc.Code, message: str) -> bool {
+    match code {
+        .OutOfRange | .InvalidArgument | .FailedPrecondition | .NotFound | .Unimplemented => true
+        _ => message.contains("from_slot is not supported") || message.contains("is not available, last available")
+    }
+}
+
+/// A server that will not go on from a slot is asked for less the next time. But it can have a short
+/// fault of its own, and going on from now loses something for sure, so that comes last.
+priv fn step_back(mut g: GrpcStream, code: grpc.Code, message: str) {
+    if g.newest == 0 || is_about_caller(code) { return }
+    let is_slot = is_about_slot(code, message)
+    g.refusals = g.refusals.saturating_add(1)
+    if is_slot { g.is_slot_refused = true }
+    match g.resume {
+        .Behind => g.resume = .Oldest
+        .Oldest => {
+            if is_slot { g.margin = std.num.min(g.margin * 2, MOST_MARGIN) }
+            // the last try before `next` gives up must be the one that asks for the least
+            let is_last = g.tries.saturating_add(2) >= g.options.most_tries
+            if is_last || g.refusals >= (if is_slot { MOST_SLOT_REFUSALS } else { MOST_FAULTS }) { g.resume = .Now }
+        }
+        .Now => ()
+    }
+}
+
 /// Connects, asks, and waits for the first message.
 priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { YellowstoneError } {
     let deadline = http.read_deadline(std.sys.Clock.now(), g.options.connect_timeout_ms)
@@ -222,7 +291,7 @@ priv fn GrpcStream.connect(mut g: GrpcStream) needs { Callers } fails { Yellowst
     g.line.push(move line)
     came_back(mut g, from)
     let now = std.sys.Clock.now()
-    g.heard_at = now
+    g.moved_at = now
     g.up_since = now
 }
 
@@ -232,6 +301,11 @@ priv fn behind(g: GrpcStream) -> u64 { std.num.max(g.start, g.newest.saturating_
 /// Takes note of where the server was asked to start.
 priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
     g.resume = .Behind
+    g.refusals = 0
+    g.is_slot_refused = false
+    g.untold = 0
+    g.margin = FIRST_MARGIN
+    g.line_newest = 0
     g.floor = from ?? behind(g)
     g.starts_by = .None
     let asked = from ?? return
@@ -246,15 +320,25 @@ priv fn came_back(mut g: GrpcStream, from: Option<u64>) {
 }
 
 /// What is wrong, if the server will not send. `from` becomes the slot it was asked to start at.
-priv fn GrpcStream.ask(g: GrpcStream, mut line: Line, mut from: Option<u64>, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
+priv fn GrpcStream.ask(mut g: GrpcStream, mut line: Line, mut from: Option<u64>, deadline: u64) -> Option<YellowstoneError> needs { Wires } fails { Lost } {
     if g.newest > 0 {
         match g.resume {
             .Behind => from = .Some(behind(g))
-            .Oldest => if oldest_slot(mut line, deadline)? is .Some(oldest) { from = .Some(std.num.max(oldest, behind(g))) }
+            .Oldest => match oldest_slot(mut line, deadline)? {
+                .Slot { slot } => from = .Some(oldest_start(g, slot))
+                .Nothing => ()
+                .Refused { code, message } => {
+                    // a short fault, or a server that never answers this
+                    g.untold = g.untold.saturating_add(1)
+                    if !is_never(code) && g.untold < MOST_UNTOLD { return .Some(.Refused { code, message }) }
+                    // it can still have the slot, if it did not say otherwise
+                    if !g.is_slot_refused { from = .Some(behind(g)) }
+                }
+            }
             .Now => ()
         }
     }
-    line_start(mut line, "/geyser.Geyser/Subscribe", request_bytes(g.filters, from), false)?
+    line_start(mut line, "/geyser.Geyser/Subscribe", request_bytes(g.filters, g.token_accounts, from), false)?
     match line_hear(mut line, deadline)? {
         .Message { bytes } => {
             line.ready.push_front(bytes)
@@ -265,12 +349,34 @@ priv fn GrpcStream.ask(g: GrpcStream, mut line: Line, mut from: Option<u64>, dea
     }
 }
 
-/// The oldest slot that the server can start from, if it says.
-priv fn oldest_slot(mut line: Line, deadline: u64) -> Option<u64> needs { Wires } fails { Lost } {
+/// Whether a server that says this to one kind of call will always say it.
+priv fn is_never(code: grpc.Code) -> bool {
+    match code {
+        .Unimplemented | .PermissionDenied | .Unauthenticated | .NotFound | .InvalidArgument => true
+        _ => false
+    }
+}
+
+/// Where to start with a server that has nothing older than `oldest`.
+priv fn oldest_start(g: GrpcStream, oldest: u64) -> u64 { std.num.max(behind(g), oldest.saturating_add(g.margin)) }
+
+/// What a server says about the oldest slot that it can start from.
+priv enum Oldest {
+    Slot { slot: u64 }
+    /// It keeps none.
+    Nothing
+    Refused { code: grpc.Code, message: str }
+}
+
+priv fn oldest_slot(mut line: Line, deadline: u64) -> Oldest needs { Wires } fails { Lost } {
     line_start(mut line, "/geyser.Geyser/SubscribeReplayInfo", [], true)?
     match line_hear(mut line, deadline)? {
-        .Message { bytes } => first_number(bytes)
-        _ => .None
+        .Message { bytes } => match first_number(bytes) {
+            .Some(slot) => .Slot { slot }
+            .None => .Nothing
+        }
+        .Nothing => fail Lost { why: "the server does not answer" }
+        .Ended { code, message } => .Refused { code, message }
     }
 }
 
@@ -303,6 +409,11 @@ priv fn take_message(mut g: GrpcStream, bytes: [u8]) -> Option<GrpcEvent> needs 
     // a wrong number would make everything after it look old
     if g.newest > 0 && (slot > g.newest.saturating_add(MOST_APART) || slot.saturating_add(MOST_APART) < g.newest) {
         fail YellowstoneError.BadReply { detail: "slot $slot cannot come after slot ${g.newest}" }
+    }
+    // old ones tell it too: a server that starts from far back is on its way
+    if slot > g.line_newest {
+        g.line_newest = slot
+        g.moved_at = std.sys.Clock.now()
     }
     if slot < g.floor { return .None }
     if g.start == 0 { g.start = slot }

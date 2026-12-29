@@ -1,7 +1,7 @@
 /// Yellowstone's messages: what to ask for, and what comes.
 ///
 /// The layouts are from `geyser.proto` and `solana-storage.proto` in
-/// github.com/rpcpool/yellowstone-grpc, version 15. Fields that are not needed are passed over, and so are
+/// github.com/rpcpool/yellowstone-grpc, version 15.0.0, commit 1d86633e03c6af6bc19d5d4fd8159e8bd3a6f900. Fields that are not needed are passed over, and so are
 /// ones that are newer.
 namespace solana.yellowstone
 
@@ -18,6 +18,16 @@ pub struct TransactionFilter {
     pub with_failed: bool = false
     /// Whether to send the validators' votes too, which are most of all transactions.
     pub with_votes: bool = false
+}
+
+/// Which owners of token accounts count as mentioned by a transaction. See
+/// `GrpcStream.open_with_token_accounts`.
+@derive(Copy, Eq)
+pub enum TokenAccounts {
+    /// The owner of every token account in it, even one whose amount stays the same.
+    All
+    /// Only the owners whose token amount is another one after it, or whose token account it closed.
+    Changed
 }
 
 /// Some bytes of an account's data, and where they start.
@@ -53,7 +63,7 @@ priv const MOST_FILTERS: u64 = 1_000
 // ---- asking ----
 
 /// A `SubscribeRequest`. Slots are always asked for, because they tell how far the stream has come.
-priv fn request_bytes(f: Filters, from_slot: Option<u64>) -> Vec<u8> {
+priv fn request_bytes(f: Filters, token_accounts: Option<TokenAccounts>, from_slot: Option<u64>) -> Vec<u8> {
     let w = proto.Writer.new()
     for i in 0..f.accounts.len() {
         let entry = w.begin_message(1)
@@ -74,7 +84,7 @@ priv fn request_bytes(f: Filters, from_slot: Option<u64>) -> Vec<u8> {
         let entry = w.begin_message(3)
         w.present_string(1, "t$i")
         let value = w.begin_message(2)
-        write_transaction_filter(mut w, f.transactions[i])
+        write_transaction_filter(mut w, f.transactions[i], token_accounts)
         w.end_message(2, value)
         w.end_message(3, entry)
     }
@@ -87,12 +97,13 @@ priv fn request_bytes(f: Filters, from_slot: Option<u64>) -> Vec<u8> {
     w.finish()
 }
 
-priv fn write_transaction_filter(mut w: proto.Writer, f: TransactionFilter) {
+priv fn write_transaction_filter(mut w: proto.Writer, f: TransactionFilter, token_accounts: Option<TokenAccounts>) {
     if !f.with_votes { w.present_bool(1, false) }
     if !f.with_failed { w.present_bool(2, false) }
     for k in f.any_of { w.present_string(3, "$k") }
     for k in f.none_of { w.present_string(4, "$k") }
     for k in f.all_of { w.present_string(6, "$k") }
+    if token_accounts is .Some(t) { w.present_enum_i32(30, if t is .All { 0 } else { 1 }) }
 }
 
 priv fn write_account_filter(mut w: proto.Writer, f: AccountFilter) {

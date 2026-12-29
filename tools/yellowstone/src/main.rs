@@ -12,7 +12,17 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().unwrap().iter(
 fn num(v: &Value) -> u64 { v.as_u64().unwrap() }
 
 /// One prepared transaction, and the addresses in it.
-struct Tx { info: SubscribeUpdateTransactionInfo, keys: Vec<String>, failed: bool }
+struct Tx { info: SubscribeUpdateTransactionInfo, keys: Vec<String>, failed: bool, owners: Vec<String>, changed: Vec<String> }
+
+/// The owners of the token accounts, and of those that hold another amount after it or are closed, as
+/// `plugin/filter/filter.rs` of the project finds them.
+fn owners(meta: &cb::TransactionStatusMeta) -> (Vec<String>, Vec<String>) {
+    let (before, after) = (&meta.pre_token_balances, &meta.post_token_balances);
+    let amount = |list: &[cb::TokenBalance], b: &cb::TokenBalance| list.iter().find(|x| x.account_index == b.account_index).and_then(|x| x.ui_token_amount.as_ref().map(|a| a.amount.clone()));
+    let all: Vec<_> = before.iter().chain(after).filter(|b| !b.owner.is_empty()).collect();
+    let changed = all.iter().filter(|b| amount(before, b) != amount(after, b)).map(|b| b.owner.clone()).collect();
+    (all.iter().map(|b| b.owner.clone()).collect(), changed)
+}
 
 fn read(v: &Value) -> Tx {
     let (m, r) = (&v["message"], &v["meta"]);
@@ -38,15 +48,17 @@ fn read(v: &Value) -> Tx {
         pre_token_balances: list(&r["tokens_before"]).map(balance).collect(), post_token_balances: list(&r["tokens_after"]).map(balance).collect(),
         loaded_writable_addresses: list(&r["writable"]).map(hex_of).collect(), loaded_readonly_addresses: list(&r["readonly"]).map(hex_of).collect(), ..Default::default()
     };
+    let (owners, changed) = owners(&meta);
     let signatures: Vec<Vec<u8>> = list(&v["signatures"]).map(hex_of).collect();
     Tx { info: SubscribeUpdateTransactionInfo { signature: signatures[0].clone(), is_vote: false, transaction: Some(cb::Transaction { signatures, message: Some(message) }), meta: Some(meta), index: 0 },
-         keys: list(&v["all_keys"]).map(|k| k.as_str().unwrap().to_string()).collect(), failed }
+         keys: list(&v["all_keys"]).map(|k| k.as_str().unwrap().to_string()).collect(), failed, owners, changed }
 }
 
-struct Fake { slots: Arc<HashMap<u64, Vec<Tx>>>, now: Arc<AtomicU64>, window: u64, calls: Arc<AtomicU64>, pings: Arc<AtomicU64>, token: String, calm: u64, honest: bool, quiet: bool, shaky: bool }
+struct Fake { failing: Arc<AtomicU64>, turns: AtomicU64, slots: Arc<HashMap<u64, Vec<Tx>>>, now: Arc<AtomicU64>, window: u64, calls: Arc<AtomicU64>, pings: Arc<AtomicU64>, token: String, calm: u64, mode: String }
 
 fn fits(f: &SubscribeRequestFilterTransactions, t: &Tx) -> bool {
-    let has = |k: &String| t.keys.contains(k);
+    let more: &[String] = match f.token_accounts { None => &[], Some(0) => &t.owners, Some(_) => &t.changed };
+    let has = |k: &String| t.keys.contains(k) || more.contains(k);
     (f.account_include.is_empty() || f.account_include.iter().any(has)) && f.account_required.iter().all(has) && !f.account_exclude.iter().any(has) && f.failed.map_or(true, |x| x == t.failed)
 }
 
@@ -68,19 +80,28 @@ impl Geyser for Fake {
         if q.metadata().get("x-token").and_then(|t| t.to_str().ok()) != Some(&self.token) { return Err(Status::unauthenticated("no such token")); }
         let mut input = q.into_inner();
         let ask = input.next().await.ok_or(Status::invalid_argument("nothing asked"))??;
-        let call = self.calls.fetch_add(1, SeqCst); let now = self.now.load(SeqCst); let oldest = now.saturating_sub(self.window).max(FIRST);
+        let call = self.calls.fetch_add(1, SeqCst); let now = self.now.load(SeqCst);
+        let from_drop = self.failing.load(SeqCst);
         println!("call {call} from_slot {:?} at {now} commitment {:?} slots {:?} transactions {:?} accounts {:?}", ask.from_slot, ask.commitment, ask.slots, ask.transactions, ask.accounts);
-        if self.shaky && call % 2 == 1 { println!("refused call {call}"); return Err(Status::internal("something broke")); }
+        // a few refusals after each drop, for what the server's own trouble is and not the caller's request
+        if from_drop > 0 {
+            self.failing.fetch_sub(1, SeqCst); println!("refused call {call}");
+            return Err(if self.mode == "honest-late" { Status::unavailable("restarting") } else if from_drop % 2 == 1 { Status::internal("something broke") } else { Status::unknown("something broke") });
+        }
+        // the way from the caller to here takes a while, and time goes on
+        if self.mode == "honest-late" { tokio::time::sleep(Duration::from_millis(50)).await; }
+        let now = self.now.load(SeqCst); let oldest = now.saturating_sub(self.window).max(FIRST); let turn = self.turns.fetch_add(1, SeqCst);
         // a server from before from_slot does not know it, and starts from now
-        let from = if self.honest { ask.from_slot } else { None };
-        if let Some(s) = from { if s < oldest { println!("refused {s}, the oldest is {oldest}"); return Err(Status::invalid_argument(format!("broadcast from {s} is not available, last available: {oldest}"))); } }
+        let from = if self.mode != "old" { ask.from_slot } else { None };
+        if let Some(s) = from { if s < oldest { println!("refused {s}, the oldest is {oldest}"); return Ok(Response::new(Box::pin(tokio_stream::iter([Err(Status::out_of_range(format!("broadcast from {s} is not available, last available: {oldest}")))])))); } }
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let (slots, clock, pings) = (self.slots.clone(), self.now.clone(), self.pings.clone());
         tokio::spawn(async move { while let Some(Ok(m)) = input.next().await { if m.ping.is_some() { pings.fetch_add(1, SeqCst); } } });
         // how long this one lasts, and how it ends
-        let life = if call >= self.calm { u64::MAX } else { 50 + call * 13 % 40 }; 
+        let life = if turn >= self.calm { u64::MAX } else { 50 + turn * 13 % 40 };
         // going silent costs the caller half a minute, so the best server does it once
-        let end = if call + 1 == self.calm && self.quiet && self.window >= 100_000 { 3 } else { call % 3 };
+        let end = if self.mode == "honest-pings" { 4 } else if turn + 1 == self.calm && self.mode == "honest" && self.window >= 100_000 { 3 } else { turn % 3 };
+        let (failing, faults) = (self.failing.clone(), match self.mode.as_str() { "honest-shaky" | "honest-late" => 2, _ => 0 });
         tokio::spawn(async move {
             let update = |filters: Vec<String>, u| Ok(SubscribeUpdate { filters, update_oneof: Some(u), created_at: None });
             let mut at = from.unwrap_or(now + 1); let mut sent = 0u64;
@@ -110,8 +131,10 @@ impl Geyser for Fake {
                 if at % 10 == 0 && tx.send(update(vec![], UpdateOneof::Ping(SubscribeUpdatePing {}))).await.is_err() { return; }
                 at += 1;
                 if sent + (at - from.unwrap_or(now + 1)) >= life {
-                    println!("call {call} ends at {at} in way {end}");
+                    println!("call {call} ends at {at} in way {end}"); failing.store(faults, SeqCst);
                     match end { 0 => { let _ = tx.send(Err(Status::unavailable("restarting"))).await; } 1 => {} 2 => { let _ = tx.send(Err(Status::internal("lagged"))).await; }
+                        // still there, but its slots stand still
+                        4 => { while tx.send(update(vec![], UpdateOneof::Ping(SubscribeUpdatePing {}))).await.is_ok() { tokio::time::sleep(Duration::from_secs(1)).await; } }
                         _ => { tokio::time::sleep(Duration::from_secs(3600)).await; } }
                     return;
                 }
@@ -135,14 +158,19 @@ impl Geyser for Fake {
     async fn get_version(&self, _: Request<GetVersionRequest>) -> Result<Response<GetVersionResponse>, Status> { Err(Status::unimplemented("")) }
 }
 
-/// yellowstone-fake PORT TRANSACTIONS TOKEN WINDOW DROPS SLOT_MS honest|honest-loud|honest-shaky|old
+/// yellowstone-fake PORT TRANSACTIONS TOKEN WINDOW DROPS SLOT_MS MODE
+///
+/// `honest` goes silent at its last drop, and the other modes do not. `honest-loud` has nothing else to it.
+/// `honest-shaky` has two short faults after each drop, `honest-late` is away for longer after one
+/// and slow to answer, and `honest-pings` drops nobody but sends only pings. `old` does not know how to
+/// start from a slot.
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect(); let n = |i: usize| a[i].parse::<u64>().unwrap();
     let mut slots: HashMap<u64, Vec<Tx>> = HashMap::new();
     for line in std::fs::read_to_string(&a[2]).unwrap().lines() { let v: Value = serde_json::from_str(line).unwrap(); slots.entry(num(&v["slot"])).or_default().push(read(&v)); }
     let (now, pings, calls) = (Arc::new(AtomicU64::new(FIRST)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let fake = Fake { slots: Arc::new(slots), now: now.clone(), window: n(4), calls: calls.clone(), pings: pings.clone(), token: a[3].clone(), calm: n(5), honest: a[7].starts_with("honest"), quiet: a[7] == "honest", shaky: a[7] == "honest-shaky" };
+    let fake = Fake { slots: Arc::new(slots), now: now.clone(), window: n(4), calls: calls.clone(), pings: pings.clone(), token: a[3].clone(), calm: n(5), mode: a[7].clone(), failing: Arc::new(AtomicU64::new(0)), turns: AtomicU64::new(0) };
     let step = n(6);
     // time stands still until the first caller is there
     tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_millis(step)).await; if calls.load(SeqCst) > 0 { let s = now.fetch_add(1, SeqCst); if s % 50 == 0 { println!("slot {s}, {} pings from callers", pings.load(SeqCst)); } } } });

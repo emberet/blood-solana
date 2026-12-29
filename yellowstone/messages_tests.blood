@@ -40,12 +40,20 @@ test "yellowstone: a request has each filter under its own name" {
     let a = who(1)
     let b = who(2)
     let f = Filters { transactions: [TransactionFilter { any_of: [a], all_of: [b] }, TransactionFilter { none_of: [a], with_failed: true, with_votes: true }], commitment: .Finalized }
-    let data = request_bytes(f, .Some(77))
+    let data = request_bytes(f, .None, .Some(77))
     // no votes and no failed ones, unless they are asked for
     assert entries(data, 3) == "t0=1:0 2:0 3:$a 6:$b | t1=4:$a" && entries(data, 2) == "s=1:1" && entries(data, 1).is_empty()
     // the commitment, and the slot to start from
-    assert shown(data, []).ends_with(" 6:2 11:77") && !shown(request_bytes(f, .None), []).contains("11:")
+    assert shown(data, []).ends_with(" 6:2 11:77") && !shown(request_bytes(f, .None, .None), []).contains("11:")
     assert shown(ping_bytes(5), [9]) == "9:{1:5}"
+}
+
+test "yellowstone: owners of token accounts count only when that is asked for" {
+    let f = Filters { transactions: [TransactionFilter { any_of: [who(1)] }] }
+    let filter = "t0=1:0 2:0 3:${who(1)}"
+    assert entries(request_bytes(f, .None, .None), 3) == filter
+    // 0 is a choice too, so it must be there
+    assert entries(request_bytes(f, .Some(.All), .None), 3) == "$filter 30:0" && entries(request_bytes(f, .Some(.Changed), .None), 3) == "$filter 30:1"
 }
 
 test "yellowstone: an account filter has the size and the bytes to look for" {
