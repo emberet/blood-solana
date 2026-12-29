@@ -110,11 +110,11 @@ test "block: a transaction that cannot be read is listed, and the others are sti
         let whole = saved_block()?
         let good = read_text(whole)?
         let id = good.receipts[4].transaction.id()
-        // the fifth one's bytes, its fee and its record
+        // the fifth one's first byte, which is then a version that is not known, its fee and its record
         let start = whole.find(good.receipts[4].transaction.to_base64())?
         let broken = "${whole[..start]}gg${whole[start + 2..]}"
         let b = read_text(broken)?
-        assert b.unread == [UnreadInBlock { place: 4, signature: .None, why: "a transaction this library cannot read" }]
+        assert b.unread == [UnreadInBlock { place: 4, signature: .None, why: "this library cannot read transactions of version 2" }]
         assert b.receipts.len() == 5 && b.receipts[3] == good.receipts[3] && b.receipts[4] == good.receipts[5]
         let at = last_find(whole[..start], "{\"meta\":")
         let no_record = "${whole[..at]}{\"meta\":null${whole[start - "},\"transaction\":[\"".len() + 1..]}"

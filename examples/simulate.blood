@@ -6,13 +6,17 @@ namespace examples.simulate
 
 /// What the server says about the transfer, in a few lines.
 priv fn report(server: solana.rpc.Endpoint, from: solana.Pubkey, to: solana.Pubkey, lamports: u64) -> str needs { http.Client } fails { solana.rpc.Error, solana.BuildError } {
-    // the server puts a real blockhash in, so any will do here
-    let message = solana.Message.build(from, [solana.instructions.transfer(from, to, lamports)], solana.ids.SYSTEM)?
+    // A v1 message states its limits, and they are not known yet. So measure with the widest ones. The
+    // server puts a real blockhash in, so any will do here.
+    let widest = solana.Config { compute_unit_limit: .Some(solana.rpc.MAX_COMPUTE_UNITS), loaded_accounts_bytes: .Some(solana.rpc.MAX_LOADED_ACCOUNTS_BYTES) }
+    let message = solana.Message.build_v1(from, [solana.instructions.transfer(from, to, lamports)], solana.ids.SYSTEM, widest)?
     let written = message.writable_keys([]) ?? []
-    let result = server.simulate(solana.Transaction.unsigned(move message)?)?
-    if result.error is .Some(why) { return "It would fail: $why\n${std.text.join(result.logs, "\n")}\n" }
+    let result = server.measure(solana.Transaction.unsigned(move message)?)?
+    if result.simulation.error is .Some(why) { return "It would fail: $why\n${std.text.join(result.simulation.logs, "\n")}\n" }
+    let .Some(limits) = result.v1_limits(10) else { return "It would work, but the server does not say how much it used\n" }
     let fees = server.priority_fees(written)?
-    "It would work, with ${result.units_used} compute units.\nLimit to set: ${result.suggested_limit() ?? 0}\nPriority fees lately: ${fees.low} low, ${fees.middle} middle, ${fees.high} high, in ${fees.blocks} blocks\n"
+    let total = if solana.rpc.priority_fee_total(fees.middle, limits.compute_units) is .Some(lamports) { "$lamports lamports" } else { "too much to count" }
+    "It would work, with ${result.simulation.units_used} compute units.\nFor v1, with a tenth to spare: compute limit ${limits.compute_units}, data limit ${limits.loaded_accounts_bytes} bytes, priority fee $total in all\nPriority fees lately, in millionths of a lamport for each unit: ${fees.low} low, ${fees.middle} middle, ${fees.high} high, in ${fees.blocks} blocks\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {

@@ -22,6 +22,9 @@ priv fn summary(b: solana.rpc.LandedBlock, trades: u64) -> str {
         let name = if u.signature is .Some(s) { "$s" } else { "no signature" }
         out.push("number ${u.place}, $name: ${u.why}\n")
     }
+    let unclear: u64 = 0
+    for r in b.receipts { if !r.can_read_trades() { unclear += 1 } }
+    if unclear > 0 { out.push("$unclear transactions can have trades that cannot be read, because the server does not say which instruction ran which\n") }
     let failed: u64 = 0
     for r in b.receipts { if r.failed { failed += 1 } }
     let time = if b.time is .Some(t) { "Unix time $t" } else { "an unknown time" }
