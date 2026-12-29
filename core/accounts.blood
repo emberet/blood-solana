@@ -23,6 +23,10 @@ pub struct TokenAccount {
     pub close_authority: Option<Pubkey>
 }
 
+/// What defines a token: how many exist and who controls it.
+///
+/// `Mint.parse` looks only at the data. Check that the account's owner is `solana.ids.TOKEN` or
+/// `solana.ids.TOKEN_2022` first, because any program can store bytes that look like a mint.
 @derive(Eq)
 pub struct Mint {
     /// Who can create more tokens. `.None` means the supply can only fall.

@@ -13,6 +13,8 @@ pub struct GrpcServer {
     pub token: str = ""
 }
 
+/// Why a Yellowstone call failed. The stream still works after a `.BadReply`, and after `.GaveUp` the next
+/// call starts over.
 pub enum YellowstoneError {
     /// The address is not one that this can use. It says why, without the address.
     BadAddress { why: str }

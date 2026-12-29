@@ -16,8 +16,14 @@ pub const DEVNET: str = "https://api.devnet.solana.com"
 @derive(Copy, Eq)
 pub enum Commitment { Processed, Confirmed, Finalized }
 
+/// A server to ask, and how settled its answers must be. `Endpoint.new` takes its address.
+///
+/// The address can hold a provider's key, so do not print or save it. The errors here leave it out.
 pub struct Endpoint { pub url: str, pub commitment: Commitment = .Finalized }
 
+/// Why a call to a server failed. A `.None` or an empty list from a call is an answer and not a failure.
+///
+/// Only some failures are worth trying again: too many requests, and a server that is down.
 pub enum Error {
     /// The request did not get a good HTTP answer. 429 means too many requests.
     Http { error: http.ClientError }
@@ -108,6 +114,7 @@ pub struct Account {
     pub executable: bool
 }
 
+/// What a transaction needs to be accepted, and how long it is good for: about 30 seconds.
 @derive(Copy, Eq)
 pub struct Blockhash {
     pub hash: solana.Pubkey

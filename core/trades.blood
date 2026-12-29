@@ -54,6 +54,10 @@ pub enum FeeKind {
 @derive(Copy, Eq)
 pub struct TradeFee { pub kind: FeeKind, pub mint: Pubkey, pub amount: u64 }
 
+/// One swap, the same for every venue: `trader` gave `amount_in` of `token_in` for `amount_out` of `token_out`.
+///
+/// The bought token can go to another wallet. `trader` is who paid, so do not add `amount_out` to what that
+/// wallet holds: `Receipt.activity` tells what each wallet's own accounts gained.
 @derive(Eq)
 pub struct Trade {
     pub venue: Venue

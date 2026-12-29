@@ -26,6 +26,7 @@ pub struct GrpcOptions {
     pub local: bool = false
 }
 
+/// What a stream tells. Handle `.Gap`: it is the only sign that something was lost.
 @derive(Eq)
 pub enum GrpcEvent {
     /// A transaction with everything the chain recorded about it, so `receipt.trades()` works. `index` is
@@ -57,6 +58,10 @@ priv enum Resume {
 @derive(Copy, Eq, Hash)
 priv struct Given { bytes: [u8; 32], number: u64 }
 
+/// An open Yellowstone stream that mends itself after a drop. End it with `close`.
+///
+/// Call `next` in a loop without long breaks. A program that is too slow is cut off by the server, and
+/// after a long break the server may no longer have what was missed.
 pub struct GrpcStream {
     priv server: GrpcServer
     priv filters: Filters

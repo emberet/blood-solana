@@ -89,6 +89,11 @@ priv struct Listed {
     is_done: bool
 }
 
+/// A wallet's whole history, read a request at a time. `read` runs to the end, or `step` does one piece, and
+/// `save` and `load` keep it for another day.
+///
+/// Before you trust a result, check three things: `progress().is_complete`, that `unread` is empty, and
+/// that `starts_with_sol` is `.None`. Otherwise something is missing or may be.
 pub struct WalletHistory {
     priv wallet: solana.Pubkey
     priv lists: Vec<Listed>

@@ -6,6 +6,8 @@ pub const MAX_TRANSACTION_BYTES: u64 = 1232
 /// The most bytes a v1 transaction may have.
 pub const MAX_V1_TRANSACTION_BYTES: u64 = 4096
 
+/// Why bytes are not a transaction that this library can read. `.UnsupportedVersion` can be a good
+/// transaction of a later kind, and all the others are damage.
 @derive(Copy, Eq)
 pub enum ParseError {
     /// The bytes end before the transaction does.
@@ -56,6 +58,11 @@ pub struct Config {
     pub heap_bytes: Option<u32> = .None
 }
 
+/// The part of a transaction that gets signed: its accounts, a recent blockhash and the instructions. Make
+/// one with `Message.build_v1`, `Message.build` or `Message.build_with_tables`.
+///
+/// For v0, `keys` is not every account: ones from lookup tables are only in `lookups`, by number. A blockhash
+/// is good for about 30 seconds, so take it last, just before the wallet signs.
 @derive(Eq)
 pub struct Message {
     pub version: Version
@@ -69,6 +76,10 @@ pub struct Message {
     pub config: Config = Config {}
 }
 
+/// A message and its signatures. `Transaction.unsigned` makes one with blank signatures for a wallet to
+/// fill in, and `to_base64` gives the text that wallets take.
+///
+/// This library does not check signatures. A transaction that parses can be unsigned or forged.
 @derive(Eq)
 pub struct Transaction { pub signatures: Vec<Signature>, pub message: Message }
 

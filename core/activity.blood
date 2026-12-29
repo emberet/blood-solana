@@ -19,6 +19,10 @@ pub struct AccountChange {
 @derive(Copy, Eq)
 pub struct MintDecimals { pub mint: Pubkey, pub decimals: u8 }
 
+/// What one transaction did for one wallet. `WalletHistory.activity` gives these oldest first, as `profit`
+/// needs them.
+///
+/// The trades are not all that moved: `other_moves` gives the rest.
 @derive(Eq)
 pub struct WalletActivity {
     pub signature: Signature

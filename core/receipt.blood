@@ -29,6 +29,10 @@ pub struct TokenBalance {
     pub decimals: u8
 }
 
+/// A landed transaction with everything the chain recorded: what ran, and what each account had before and
+/// after. `Endpoint.receipt` fetches one, and `trades` reads the trades from it.
+///
+/// A failed transaction has a receipt too, and moved nothing but its fee: look at `failed` first.
 @derive(Eq)
 pub struct Receipt {
     pub transaction: Transaction

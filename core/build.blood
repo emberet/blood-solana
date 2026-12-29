@@ -9,6 +9,8 @@ pub struct AccountMeta { pub key: Pubkey, pub signer: bool, pub writable: bool }
 @derive(Eq)
 pub struct Instruction { pub program: Pubkey, pub accounts: Vec<AccountMeta>, pub data: Vec<u8> }
 
+/// Why a message or transaction cannot be built. All of these come from what was asked for, so trying again
+/// does not help. None of them says that a transaction would work: `Endpoint.simulate` tries it.
 @derive(Copy, Eq)
 pub enum BuildError {
     NoInstructions

@@ -103,6 +103,11 @@ pub struct TokenProfit {
 @derive(Copy, Eq)
 pub struct MoneyExchange { pub signature: Signature, pub gave: MoneyAmount, pub got: MoneyAmount }
 
+/// Profit for each token, from `profit`. Every number is in the smallest unit.
+///
+/// It covers trades only. Look at each token's `flags` for what could not be counted, and at
+/// `money_beside_trades` for payments beside the trades, such as what an app takes. A wallet can show a
+/// profit here and hold less than before.
 @derive(Eq)
 pub struct ProfitReport {
     /// In the order they first came up.
