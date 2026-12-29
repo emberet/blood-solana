@@ -1,0 +1,86 @@
+/// Prints all trades in one block, one a line, in the order they ran. It only reads.
+///
+///     blood run examples.block.main -- [SLOT]
+///
+/// Without a slot it takes a new one. The line has the same columns as in the `trades` example, and
+/// amounts are in each token's smallest unit. Set `SOLANA_RPC_URL` to use another server than Solana's
+/// free one.
+///
+/// With `--saved`, it reads a server's reply to `getBlock` from a file instead and uses no network:
+///
+///     blood run examples.block.main -- --saved FILE SLOT
+namespace examples.block
+
+/// Something to tell the person who ran this.
+priv struct Problem { text: str }
+
+/// What the block has besides its trades. What is missing comes first.
+priv fn summary(b: solana.rpc.LandedBlock, trades: u64) -> str {
+    let out = ""
+    if !b.unread.is_empty() { out.push("NOT COMPLETE: ${b.unread.len()} transactions could not be read, so trades can be missing\n") }
+    for u in b.unread {
+        let name = if u.signature is .Some(s) { "$s" } else { "no signature" }
+        out.push("number ${u.place}, $name: ${u.why}\n")
+    }
+    let failed: u64 = 0
+    for r in b.receipts { if r.failed { failed += 1 } }
+    let time = if b.time is .Some(t) { "Unix time $t" } else { "an unknown time" }
+    out.push("Block ${b.slot} at $time: ${b.receipts.len() + b.unread.len()} transactions, $failed of them failed, and $trades trades")
+    out
+}
+
+priv fn number(text: str) -> u64 fails { Problem } {
+    std.num.parse_u64(text) catch { _ => fail Problem { text: "$text: not a slot" } }
+}
+
+priv fn saved(path: str, slot: u64) -> solana.rpc.BlockAnswer needs { std.sys.Fs } fails { Problem } {
+    let reply = std.sys.Fs.read(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
+    solana.rpc.read_block(reply, slot) catch { e => fail Problem { text: "$path: $e" } }
+}
+
+priv fn landed(url: str, slot: Option<u64>) -> solana.rpc.BlockAnswer needs { http.Client } fails { Problem } {
+    let server = solana.rpc.Endpoint.new(url)
+    let wanted = if slot is .Some(s) { s } else {
+        // somebody always trades on pump.fun, so this is one of the newest slots with a block
+        let newest = server.signatures_for(solana.ids.PUMP_FUN, 1) catch { e => fail Problem { text: "$e" } }
+        if newest.is_empty() { fail Problem { text: "the server names no new slot, so give one" } }
+        newest[0].slot
+    }
+    server.block(wanted) catch { e => fail Problem { text: "slot $wanted: $e" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let from_file = args.len() == 3 && args[0] == "--saved"
+    if args.len() > 1 && !from_file {
+        std.sys.Stdio.eprintln("usage: block [SLOT] or block --saved FILE SLOT")
+        return 2
+    }
+    let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+    try {
+        let answer = provide { solana.rpc.Host } {
+            if from_file { saved(args[1], number(args[2])?)? } else { landed(url, if args.len() == 1 { .Some(number(args[0])?) } else { .None })? }
+        }
+        let .Found { block } = answer else { fail Problem { text: "$answer" } }
+        let count: u64 = 0
+        let out = ""
+        for r in block.receipts {
+            for t in r.trades() {
+                out.push(examples.trades.line(t))
+                count += 1
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.eprintln(summary(block, count))
+        if block.unread.is_empty() { 0 } else { 1 }
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("cannot write: ${std.sys.IoError { path, kind }}")
+            1
+        }
+    }
+}

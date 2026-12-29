@@ -1,0 +1,185 @@
+/// Reading a whole block.
+///
+/// What a server says when it has no block is from `rpc/src/rpc.rs` and `rpc-client-api/src/custom_error.rs`
+/// in github.com/anza-xyz/agave, at commit 3e2d2a3.
+namespace solana.rpc
+
+/// The longest reply to read. Blocks took up to 8.3 MiB in December 2026, and the usual limit is 8.
+priv const MAX_BLOCK_REPLY: u64 = 32 * 1_048_576
+
+/// The most transactions to read. The fullest blocks have a few thousand.
+priv const MAX_IN_BLOCK: u64 = 65_536
+
+/// A block with everything the chain recorded about its transactions.
+@derive(Eq)
+pub struct LandedBlock {
+    pub slot: u64
+    /// Unix time in seconds, when the server knows it. It is the same for all transactions in the block.
+    pub time: Option<i64>
+    /// How many blocks came before it. Lower than the slot, because not every slot gets a block.
+    pub height: Option<u64>
+    pub hash: solana.Pubkey
+    /// The slot of the block before. The slots between the two were skipped.
+    pub parent_slot: u64
+    /// In the order they ran, failed ones too. Look at `unread` as well: this list leaves those out.
+    pub receipts: Vec<solana.Receipt>
+    /// The transactions that could not be read. Do not call a block complete unless this is empty.
+    pub unread: Vec<UnreadInBlock>
+}
+
+/// A transaction in a block that could not be read.
+@derive(Eq)
+pub struct UnreadInBlock {
+    /// Its place in the block, from 0, with all transactions counted.
+    pub place: u64
+    /// `.None` if not even that could be read.
+    pub signature: Option<solana.Signature>
+    pub why: str
+}
+
+/// What a server has for a slot. Only `.Found` has a block, and the others say what to do next.
+@derive(Eq)
+pub enum BlockAnswer {
+    Found { block: LandedBlock }
+    /// The slot has no block and will not get one. A server that started again from a snapshot also says
+    /// this of a block that it missed. To be sure, read the next block there is: the slot was skipped if
+    /// that one's `parent_slot` is lower.
+    Skipped
+    /// The same from a server's long-term storage, for older slots. A hole in the storage looks the same.
+    SkippedOrMissing
+    /// The slot is not settled as far as `Endpoint.commitment` asks. Ask again later. A slot that was
+    /// just skipped can also say this at first.
+    NotYet
+    /// The block is settled, and the server is still writing down what its transactions did. Ask again
+    /// in a moment.
+    NotWrittenYet
+    /// The server has deleted the block. Another server may have it. `first` is the oldest block that
+    /// this one has, if it said so.
+    Deleted { first: Option<u64> }
+    /// The server gave no block and no reason. It may be a fault in its storage, so this does not mean
+    /// that the slot was skipped.
+    Unexplained
+}
+
+impl std.Show for BlockAnswer {
+    fn show(x: BlockAnswer, mut s: str) {
+        match x {
+            .Found { block } => s.push("block ${block.slot}, with ${block.receipts.len() + block.unread.len()} transactions")
+            .Skipped => s.push("this slot has no block: it was skipped, or the server missed it")
+            .SkippedOrMissing => s.push("this slot has no block: it was skipped, or it is missing in the server's long-term storage")
+            .NotYet => s.push("this slot is not settled yet, so ask again later")
+            .NotWrittenYet => s.push("the server is still writing this block down, so ask again in a moment")
+            .Deleted { first: .Some(slot) } => s.push("the server has deleted this block. Its oldest one is $slot")
+            .Deleted { .. } => s.push("the server has deleted this block")
+            .Unexplained => s.push("the server gave no block and no reason")
+        }
+    }
+}
+
+/// The newest version of a transaction that this library reads.
+priv const NEWEST_READ: u64 = 1
+
+/// The code for a block with a newer transaction than was asked for. The server gives none of it then.
+priv const TOO_NEW: i64 = -32_015
+
+/// The block in a slot, with every transaction in order. It is one request with a reply of several
+/// megabytes, so some providers count it as more than one.
+///
+/// A slot often has no block, and that is an answer here and not an error: see `BlockAnswer`.
+/// `.Processed` blocks are not kept, so it asks for `.Finalized` instead.
+pub fn Endpoint.block(e: Endpoint, slot: u64) -> BlockAnswer needs { http.Client } fails { Error } {
+    let reply = try ask_for_block(e, slot, NEWEST_READ)
+    // one transaction that is too new must not hide the others, so take it too and call it unread
+    if reply is .Err(.Refused { code, .. }) && code == TOO_NEW { reply = try ask_for_block(e, slot, 255) }
+    match move reply {
+        .Ok(body) => read_block(body, slot)?
+        .Err(error) => no_block(error, slot)?
+    }
+}
+
+priv fn ask_for_block(e: Endpoint, slot: u64, newest: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    call_server_up_to(e, "getBlock", "[$slot,{\"encoding\":\"base64\",\"transactionDetails\":\"full\",\"maxSupportedTransactionVersion\":$newest,\"rewards\":false,\"commitment\":\"${settled_name(e.commitment)}\"}]", MAX_BLOCK_REPLY)?
+}
+
+/// Reads a server's whole reply to `getBlock` for this slot, such as a saved one. It must have been asked
+/// for with `"encoding": "base64"` and full transactions. The reply does not name its slot, so a wrong
+/// `slot` is noticed only if the block before is not lower. It uses no network.
+pub fn read_block(reply: [u8], slot: u64) -> BlockAnswer fails { Error } {
+    let found = try parsed_block(reply, slot)
+    match move found {
+        .Ok(answer) => answer
+        .Err(error) => no_block(error, slot)?
+    }
+}
+
+/// What a refusal says about the slot, or the refusal itself if it is about something else. Providers
+/// use some of these codes for their own limits, and those must not count as a slot without a block.
+/// Solana's own messages name the slot.
+priv fn no_block(error: Error, slot: u64) -> BlockAnswer fails { Error } {
+    let .Refused { code, message } = error else { fail error.clone() }
+    let name = "$slot"
+    let words = std.text.split_views(message, " ")
+    if !(words.any { w => w == name }) { fail error.clone() }
+    match code {
+        -32_001 => BlockAnswer.Deleted { first: if message.contains("First available block: ") { try std.num.parse_u64(words[words.len() - 1]) } else { .None } }
+        -32_004 => .NotYet
+        -32_007 => .Skipped
+        -32_009 => .SkippedOrMissing
+        -32_014 => .NotWrittenYet
+        _ => fail error.clone()
+    }
+}
+
+priv fn parsed_block(reply: [u8], slot: u64) -> BlockAnswer fails { Error } {
+    parse_block(reply, slot) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn parse_block(reply: [u8], slot: u64) -> BlockAnswer fails { Error, std.json.Bad } {
+    let result = result_of(reply)?
+    if result.kind()? is .Null { return .Unexplained }
+    let parent_slot = result.field("parentSlot")?.as_u64()?
+    // only the very first block is its own parent
+    if parent_slot >= slot && slot > 0 { fail Error.BadReply("another block than the one asked for") }
+    let time: Option<i64> = if present(result, "blockTime")? is .Some(t) { .Some(t.as_i64()?) } else { .None }
+    let height: Option<u64> = if present(result, "blockHeight")? is .Some(h) { .Some(h.as_u64()?) } else { .None }
+    let hash = as_key(result.field("blockhash")?)?
+    let receipts: Vec<solana.Receipt> = []
+    let unread: Vec<UnreadInBlock> = []
+    let list = result.field("transactions")?
+    let place: u64 = 0
+    while list.next_elem()? is .Some(c) {
+        if place == MAX_IN_BLOCK { fail Error.BadReply("more transactions than a block can have") }
+        let one = try one_of_block(c, slot)
+        match move one {
+            .Ok(r) => receipts.push(move r)
+            .Err(.BadReply(why)) => unread.push(UnreadInBlock { place, signature: signature_of(c), why })
+            .Err(error) => unread.push(UnreadInBlock { place, signature: signature_of(c), why: "$error" })
+        }
+        place += 1
+    }
+    .Found { block: LandedBlock { slot, time, height, hash, parent_slot, receipts, unread } }
+}
+
+/// One transaction of a block.
+priv fn one_of_block(c: std.json.Cursor, slot: u64) -> solana.Receipt fails { Error } {
+    let has_record = has_meta(c) catch { std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at") }
+    if !has_record { fail Error.BadReply("the server has no record of what it did") }
+    receipt_at(c, slot) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn has_meta(c: std.json.Cursor) -> bool fails { std.json.Bad } { present(c, "meta")?.is_some() }
+
+/// The signature of a transaction whose record could not be read, if the transaction itself can be.
+priv fn signature_of(c: std.json.Cursor) -> Option<solana.Signature> {
+    let bytes = bytes_of(c) catch { _ => return .None }
+    let t = solana.Transaction.parse(bytes) catch { _ => return .None }
+    t.id()
+}
+
+priv fn bytes_of(c: std.json.Cursor) -> Vec<u8> fails { Error, std.json.Bad } { as_data(c.field("transaction")?)? }

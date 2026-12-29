@@ -44,8 +44,10 @@ priv fn parse_receipt(reply: [u8]) -> Option<solana.Receipt> fails { Error, std.
 }
 
 /// A transaction as `getTransaction` gives it, and as a list of whole transactions has it.
-priv fn receipt_in(result: std.json.Cursor) -> solana.Receipt fails { Error, std.json.Bad } {
-    let slot = result.field("slot")?.as_u64()?
+priv fn receipt_in(result: std.json.Cursor) -> solana.Receipt fails { Error, std.json.Bad } { receipt_at(result, result.field("slot")?.as_u64()?)? }
+
+/// The same as a block has it, which gives the slot once for all.
+priv fn receipt_at(result: std.json.Cursor, slot: u64) -> solana.Receipt fails { Error, std.json.Bad } {
     let transaction = solana.Transaction.parse(as_data(result.field("transaction")?)?) catch {
         solana.ParseError.UnsupportedVersion(v) => if v > 1 { fail Error.BadReply("$OTHER_VERSION $v") } else { fail Error.BadReply("a transaction this library cannot read") }
         _ => fail Error.BadReply("a transaction this library cannot read")

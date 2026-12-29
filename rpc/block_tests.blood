@@ -1,0 +1,191 @@
+// The block is mainnet's 487544882, cut to 6 of its 383 transactions, and the server's own replies to
+// `getTransaction` for the same 6. The refusals are ones Solana's public server really sent. All are from
+// 2026-12-29, but for the three that say that they come from Agave's source.
+namespace solana.rpc
+
+priv const SLOT: u64 = 487_544_882
+
+priv fn block_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/$name"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+}
+
+priv fn saved_block() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { block_data("block.json")? }
+
+priv fn read_text(reply: str) -> LandedBlock fails { Error, NotFound } {
+    let answer = read_block(std.bytes.of_str(reply), SLOT)?
+    let .Found { block } = answer else { fail NotFound {} }
+    block
+}
+
+/// What `Endpoint.block` gives when the server answers with this.
+priv fn block_with(status: u16, slot: u64, reply: str) -> Result<BlockAnswer, Error> {
+    provide { http.Client.Stub(.empty()) } {
+        asked(status, reply)
+        try Endpoint.new(MAINNET).block(slot)
+    }
+}
+
+priv fn refused(code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":\"$message\"},\"id\":1}" }
+
+test "block: every transaction is the same as from getTransaction, in order" {
+    provide { std.sys.Host } {
+        let b = read_text(saved_block()?)?
+        assert b.slot == SLOT && b.time == .Some(1_798_579_784) && b.height == .Some(465_543_874) && b.parent_slot == 487_544_881
+        assert "${b.hash}" == "Byf3E2WWDiPSgTRX3vrZktx6xSMxzrsyArxz9oRuy6qs"
+        assert b.unread.is_empty() && b.receipts.len() == 6
+        let place: u64 = 0
+        let trades: u64 = 0
+        let singles = block_data("block_transactions.jsonl")?
+        for line in std.text.split_views(singles, "\n") {
+            if line.is_empty() { continue }
+            let .Some(r) = read_receipt(std.bytes.of_str(line))? else { fail NotFound {} }
+            assert b.receipts[place] == r
+            trades += r.trades().len()
+            place += 1
+        }
+        assert place == 6 && trades == 2
+        // a failed one is there too
+        assert b.receipts[5].failed && !b.receipts[0].failed
+    }
+}
+
+test "block: it asks for whole transactions, and lets only this reply be long" {
+    provide { std.sys.Host } {
+        let reply = saved_block()?
+        provide { http.Client.Stub(.empty()) } {
+            asked(200, reply)
+            let answer = Endpoint { commitment: .Processed, ..Endpoint.new(MAINNET) }.block(SLOT)?
+            assert answer is .Found { block } && block.receipts.len() == 6
+            assert last_body() == r#"{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[487544882,{"encoding":"base64","transactionDetails":"full","maxSupportedTransactionVersion":1,"rewards":false,"commitment":"finalized"}]}"#
+            assert http.ClientStubCtrl.requests()[0].max_response_bytes == 33_554_432
+            let _ = try Endpoint.new(MAINNET).balance(solana.ids.USDC)
+            assert http.ClientStubCtrl.requests()[1].max_response_bytes == http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+        }
+    }
+}
+
+test "block: a reply over the usual 8 MiB is read, and one over 32 MiB is an error" {
+    provide { std.sys.Host } {
+        let reply = saved_block()?
+        // spaces are allowed after the JSON
+        let padded = "$reply${std.text.repeat(" ", 9 * 1_048_576)}"
+        assert block_with(200, SLOT, padded) is .Ok(.Found { block }) && block.receipts.len() == 6
+        assert block_with(200, SLOT, std.text.repeat(" ", 33 * 1_048_576)) is .Err(.Http(_))
+    }
+}
+
+test "block: each way of having no block is its own answer" {
+    // from the public server
+    assert block_with(200, 487_517_327, refused(-32_007, "Slot 487517327 was skipped, or missing due to ledger jump to recent snapshot")).ok() == .Some(.Skipped)
+    assert block_with(200, 250_000_012, refused(-32_009, "Slot 250000012 was skipped, or missing in long-term storage")).ok() == .Some(.SkippedOrMissing)
+    assert block_with(200, 487_645_182, refused(-32_004, "Block not available for slot 487645182")).ok() == .Some(.NotYet)
+    // from Agave's source
+    assert block_with(200, 7, refused(-32_014, "Block status not yet available for slot 7")).ok() == .Some(.NotWrittenYet)
+    assert block_with(200, 7, refused(-32_001, "Block 7 cleaned up, does not exist on node. First available block: 487500150")).ok() == .Some(.Deleted { first: .Some(487_500_150) })
+    assert block_with(200, 7, r#"{"jsonrpc":"2.0","result":null,"id":1}"#).ok() == .Some(.Unexplained)
+    // a server that puts the same in an HTTP error, and one that does not name its first block
+    assert block_with(400, 7, refused(-32_007, "Slot 7 was skipped, or missing due to ledger jump to recent snapshot")).ok() == .Some(.Skipped)
+    assert block_with(200, 7, refused(-32_001, "Block 7 cleaned up")).ok() == .Some(.Deleted { first: .None })
+}
+
+test "block: no two answers read the same" {
+    let all: [BlockAnswer; 7] = [.Skipped, .SkippedOrMissing, .NotYet, .NotWrittenYet, .Deleted { first: .Some(5) }, .Deleted { first: .None }, .Unexplained]
+    let seen: Set<str> = .new()
+    for a in all { assert seen.insert("$a") }
+}
+
+test "block: a provider's own limits are never taken for a skipped slot" {
+    // QuickNode uses -32007 for too many requests a second, and Chainstack -32005
+    for x in [(429u16, -32_007i64, "50/second request limit reached - reduce calls per second or upgrade your account"), (200, -32_007, "7/second request limit reached"), (429, -32_005, "limit exceeded for 7"), (200, -32_011, "Transaction history is not available from this node"), (200, -32_004, "Block not available for slot 71"), (200, -32_602, "Invalid slot 7")] {
+        let (status, code, message) = x
+        assert block_with(status, 7, refused(code, message)) is .Err(.Refused { code: got, .. }) && got == code
+    }
+    assert block_with(429, 7, "slow down") is .Err(.Http(_))
+    assert block_with(200, 7, refused(-32_601, "Method not found")) is .Err(e) && e.is_missing_method()
+}
+
+test "block: a transaction that cannot be read is listed, and the others are still there" {
+    provide { std.sys.Host } {
+        let whole = saved_block()?
+        let good = read_text(whole)?
+        let id = good.receipts[4].transaction.id()
+        // the fifth one's bytes, its fee and its record
+        let start = whole.find(good.receipts[4].transaction.to_base64())?
+        let broken = "${whole[..start]}gg${whole[start + 2..]}"
+        let b = read_text(broken)?
+        assert b.unread == [UnreadInBlock { place: 4, signature: .None, why: "a transaction this library cannot read" }]
+        assert b.receipts.len() == 5 && b.receipts[3] == good.receipts[3] && b.receipts[4] == good.receipts[5]
+        let at = last_find(whole[..start], "{\"meta\":")
+        let no_record = "${whole[..at]}{\"meta\":null${whole[start - "},\"transaction\":[\"".len() + 1..]}"
+        let c = read_text(no_record)?
+        assert c.unread == [UnreadInBlock { place: 4, signature: id, why: "the server has no record of what it did" }]
+        assert c.receipts.len() == 5
+        let middle = whole[at..start].clone()
+        let without = std.text.replace(middle, "\"fee\":", "\"free\":")
+        let no_fee = "${whole[..at]}$without${whole[start..]}"
+        let d = read_text(no_fee)?
+        assert d.unread.len() == 1 && d.unread[0].place == 4 && d.unread[0].signature == id && d.unread[0].why.starts_with("expected ")
+        assert d.receipts.len() == 5
+    }
+}
+
+priv fn last_find(text: view str, part: str) -> u64 {
+    let at: u64 = 0
+    let from: u64 = 0
+    while true {
+        let next = text.find_from(part, from) catch { _ => break }
+        at = next
+        from = next + 1
+    }
+    at
+}
+
+test "block: a transaction of a version to come does not hide the block" {
+    provide { std.sys.Host } {
+        let whole = saved_block()?
+        let good = read_text(whole)?
+        // version 2 starts with 130, and here it is where the fifth one was
+        let start = whole.find(good.receipts[4].transaction.to_base64())?
+        let newer = "${whole[..start]}ggEA${whole[start + 4..]}"
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            Turns.add(refused(-32_015, "Transaction version (2) is not supported by the requesting client. Please try the request again with the following configuration parameter: \\\"maxSupportedTransactionVersion\\\": 2"))
+            Turns.add(newer)
+            let answer = Endpoint.new(MAINNET).block(SLOT)?
+            assert answer is .Found { block } && block.receipts.len() == 5 && block.unread.len() == 1 && block.unread[0].place == 4
+            assert http.ClientStubCtrl.requests().len() == 2 && last_body().contains("\"maxSupportedTransactionVersion\":255,")
+        }
+        // a server that keeps refusing is not asked a third time
+        provide { http.Client.Stub(.empty()) } {
+            asked(200, refused(-32_015, "Transaction version (2) is not supported by the requesting client."))
+            assert (try Endpoint.new(MAINNET).block(SLOT)) is .Err(.Refused { code, .. }) && code == TOO_NEW
+            assert http.ClientStubCtrl.requests().len() == 2
+        }
+    }
+}
+
+test "block: another block, and replies that make no sense, are errors" {
+    provide { std.sys.Host } {
+        let whole = saved_block()?
+        assert (try read_block(std.bytes.of_str(whole), SLOT - 1)) is .Err(.BadReply(_))
+        for bad in ["", "{}", "[]", r#"{"result":5}"#, r#"{"result":{"parentSlot":1,"blockhash":"x","transactions":[]}}"#, r#"{"result":{"parentSlot":1,"blockhash":"11111111111111111111111111111111"}}"#, whole[..whole.len() / 2].clone()] {
+            assert (try read_block(std.bytes.of_str(bad), SLOT)) is .Err(.BadReply(_))
+        }
+        // the first block is its own parent, and early ones have no time
+        let first = read_block(std.bytes.of_str(r#"{"result":{"blockHeight":null,"blockTime":null,"blockhash":"4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAn","parentSlot":0,"transactions":[]}}"#), 0)?
+        assert first is .Found { block } && block.time.is_none() && block.height.is_none() && block.receipts.is_empty()
+    }
+}
+
+test "block: damaged replies never crash it, and lose no transaction without a word" (seed: u64) {
+    provide { std.sys.Host } {
+        let whole = std.bytes.of_str(saved_block()?)
+        let rng = std.rand.seeded(seed)
+        for _ in 0..25 {
+            let bytes = whole.clone()
+            for _ in 0..rng.below(4) + 1 { bytes[rng.below(bytes.len())] = (32 + rng.below(95)).to_u8() }
+            let answer = try read_block(bytes, SLOT)
+            if answer is .Ok(.Found { block }) { assert block.receipts.len() + block.unread.len() == 6 }
+        }
+    }
+}

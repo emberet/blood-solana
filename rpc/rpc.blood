@@ -157,20 +157,29 @@ priv fn Endpoint.send(e: Endpoint, method: str, params: str) -> Vec<u8> needs { 
     ask_server(e, method, params) catch { Fault { error, .. } => fail error }
 }
 
+/// `Endpoint.send` for a reply of up to `most` bytes.
+priv fn Endpoint.send_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    ask_up_to(e, method, params, most) catch { Fault { error, .. } => fail error }
+}
+
 /// `Endpoint.send` for callers in this package that try again: it keeps what the server said beside the error.
 priv fn ask_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Fault } {
+    ask_up_to(e, method, params, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+}
+
+priv fn ask_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> needs { http.Client } fails { Fault } {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":""#
     body.push(method)
     body.push(r#"","params":"#)
     body.push(params)
     body.push("}")
-    let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body)) catch {
+    let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body).with_max_response_bytes(most)) catch {
         error => fail plain(Error.Http { error })
     }
     let status = reply.status
     let wait_ns: Option<u64> = if reply.is_ok() { .None } else { wait_in(reply) }
     // Solana's public server shuts a method off by allowing no requests for it at all
-    if reply.status == 429 && reply.headers.get("x-ratelimit-method-limit") is .Some(most) && most == "0" { fail Fault { error: missing_method(method), status: .Some(status), wait_ns } }
+    if reply.status == 429 && reply.headers.get("x-ratelimit-method-limit") is .Some(allowed) && allowed == "0" { fail Fault { error: missing_method(method), status: .Some(status), wait_ns } }
     // Solana answers refusals with 200, but some providers use 4xx with the same JSON inside
     if !reply.is_ok() || reply.body.len() <= REFUSAL_BYTES {
         if refusal(reply.body) is .Some(r) { fail Fault { error: if r.is_missing_method() { missing_method(method) } else { r }, status: .Some(status), wait_ns } }
@@ -326,6 +335,9 @@ priv fn duration_ns(text: str) -> Option<u64> {
 
 /// `Endpoint.send` for the other files of this package.
 priv fn call_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { http.Client } fails { Error } { e.send(method, params)? }
+
+/// `call_server` for a reply that can be longer than others, up to `most` bytes.
+priv fn call_server_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> needs { http.Client } fails { Error } { e.send_up_to(method, params, most)? }
 
 priv fn refusal(body: [u8]) -> Option<Error> {
     let found = try read_refusal(body)
