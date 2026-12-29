@@ -93,6 +93,73 @@ test "fees: it asks about the accounts" {
     }
 }
 
+priv fn measured(reply: str) -> Result<Measured, Error> fails { solana.BuildError } {
+    let t = unsigned_transfer()?
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, reply)
+        try Endpoint.new(MAINNET).measure(t)
+    }
+}
+
+test "measure: how much account data was loaded, and both limits" {
+    let .Ok(m) = measured(WORKS)? else { fail NotFound {} }
+    assert m.loaded_accounts_bytes == .Some(568) && simulated(WORKS)?.ok() == .Some(m.simulation.clone())
+    assert m.v1_limits(10) == .Some(V1Limits { compute_units: 165, loaded_accounts_bytes: 32_768 })
+    assert m.v1_limits(0) == .Some(V1Limits { compute_units: 150, loaded_accounts_bytes: 32_768 })
+}
+
+test "measure: it asks what simulate asks" {
+    let t = unsigned_transfer()?
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, WORKS)
+        let _ = Endpoint.new(MAINNET).simulate(t)?
+        let first = last_body()
+        let _ = Endpoint.new(MAINNET).measure(t)?
+        assert last_body() == first
+    }
+}
+
+test "measure: no limits if it would fail, or if the server does not say what was used" {
+    // the data limit was a byte too low. Mainnet answered this on 2026-12-29, and took the fee all the same
+    let low = r#"{"jsonrpc":"2.0","result":{"context":{"apiVersion":"4.5.2","slot":487547595},"value":{"accounts":null,"err":"MaxLoadedAccountsDataSizeExceeded","fee":5001,"innerInstructions":null,"loadedAccountsDataSize":212,"logs":[],"returnData":null,"unitsConsumed":0}},"id":1}"#
+    let .Ok(a) = measured(low)? else { fail NotFound {} }
+    assert a.simulation.error == .Some("MaxLoadedAccountsDataSizeExceeded") && a.v1_limits(10).is_none()
+    // the same transaction with one of the numbers missing or null
+    for x in [("\"loadedAccountsDataSize\":568,", ""), ("\"loadedAccountsDataSize\":568,", "\"loadedAccountsDataSize\":null,"), (",\"unitsConsumed\":150", "")] {
+        let (from, to) = x
+        let .Ok(b) = measured(std.text.replace(WORKS, from, to))? else { fail NotFound {} }
+        assert b.simulation.error.is_none() && b.v1_limits(10).is_none()
+    }
+    for bad in ["-1", "4294967296", "\"568\"", "1.5"] {
+        assert measured(std.text.replace(WORKS, "568", bad))? is .Err(.BadReply(_))
+    }
+}
+
+/// A v1 message with limits and a fee that fit it, or `.None` if it would fail.
+priv fn v1_message(server: Endpoint, payer: solana.Pubkey, work: [solana.Instruction]) -> Option<solana.Message> needs { http.Client } fails { Error, solana.BuildError } {
+    // the widest limits first, only to measure with
+    let most = solana.Config { compute_unit_limit: .Some(MAX_COMPUTE_UNITS), loaded_accounts_bytes: .Some(MAX_LOADED_ACCOUNTS_BYTES) }
+    let draft = solana.Message.build_v1(payer, work, solana.ids.SYSTEM, most)?
+    let writes = draft.writable_keys([]) ?? []
+    let .Some(limits) = server.measure(solana.Transaction.unsigned(draft)?)?.v1_limits(10) else { return .None }
+    let price = server.priority_fees(writes)?.middle
+    let config = solana.Config { priority_fee: priority_fee_total(price, limits.compute_units), compute_unit_limit: .Some(limits.compute_units), loaded_accounts_bytes: .Some(limits.loaded_accounts_bytes) }
+    .Some(solana.Message.build_v1(payer, work, server.latest_blockhash()?.hash, config)?)
+}
+
+test "measure: from instructions to a v1 message that is ready to sign" {
+    provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(WORKS)
+        Turns.add(fees_reply([20_000]))
+        Turns.add(r#"{"jsonrpc":"2.0","result":{"context":{"slot":1},"value":{"blockhash":"A8P9oi8YTzY2mGucif1F9pkZJpASuEtABopTo3Na42Yi","lastValidBlockHeight":465544410}},"id":1}"#)
+        let work = [solana.instructions.transfer(solana.ids.USDC, solana.ids.TOKEN, 1_000)]
+        let .Some(m) = v1_message(Endpoint.new(MAINNET), solana.ids.USDC, work)? else { fail NotFound {} }
+        assert m.version == .V1 && "${m.recent_blockhash}" == "A8P9oi8YTzY2mGucif1F9pkZJpASuEtABopTo3Na42Yi"
+        // 165 units at 20,000 millionths of a lamport are 3.3 lamports
+        assert m.config == solana.Config { priority_fee: .Some(4), compute_unit_limit: .Some(165), loaded_accounts_bytes: .Some(32_768) }
+    }
+}
+
 test "simulate: damaged replies never crash it" (seed: u64) {
     let rng = std.rand.seeded(seed)
     for _ in 0..300 {

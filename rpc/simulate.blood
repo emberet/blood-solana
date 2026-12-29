@@ -16,17 +16,24 @@ pub struct Simulation {
 /// The most compute units a transaction can have.
 pub const MAX_COMPUTE_UNITS: u32 = 1_400_000
 
+/// The most account data a transaction can load, in bytes: 64 MiB.
+pub const MAX_LOADED_ACCOUNTS_BYTES: u32 = 67_108_864
+
 /// Runs a transaction on a server without sending it to the chain. Signatures are not checked and a
 /// recent blockhash is put in, so one from `solana.Transaction.unsigned` works as it is.
 ///
 /// It shows what would happen now. By the time a signed one lands, prices and balances can differ.
 /// And it is only the server's word: it does not make a transaction from someone else safe to sign.
 pub fn Endpoint.simulate(e: Endpoint, transaction: solana.Transaction) -> Simulation needs { http.Client } fails { Error } {
-    let body = call_server(e, "simulateTransaction", "[\"${transaction.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
+    let body = ask_to_simulate(e, transaction)?
     read_simulation(body) catch {
         std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
         _ => ?
     }
+}
+
+priv fn ask_to_simulate(e: Endpoint, transaction: solana.Transaction) -> Vec<u8> needs { http.Client } fails { Error } {
+    call_server(e, "simulateTransaction", "[\"${transaction.to_base64()}\",{\"encoding\":\"base64\",\"sigVerify\":false,\"replaceRecentBlockhash\":true,\"commitment\":\"${commitment_name(e.commitment)}\"}]")?
 }
 
 priv fn read_simulation(body: [u8]) -> Simulation fails { Error, std.json.Bad } {
@@ -68,6 +75,90 @@ pub fn Simulation.suggested_limit(s: Simulation) -> Option<u32> {
     let most = MAX_COMPUTE_UNITS.to_u64()
     if s.units_used >= most { return .Some(MAX_COMPUTE_UNITS) }
     .Some(std.num.min(s.units_used + s.units_used / 10 + 300, most).to_u32())
+}
+
+/// A simulation with what a v1 transaction also has to state: how much account data it loads.
+@derive(Eq)
+pub struct Measured {
+    pub simulation: Simulation
+    /// The data of every account it names, programs and their code included, and 64 bytes more for each
+    /// account. `.None` if the server does not say.
+    pub loaded_accounts_bytes: Option<u32>
+}
+
+/// The two limits that a v1 message must state, for `solana.Config`.
+@derive(Copy, Eq)
+pub struct V1Limits { pub compute_units: u32, pub loaded_accounts_bytes: u32 }
+
+/// `Endpoint.simulate` that also says how much account data the transaction loads.
+///
+/// Give it the v1 message itself, because legacy and v0 load other accounts for the same work. Such a
+/// message needs limits before they are known, and one that is too low makes the simulation fail. So
+/// build it first with `MAX_COMPUTE_UNITS` and `MAX_LOADED_ACCOUNTS_BYTES`, and again with the limits
+/// from `Measured.v1_limits`.
+pub fn Endpoint.measure(e: Endpoint, transaction: solana.Transaction) -> Measured needs { http.Client } fails { Error } {
+    let body = ask_to_simulate(e, transaction)?
+    read_measured(body) catch {
+        std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
+        _ => ?
+    }
+}
+
+priv fn read_measured(body: [u8]) -> Measured fails { Error, std.json.Bad } {
+    let simulation = read_simulation(body)?
+    let found = present(result_of(body)?.field("value")?, "loadedAccountsDataSize")?
+    let .Some(c) = found else { return Measured { simulation, loaded_accounts_bytes: .None } }
+    let bytes = c.as_u64()?
+    if bytes > std.u32.MAX.to_u64() { fail Error.BadReply("more account data than a transaction can load") }
+    Measured { simulation, loaded_accounts_bytes: .Some(bytes.to_u32()) }
+}
+
+/// Both limits for a v1 transaction, with `margin_percent` more than was used: 10 is a tenth more.
+/// `.None` if it would fail, or if the server did not say how much it used.
+///
+/// The data limit is then rounded up to whole pages of 32 KiB. Solana counts it in those, so that costs
+/// nothing. Both are at most what a transaction can have. The priority fee is for the compute limit
+/// and not for what is used, so a wide margin makes the same price per unit cost more.
+///
+/// Prices, balances and accounts can change before the transaction lands. One that goes over either
+/// limit fails, and still costs the fee.
+pub fn Measured.v1_limits(m: Measured, margin_percent: u64) -> Option<V1Limits> {
+    let loaded = m.loaded_accounts_bytes ?? return .None
+    let units = m.simulation.units_used
+    if m.simulation.error.is_some() || units == 0 || loaded == 0 { return .None }
+    let most_bytes = MAX_LOADED_ACCOUNTS_BYTES.to_u64()
+    let bytes = with_margin(loaded.to_u64(), margin_percent, most_bytes)
+    let pages = (bytes + PAGE_BYTES - 1) / PAGE_BYTES
+    .Some(V1Limits {
+        compute_units: with_margin(units, margin_percent, MAX_COMPUTE_UNITS.to_u64()).to_u32()
+        loaded_accounts_bytes: std.num.min(pages * PAGE_BYTES, most_bytes).to_u32()
+    })
+}
+
+/// Solana's cost model counts loaded data in pages of this size.
+priv const PAGE_BYTES: u64 = 32_768
+
+/// `used` and a part of it more, rounded up, or `most` if that is less.
+priv fn with_margin(used: u64, percent: u64, most: u64) -> u64 {
+    if used >= most { return most }
+    // a percentage over this gives `most` for anything above 0, and the product still fits
+    let share = std.num.min(percent, most * 100)
+    std.num.min(used + (used * share + 99) / 100, most)
+}
+
+/// The whole priority fee in lamports, for `solana.Config.priority_fee`, from a price such as one of
+/// `PriorityFees`: millionths of a lamport for each compute unit of the limit. Rounded up, as Solana does
+/// for legacy and v0. `.None` if it does not fit a `u64`.
+///
+/// v1 takes this total and ignores `solana.instructions.compute_unit_price`. With a price in its place,
+/// the transaction pays that many lamports.
+pub fn priority_fee_total(price: u64, compute_units: u32) -> Option<u64> {
+    let units = compute_units.to_u64()
+    let whole = price / 1_000_000
+    // at most 999,999 times 4,294,967,295, so this fits
+    let rest = (price % 1_000_000 * units + 999_999) / 1_000_000
+    if units > 0 && whole > (std.u64.MAX - rest) / units { return .None }
+    .Some(whole * units + rest)
 }
 
 /// Recent priority fees, in millionths of a lamport for each compute unit, as
