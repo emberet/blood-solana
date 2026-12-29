@@ -47,16 +47,22 @@ test "report: the exact amount stays, and what wallets show stands beside it wit
     let (coin, sol) = (solana.ids.SYSTEM, solana.ids.WRAPPED_SOL)
     assert wanted == [(coin, 0), (sol, 1_000_000_000), (coin, 7), (coin, 7), (sol, 1_010_000_000)]
     let list: Vec<Result<solana.ShownAmount, solana.NotShown>> = [split_shows("0"), split_shows("x"), split_shows("0.7"), split_shows("0.7"), split_shows("x")]
-    let f = files_with_shown(all, [], .Fifo, .Known { list }) ?? fail NotFound {}
+    let f = files_with_shown(all, [], .Fifo, .Known { list }, .None) ?? fail NotFound {}
     let lines: Vec<str> = []
     for l in std.text.split_views(f.trades, "\n") { lines.push(l.to_owned()) }
     assert lines[1].contains("11111111111111111111111111111111,7 units,") && lines[1].ends_with(",,,0.7,10.0 since 2025-11-16 23:55:00")
     assert lines[2].ends_with(",0.7,10.0 since 2025-11-16 23:55:00,,")
     assert f.profit.contains(",0,0,10.0 since 2025-11-16 23:55:00\n")
     // a reason stands beside the amount too, and an ordinary token has nothing there
-    let plain = files_with_shown(all, [], .Fifo, .Known { list: [.Ok(solana.ShownAmount { text: "0", factor: .None, since: .None, until: .None }), .Err(.Unreadable), .Err(.BearsInterest)] }) ?? fail NotFound {}
+    let plain = files_with_shown(all, [], .Fifo, .Known { list: [.Ok(solana.ShownAmount { text: "0", factor: .None, since: .None, until: .None }), .Err(.Unreadable), .Err(.BearsInterest)] }, .None) ?? fail NotFound {}
     assert plain.profit.ends_with(",0,,\n") && plain.trades.contains(",,,,\"not known: the token asks apps to add interest, which") && plain.trades.contains(",,not looked up,,\n")
     assert (files(all, [], .Fifo) ?? fail NotFound {}).profit.ends_with(",0,,not looked up\n")
+}
+
+test "report: SOL from before the oldest transaction is told in the files" {
+    let s = solana.rpc.StartsWithSol { signature: solana.Signature { bytes: [1; 64] }, slot: 1, time: .None, lamports: 1_500_000_000 }
+    let f = files_with_shown([], [], .Fifo, .Known { list: [] }, .Some(s)) ?? fail NotFound {}
+    assert f.not_included.contains("explanation\nolder history may be missing,,So11111111111111111111111111111111111111112,1.500000000,")
 }
 
 test "report: no text can run as a formula, and commas and quotes stay in their cell" {

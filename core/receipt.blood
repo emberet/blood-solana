@@ -124,7 +124,7 @@ pub fn Receipt.instructions(r: Receipt) -> Option<Vec<RanInstruction>> {
 priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
     let own = r.transaction.message.instructions
     if own.len() + r.inner.len() > MAX_STEPS { return .None }
-    if r.inner.is_empty() && logs_show_inner(r.logs) { return .None }
+    if r.inner.is_empty() && (logs_show_inner(r.logs) || is_unrecorded(r)) { return .None }
     // a server knows all the depths or none
     let is_unknown = !r.inner.is_empty() && (r.inner.all { x => x.depth == 0 })
     let depths: Vec<u64> = if is_unknown { depths_from_logs(r)? } else { [] }
@@ -187,6 +187,16 @@ priv fn depths_from_logs(r: Receipt) -> Option<Vec<u64>> {
         next += 1
     }
     .Some(out)
+}
+
+/// Whether the server kept neither the inner instructions nor the logs, as one does that is set up to keep
+/// less. A program that ran has a line at least, so none at all means that they are not there.
+priv fn is_unrecorded(r: Receipt) -> bool {
+    if r.failed || !r.logs.is_empty() { return false }
+    for x in r.transaction.message.instructions {
+        if r.key(x.program_index.to_u64()) is .Some(program) && !is_silent(program) { return true }
+    }
+    false
 }
 
 /// Whether a program ran another one, by the logs. If none is listed then, the server left them out.

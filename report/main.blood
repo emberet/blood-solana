@@ -100,13 +100,14 @@ priv fn run(t: Task) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clo
     let all = h.activity()
     let unread = h.unread()
     let shown: Shown = if t.offline { .Unknown { why: "not looked up" } } else { look_up(all, t.method)? }
-    let f = files_with_shown(all, unread, t.method, shown) ?? fail Problem { text: "the amounts are too large to add up" }
+    let f = files_with_shown(all, unread, t.method, shown, h.starts_with_sol()) ?? fail Problem { text: "the amounts are too large to add up" }
     put("${t.folder}/trades.csv", f.trades)?
     put("${t.folder}/profit.csv", f.profit)?
     put("${t.folder}/not_included.csv", f.not_included)?
     let sums = summary(all, t.method) ?? fail Problem { text: "the amounts are too large to add up" }
     // first, because all that follows can be wrong for it
     if unread.len() > 0 { std.sys.Stdio.eprintln("Not everything could be read, so the profit can be wrong. The top of not_included.csv lists what is missing: ${unread.len()}") }
+    if h.starts_with_sol() is .Some(s) { std.sys.Stdio.eprintln("The wallet already had ${amount(s.lamports, .Some(9))} SOL before the oldest transaction that the server listed, so older ones may be missing and the profit can be wrong") }
     let trades: u64 = 0
     for a in all { trades += a.trades.len() }
     std.sys.Stdio.eprintln("$trades trades, in ${t.folder}: trades.csv, profit.csv and not_included.csv")

@@ -52,7 +52,8 @@ pub fn status_text(h: solana.rpc.WalletHistory) -> str {
         return "history\tunfinished\t$missing\tDo not use these numbers yet: ${p.accounts_listed} of ${p.accounts} accounts listed, ${p.transactions_read} of ${p.transactions} transactions read. Run examples.history again to go on\n"
     }
     if missing > 0 { return "history\tnot-all-read\t$missing\tThe numbers can be wrong: $missing of the things in this history could not be read. examples.history lists them\n" }
-    "history\tcomplete\t0\tEverything was read\n"
+    if h.starts_with_sol() is .Some(s) { return "history\tolder-missing\t0\tThe numbers can be wrong: the wallet had ${s.lamports} lamports before the oldest transaction found, ${s.signature}, so this server may not have the older ones\n" }
+    "history\tcomplete\t0\tEverything that the server listed was read\n"
 }
 
 /// The money beside the trades as text.

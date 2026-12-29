@@ -466,6 +466,17 @@ test "history: an old trade is in it, and one that cannot be read is in its list
     }
 }
 
+test "receipt: a server that keeps neither logs nor inner instructions does not hide a trade" {
+    provide { std.sys.Host } {
+        let .Some(r) = read_receipt(std.bytes.of_str(replies("old_trades.jsonl")?[0]))? else { fail NotFound {} }
+        assert r.can_read_trades() && r.trades().len() == 1
+        r.inner = []
+        assert !r.can_read_trades() && r.instructions().is_none()
+        r.logs = []
+        assert !r.can_read_trades() && r.instructions().is_none() && r.trades().is_empty()
+    }
+}
+
 test "history: a transaction of a later version is asked for once" {
     // as the bytes have it, and as servers refuse it
     let refusal = r#"{"jsonrpc":"2.0","error":{"code":-32015,"message":"Transaction version (2) is not supported by the requesting client."},"id":1}"#

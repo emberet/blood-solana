@@ -148,6 +148,9 @@ priv const OWNERS_SINCE: u64 = 111_500_000
 /// from before 14 December 2021 and the server does not say whose any of the token accounts were. The
 /// trades are right then, but what else moved is not known: `other_moves` is empty.
 ///
+/// This goes by mainnet's slots. On a young chain, such as a validator of your own, every slot is lower, so
+/// there a trade that changed no token account of the wallet counts as not known.
+///
 /// For such an old transaction without a trade this is true, because nothing shows that tokens moved.
 pub fn WalletActivity.knows_accounts(a: WalletActivity) -> bool { a.slot >= OWNERS_SINCE || a.trades.is_empty() || !a.changes.is_empty() }
 

@@ -124,7 +124,7 @@ fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs {
 - **Fees are what the venue states, and what a token kept for itself.** Some Token-2022 tokens keep a part of every transfer. That part is listed as `.Token`, for the trader's two tokens, if the balances can tell how much it was.
 - An empty fee list does not mean free: AMM v4 does not state its pool fee, and neither do older CLMM trades.
 - **The bought token can go to another wallet.** `trader` is who paid. What each wallet gained is in `Receipt.activity`.
-- **Trades from before about October 2023** are put together with the help of the logs, because servers do not say which instruction ran which. Where Solana cut the logs that is not possible: `Receipt.can_read_trades` is false then, and a wallet history lists the transaction as unread.
+- **Trades from before about October 2023** are put together with the help of the logs, because servers do not say which instruction ran which. Where Solana cut the logs that is not possible, and neither is it with a server that keeps no logs: `Receipt.can_read_trades` is false then, and a wallet history lists the transaction as unread.
 
 To read a saved reply without a network, use `solana.rpc.read_receipt` and `solana.Receipt.trades`. For anything that is not a trade, `Receipt.instructions` gives every instruction that ran, inner ones included, with its program, accounts, data and depth.
 

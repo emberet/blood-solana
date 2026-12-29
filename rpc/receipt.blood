@@ -95,7 +95,7 @@ priv fn receipt_at(result: std.json.Cursor, slot: u64) -> solana.Receipt fails {
 }
 
 /// Why a history cannot use a transaction for which `solana.Receipt.can_read_trades` is false.
-priv const UNCLEAR_TRADES: str = "it can have trades, but the server does not say which instruction ran which, and its logs do not show it"
+priv const UNCLEAR_TRADES: str = "it can have trades, but the server does not say enough about what ran, and its logs do not show it"
 
 /// How the reason starts for a transaction in a version from after this library. The number follows.
 priv const OTHER_VERSION: str = "this library cannot read transactions of version"

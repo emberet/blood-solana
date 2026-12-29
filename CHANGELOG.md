@@ -21,7 +21,7 @@ This version fixes answers that were wrong or missing without a warning.
 - `Endpoint.block` and `read_block`: a whole block, with an answer of its own for each way of having none.
 - `Receipt.instructions`: every instruction that ran. `Receipt.can_read_trades` tells an empty list from one that cannot be read.
 - `Endpoint.measure`, `Measured.v1_limits` and `priority_fee_total`: the limits and the fee that a v1 transaction states.
-- `WalletHistory.starts_with_sol` and `WalletActivity.knows_accounts`: signs that something older is missing or not known.
+- `WalletHistory.starts_with_sol` (which the report and the profit example tell too) and `WalletActivity.knows_accounts`: signs that something older is missing or not known.
 - `GrpcStream.open_with_token_accounts`: also finds tokens sent to a wallet that the transaction does not name.
 - The pool fee of Raydium CLMM trades, which it states now.
 - A [starter](starter/) to copy, a `block` example, and `SOLANA_RPC_URL` in every example that uses the network.

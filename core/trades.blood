@@ -102,7 +102,8 @@ pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
 
 /// Whether `Receipt.trades` could look at everything. False if one of the venues' programs is in the
 /// transaction but `Receipt.instructions` cannot tell what ran, so an empty list then does not mean that
-/// there was no trade. That happens in some transactions from before about October 2023 with long logs.
+/// there was no trade. That happens in some transactions from before about October 2023 with long logs, and
+/// with a server that keeps neither logs nor inner instructions.
 pub fn Receipt.can_read_trades(r: Receipt) -> bool {
     if r.failed || steps_of(r).is_some() { return true }
     let count = r.transaction.message.keys.len() + r.loaded_writable.len() + r.loaded_readonly.len()

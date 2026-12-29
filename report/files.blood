@@ -144,14 +144,15 @@ priv fn shown_cells(s: Shown, i: u64, mint: solana.Pubkey) -> (str, str) {
 ///
 /// It does not know what wallets show for tokens with a factor, and says so. `files_with_shown` does.
 pub fn files(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod) -> Option<Files> {
-    files_with_shown(all, unread, method, .Unknown { why: "not looked up" })
+    files_with_shown(all, unread, method, .Unknown { why: "not looked up" }, .None)
 }
 
-pub fn files_with_shown(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod, shown: Shown) -> Option<Files> {
+/// `older` is what `solana.rpc.WalletHistory.starts_with_sol` says.
+pub fn files_with_shown(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod, shown: Shown, older: Option<solana.rpc.StartsWithSol>) -> Option<Files> {
     let report = solana.profit(all, solana.ProfitOptions { method })?
     let beside = solana.money_beside_trades(all, solana.ProfitOptions {})?
     let k = known_from(all)
-    .Some(Files { trades: trades_file(all, k, shown, report.tokens.len()), profit: profit_file(report, k, shown), not_included: not_included_file(report, beside, unread, k) })
+    .Some(Files { trades: trades_file(all, k, shown, report.tokens.len()), profit: profit_file(report, k, shown), not_included: not_included_file(report, beside, unread, older, k) })
 }
 
 /// A line for each kind of money, with the profit next to all that is not in it. A profit by itself can
@@ -243,12 +244,13 @@ priv fn push_line(mut out: str, x: Line, k: Known) {
     out.push("${cell(x.what)},${when(x.time)},$token,$other,$signature,${cell(x.why)}\n")
 }
 
-priv fn not_included_file(r: solana.ProfitReport, beside: solana.MoneyBesideTrades, unread: [solana.rpc.Unread], k: Known) -> str {
+priv fn not_included_file(r: solana.ProfitReport, beside: solana.MoneyBesideTrades, unread: [solana.rpc.Unread], older: Option<solana.rpc.StartsWithSol>, k: Known) -> str {
     let out = "what,time_utc,token,amount,other_token,other_amount,signature,explanation\n"
     if unread.len() > 0 {
         push_line(mut out, Line { what: "READ THIS FIRST", time: .None, token: .None, signature: .None, why: missing_text(unread.len()) }, k)
     }
     for x in unread { push_line(mut out, unread_line(x, k), k) }
+    if older is .Some(s) { push_line(mut out, Line { what: "older history may be missing", time: s.time, token: .Some(solana.ids.WRAPPED_SOL), units: s.lamports, signature: .Some(s.signature), why: "The wallet already had this much SOL before the oldest transaction that the server listed, so the server may not have the older ones, and the profit can be wrong" }, k) }
     for t in r.tokens { for f in t.flags { push_line(mut out, flag_line(t.mint, f, k), k) } }
     for x in r.exchanges { push_line(mut out, exchange_line("money exchanged", x, "SOL or a stablecoin was changed for another. That is no profit or loss here", k), k) }
     for x in r.round_trips { push_line(mut out, exchange_line("round trip", x, "One transaction went through several tokens and back to the money it started with. The difference is in no profit", k), k) }

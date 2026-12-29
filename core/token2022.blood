@@ -173,6 +173,8 @@ priv struct Extension { kind: u16, start: u64, end: u64 }
 /// after it. `.None` if one does not fit or is there twice.
 priv fn extension_list(data: [u8]) -> Option<Vec<Extension>> {
     let out: Vec<Extension> = []
+    // a hostile account can have tens of thousands
+    let kinds: Set<u16> = .new()
     let at = TOKEN_ACCOUNT_BYTES + 1
     // a single byte left over is allowed, and cannot be a number
     while at + 2 <= data.len() {
@@ -181,7 +183,7 @@ priv fn extension_list(data: [u8]) -> Option<Vec<Extension>> {
         if at + 4 > data.len() { return .None }
         let start = at + 4
         let end = start + std.bytes.load_u16_le(data, at + 2).to_u64()
-        if end > data.len() || (out.any { x => x.kind == kind }) { return .None }
+        if end > data.len() || !kinds.insert(kind) { return .None }
         out.push(Extension { kind, start, end })
         at = end
     }
