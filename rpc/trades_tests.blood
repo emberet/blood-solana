@@ -8,8 +8,10 @@ priv const VENUES: [str; 13] = [
 ]
 
 /// Tests run from the top of the repository or from this package's folder.
-priv fn trade_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let path = "testdata/trades/$name"
+priv fn trade_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { test_data("trades/$name")? }
+
+priv fn test_data(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/$name"
     if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
 }
 
@@ -98,7 +100,7 @@ priv fn damage(mut r: solana.Receipt, mut rng: std.rand.Rng) {
     if n == 0 { return }
     let i = rng.below(n)
     let value = rng.below(256).to_u8()
-    match rng.below(12) {
+    match rng.below(14) {
         0 => r.inner[i].depth = rng.below(12)
         1 => r.inner[i].under = rng.below(12)
         2 => r.inner[i].instruction.program_index = value
@@ -116,6 +118,11 @@ priv fn damage(mut r: solana.Receipt, mut rng: std.rand.Rng) {
         9 => {
             let size = r.logs.len()
             if size > 0 { r.logs[rng.below(size)] = "Program data: ////" }
+        }
+        11 => forget_depths(mut r)
+        12 => {
+            let size = r.logs.len()
+            if size > 0 { r.logs[rng.below(size)] = "Program  invoke [" }
         }
         10 => {
             let size = r.tokens_after.len()
@@ -138,6 +145,7 @@ test "trades: damaged records never crash it" (seed: u64) {
                     let bad = r.clone()
                     for _ in 0..rng.below(4) + 1 { damage(mut bad, mut rng) }
                     let _ = bad.trades()
+                    if bad.instructions().is_some() { assert bad.can_read_trades() }
                 }
             }
         }
@@ -185,9 +193,176 @@ priv fn changed(from: str, to: str) -> str needs { std.sys.Fs } fails { std.sys.
     std.text.replace(line, from, to)
 }
 
-test "receipt: depths a server left out are unknown, and then no trade is read" {
+/// The replies in a file of `testdata`, as text.
+priv fn replies(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.text.split_views(test_data(name)?, "\n") { if !line.is_empty() { out.push(line.to_owned()) } }
+    out
+}
+
+/// The saved receipt whose signature starts like this. All of `old_trades.jsonl` are from before servers knew depths.
+priv fn old(start: str) -> solana.Receipt needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, NotFound } {
+    for text in replies("old_trades.jsonl")? {
+        if read_receipt(std.bytes.of_str(text))? is .Some(r) && r.transaction.id() is .Some(s) && "$s".starts_with(start) { return r }
+    }
+    fail NotFound {}
+}
+
+/// Takes the depths away, as in an old transaction.
+priv fn forget_depths(mut r: solana.Receipt) { for x in mut r.inner { x.depth = 0 } }
+
+priv fn is_cut(r: solana.Receipt) -> bool { r.logs.any { line => line == "Log truncated" } }
+
+test "old trades: without the server's depths, the logs give the same depths and trades" {
     provide { std.sys.Host } {
-        let .Some(r) = read_receipt(std.bytes.of_str(changed("\"stackHeight\":2", "\"stackHeight\":null")?))? else { fail NotFound {} }
-        assert (r.inner.any { x => x.depth == 0 }) && r.trades().is_empty()
+        let same: u64 = 0
+        let cut: u64 = 0
+        for name in VENUES {
+            for r in receipts(name)? {
+                let bare = r.clone()
+                forget_depths(mut bare)
+                assert bare.can_read_trades() == !is_cut(r) && r.can_read_trades()
+                if is_cut(r) {
+                    assert bare.instructions().is_none() && bare.trades().is_empty()
+                    cut += 1
+                } else {
+                    assert bare.instructions().is_some() && bare.instructions() == r.instructions() && bare.trades() == r.trades()
+                    same += 1
+                }
+            }
+        }
+        assert same > 300 && cut > 0
+    }
+}
+
+test "old trades: a swap from October 2021 reads as what moved" {
+    provide { std.sys.Host } {
+        let r = old("4mchG4hZ")?
+        assert r.inner.all { x => x.depth == 0 }
+        let trades = r.trades()
+        assert trades.len() == 1 && r.can_read_trades()
+        assert trade_line(trades[0]) == "4mchG4hZ43ZX1FrEqywFzNRbirqPnHaHGygjzPqV5XjkapL7Y1XKVEas8t6yvqg77VtM85sfbJogYeVgTV8is3zS\t100000003\tRaydium AMM v4\t7XawhbbxtsRcQA8KTkHT9f9nc6d69UwqCDh6U5EEbEmX\t7znLGd8GEnj9xDzZAXvvg8AgMDxTWRYuWkskSGQZM1Du\tSo11111111111111111111111111111111111111112\t588655803\tEs9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB\t91332048\t-"
+        let .Some(all) = r.instructions() else { fail NotFound {} }
+        let depths: Vec<u64> = []
+        let under: Vec<u64> = []
+        for x in all {
+            depths.push(x.depth)
+            under.push(x.under)
+        }
+        assert depths == [1, 1, 1, 2, 2, 2, 1] && under == [0, 1, 2, 2, 2, 2, 3]
+    }
+}
+
+/// `tools/trade_check.py` proved each of these against the balances of its accounts.
+test "old trades: Raydium, Orca and Jupiter from 2021 to 2023" {
+    provide { std.sys.Host } {
+        let want: [(str, solana.Venue, u64, u64); 10] = [
+            ("2wPdpyYa", .RaydiumAmm, 4_384_154_393, 806_660), ("54CvYvU5", .OrcaWhirlpool, 1_517_031, 30_002_357)
+            ("2RxawjmA", .RaydiumAmm, 13_425_837, 300_410_160_069), ("5SZQJhGU", .OrcaWhirlpool, 20_294_856_805, 51_673_516_241_519)
+            ("mgBH9D6U", .RaydiumAmm, 3_574_585, 40_847_357), ("gJXNqsaX", .Jupiter, 4_188_891_244, 87_968_340)
+            ("3JVq7RS5", .OrcaWhirlpool, 100_000_000, 2_411_708), ("453EwdSD", .RaydiumAmm, 274_898, 162_610_649_871)
+            ("5mNSwUw8", .RaydiumClmm, 5_000_000, 207_515_597), ("4mchG4hZ", .RaydiumAmm, 588_655_803, 91_332_048)
+        ]
+        for w in want {
+            let trades = old(w.0)?.trades()
+            assert !trades.is_empty() && trades[0].venue == w.1 && trades[0].amount_in == w.2 && trades[0].amount_out == w.3
+        }
+        assert old("5mNSwUw8")?.trades().len() == 3
+    }
+}
+
+test "old trades: programs that sometimes have no line in the logs" {
+    provide { std.sys.Host } {
+        // in 2022 the program that checks signatures had lines like any other
+        let checked = old("4eeMtLWr")?
+        assert checked.logs[0].starts_with("Program KeccakSecp256k1")
+        assert checked.instructions() is .Some(all) && all.len() == 3 && all[2].depth == 2
+        // and without them it reads the same
+        let silent = checked.clone()
+        silent.logs = checked.logs.view_of()[2..].to_vec()
+        assert silent.instructions() == checked.instructions()
+        // the compute budget program had none, and this transaction failed
+        let failed = old("4wA8AqPR")?
+        assert failed.failed && !(failed.logs.any { line => line.contains("ComputeBudget") })
+        assert failed.instructions() is .Some(all) && all.len() == 10 && all[9].depth == 3
+        assert failed.trades().is_empty() && failed.can_read_trades()
+    }
+}
+
+test "old trades: what the logs do not prove is unreadable, not empty" {
+    provide { std.sys.Host } {
+        let cut = old("5hJZfvEv")?
+        assert is_cut(cut) && cut.instructions().is_none() && cut.trades().is_empty() && !cut.can_read_trades()
+        // from before the lines had this form. No venue's program is in it, so there is no trade.
+        let first = old("55guyzFg")?
+        assert first.logs[0].starts_with("Call BPF program") && first.instructions().is_none() && first.can_read_trades()
+
+        let r = old("4mchG4hZ")?
+        let starts = r.logs.find_index { line => line.starts_with("Program 9xQe") } ?? 0
+        assert starts > 0
+        for change in 0..7u64 {
+            let bad = r.clone()
+            match change {
+                0 => bad.logs = []
+                1 => bad.logs[starts] = "Program 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin invoke [3]"
+                2 => bad.logs[starts] = "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [2]"
+                3 => bad.logs[starts] = "Program log: "
+                4 => bad.logs.truncate(bad.logs.len() - 1)
+                // one depth is known, so the others should have been
+                5 => bad.inner[0].depth = 2
+                // the server lists nothing, but the logs show that something ran
+                _ => bad.inner = []
+            }
+            assert bad.instructions().is_none() && bad.trades().is_empty() && !bad.can_read_trades()
+        }
+        // what a program says cannot pass for one of these lines
+        let loud = r.clone()
+        loud.logs[starts + 1] = "Program log: Program 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin invoke [3]"
+        assert loud.instructions() == r.instructions()
+    }
+}
+
+test "instructions: each has its program, accounts and data, and a batch has its parts" {
+    provide { std.sys.Host } {
+        let batches: u64 = 0
+        for name in VENUES {
+            for r in receipts(name)? {
+                let .Some(all) = r.instructions() else { fail NotFound {} }
+                let own = r.transaction.message.instructions
+                let nth: u64 = 0
+                let k: u64 = 0
+                for i in 0..all.len() {
+                    let x = all[i]
+                    assert x.accounts.len() == x.places.len()
+                    for j in 0..x.places.len() { assert r.key(x.places[j].to_u64()) == .Some(x.accounts[j]) }
+                    if x.in_batch {
+                        batches += 1
+                        assert i > 0 && all[i - 1].program == x.program
+                    } else if x.depth == 1 {
+                        assert x.under == nth && x.data == own[nth].data && x.places == own[nth].accounts
+                        nth += 1
+                    } else {
+                        let c = r.inner[k]
+                        assert x.under == c.under && x.depth == c.depth && x.data == c.instruction.data && x.places == c.instruction.accounts
+                        k += 1
+                    }
+                }
+                assert nth == own.len() && k == r.inner.len()
+            }
+        }
+        assert batches > 0
+    }
+}
+
+test "instructions: an account that is not there makes them unreadable" {
+    provide { std.sys.Host } {
+        let r = old("4mchG4hZ")?
+        r.inner[1].instruction.accounts[0] = 200
+        assert r.instructions().is_none()
+        let none = old("4mchG4hZ")?
+        none.transaction.message.instructions = []
+        none.inner = []
+        none.logs = []
+        assert none.instructions() is .Some(all) && all.is_empty() && none.can_read_trades()
     }
 }

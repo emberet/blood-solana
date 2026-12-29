@@ -18,7 +18,8 @@ pub fn Endpoint.receipt(e: Endpoint, signature: solana.Signature) -> Option<sola
 }
 
 /// The trades in a transaction, or `.None` if the server does not have it. An empty list means that
-/// it failed, or that this library reads no trade in it.
+/// it failed, that this library reads no trade in it, or that the trades cannot be read. To tell the last
+/// one from the others, ask for the `receipt` and call `can_read_trades` on it.
 pub fn Endpoint.trades(e: Endpoint, signature: solana.Signature) -> Option<Vec<solana.Trade>> needs { http.Client } fails { Error } {
     let .Some(r) = e.receipt(signature)? else { return .None }
     .Some(r.trades())

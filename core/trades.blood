@@ -84,6 +84,8 @@ pub struct Trade {
 /// A route counts once, from its first token to its last. That holds for Jupiter and for
 /// PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`, and what a route did inside a pool is not listed again. Other
 /// apps' routes are listed as the separate trades they make.
+///
+/// An empty list can also mean that the trades cannot be read: `Receipt.can_read_trades` tells.
 pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
     let out: Vec<Trade> = []
     if r.failed { return out }
@@ -91,6 +93,25 @@ pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
     let placed = trades_at(r, steps) ?? return out
     for p in move placed { out.push(p.trade) }
     out
+}
+
+/// Whether `Receipt.trades` could look at everything. False if one of the venues' programs is in the
+/// transaction but `Receipt.instructions` cannot tell what ran, so an empty list then does not mean that
+/// there was no trade. That happens in some transactions from before about October 2023 with long logs.
+pub fn Receipt.can_read_trades(r: Receipt) -> bool {
+    if r.failed || steps_of(r).is_some() { return true }
+    let count = r.transaction.message.keys.len() + r.loaded_writable.len() + r.loaded_readonly.len()
+    for i in 0..count {
+        if r.key(i) is .Some(k) && is_venue(k) { return false }
+    }
+    true
+}
+
+/// Whether a program is one that `Receipt.pool_trade` reads, or Jupiter.
+priv fn is_venue(p: Pubkey) -> bool {
+    p == ids.PUMP_FUN || p == ids.PUMP_SWAP || p == ids.RAYDIUM_AMM || p == ids.RAYDIUM_CPMM || p == ids.RAYDIUM_CLMM
+        || p == ids.RAYDIUM_LAUNCHLAB || p == ids.JUPITER || p == ids.ORCA_WHIRLPOOL || p == ids.METEORA_DLMM
+        || p == ids.METEORA_DLMM_PRO || p == ids.METEORA_DAMM_V2 || p == ids.METEORA_DAMM_V1 || p == ids.METEORA_DBC
 }
 
 /// A trade, and the step that made it.

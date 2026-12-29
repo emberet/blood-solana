@@ -10,7 +10,8 @@ pub struct InnerInstruction {
     /// Which of the message's instructions it ran under, from 0.
     pub under: u64
     /// 2 for one that the message's own instruction ran, 3 for one that that one ran, and so on. 0 if the
-    /// server does not know, as for transactions of a few years ago. `Receipt.trades` is empty then.
+    /// server does not know, as for transactions from before about October 2023. `Receipt.instructions`
+    /// works it out from the logs then.
     pub depth: u64
     pub instruction: CompiledInstruction
 }
@@ -74,10 +75,55 @@ priv struct Step {
     in_batch: bool
 }
 
+/// An instruction that a transaction asked for or that another one ran.
+@derive(Eq)
+pub struct RanInstruction {
+    /// Which of the message's instructions it is or ran under, from 0.
+    pub under: u64
+    /// 1 for the message's own, 2 for one that such an instruction ran, and so on.
+    pub depth: u64
+    pub program: Pubkey
+    /// In the order that the program wants them.
+    pub accounts: Vec<Pubkey>
+    /// The same accounts as places in `Receipt.key`, which is how `TokenBalance.account` and
+    /// `Receipt.lamports_before` name them.
+    pub places: Vec<u8>
+    pub data: Vec<u8>
+    /// Whether it is a part of a batch. Both token programs can run several of their instructions as
+    /// one, number 255. The batch is listed first, and then its parts with a depth of one more. Count
+    /// either the batch or its parts.
+    pub in_batch: bool
+}
+
+/// Every instruction of the transaction in the order they started, with the ones that programs ran.
+///
+/// `.None` means that they cannot be told, not that there are none. The parts do not fit together, the
+/// server left some out, or it does not say which instruction ran which, and the logs do not show it
+/// either. Servers leave that out for transactions from before about October 2023. Then the logs must name
+/// every program that ran, so there is nothing if Solana cut them.
+///
+/// If the transaction failed, this lists all that the message asked for, also what never started.
+pub fn Receipt.instructions(r: Receipt) -> Option<Vec<RanInstruction>> {
+    let steps = steps_of(r)?
+    let out: Vec<RanInstruction> = Vec.with_capacity(steps.len())
+    let begun: u64 = 0
+    for s in steps {
+        if s.depth == 1 { begun += 1 }
+        let accounts: Vec<Pubkey> = Vec.with_capacity(s.accounts.len())
+        for a in s.accounts { accounts.push(r.key(a.to_u64())?) }
+        out.push(RanInstruction { under: begun - 1, depth: s.depth, program: s.program, accounts, places: s.accounts.to_vec(), data: s.data.to_vec(), in_batch: s.in_batch })
+    }
+    .Some(out)
+}
+
 /// Every instruction in the order it started. `.None` if the parts do not fit together.
 priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
     let own = r.transaction.message.instructions
     if own.len() + r.inner.len() > MAX_STEPS { return .None }
+    if r.inner.is_empty() && logs_show_inner(r.logs) { return .None }
+    // a server knows all the depths or none
+    let is_unknown = !r.inner.is_empty() && (r.inner.all { x => x.depth == 0 })
+    let depths: Vec<u64> = if is_unknown { depths_from_logs(r)? } else { [] }
     let out: Vec<Step> = []
     let next: u64 = 0
     for i in 0..own.len() {
@@ -85,14 +131,66 @@ priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
         let above: u64 = 1
         while next < r.inner.len() && r.inner[next].under == i {
             let x = r.inner[next]
+            let depth = if is_unknown { depths[next] } else { x.depth }
             // each one runs under the one before it or beside something above
-            if x.depth < 2 || x.depth > above + 1 { return .None }
-            above = x.depth
-            add_step(mut out, x.depth, r.key(x.instruction.program_index.to_u64())?, x.instruction.accounts, x.instruction.data)?
+            if depth < 2 || depth > above + 1 { return .None }
+            above = depth
+            add_step(mut out, depth, r.key(x.instruction.program_index.to_u64())?, x.instruction.accounts, x.instruction.data)?
             next += 1
         }
     }
     if next == r.inner.len() { .Some(out) } else { .None }
+}
+
+/// How deep each of `Receipt.inner` ran, from the lines that programs write when they start and end.
+/// `.None` unless every one of them has its line, with its own program in it.
+priv fn depths_from_logs(r: Receipt) -> Option<Vec<u64>> {
+    // what the lines must name, in order, each with whether it is one of `inner`
+    let own = r.transaction.message.instructions
+    let steps: Vec<(Pubkey, bool)> = []
+    let taken: u64 = 0
+    for i in 0..own.len() {
+        steps.push((r.key(own[i].program_index.to_u64())?, false))
+        while taken < r.inner.len() && r.inner[taken].under == i {
+            steps.push((r.key(r.inner[taken].instruction.program_index.to_u64())?, true))
+            taken += 1
+        }
+    }
+    if taken != r.inner.len() { return .None }
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    let running: u64 = 0
+    for line in r.logs {
+        if line == LOGS_CUT { return .None }
+        let .Some((program, what)) = said_of(line) else { continue }
+        if what.starts_with(STARTS) {
+            while next < steps.len() && is_silent(steps[next].0) && "${steps[next].0}" != program { next += 1 }
+            if next == steps.len() || "${steps[next].0}" != program { return .None }
+            running += 1
+            let is_inner = steps[next].1
+            if is_inner != (running > 1) || what != "invoke [$running]" { return .None }
+            if is_inner { out.push(running) }
+            next += 1
+        } else if is_end(what) {
+            if running == 0 { return .None }
+            running -= 1
+        }
+    }
+    if running != 0 || out.len() != r.inner.len() { return .None }
+    // after a failure, the rest of the message's own instructions never started
+    while next < steps.len() {
+        if !r.failed && !is_silent(steps[next].0) { return .None }
+        next += 1
+    }
+    .Some(out)
+}
+
+/// Whether a program ran another one, by the logs. If none is listed then, the server left them out.
+priv fn logs_show_inner(logs: [str]) -> bool {
+    for line in logs {
+        if said_of(line) is .Some((_, what)) && what.starts_with(STARTS) && what != "invoke [1]" { return true }
+    }
+    false
 }
 
 /// Adds a step. Both token programs can run a batch of their instructions as one, number 255, and
@@ -335,7 +433,7 @@ priv fn records_of(r: Receipt, steps: [Step]) -> Option<Vec<Vec<Vec<u8>>>> {
     let next: u64 = 0
     let running: Vec<u64> = []
     for line in r.logs {
-        if line == "Log truncated" { return .Some(out) }
+        if line == LOGS_CUT { return .Some(out) }
         if line.starts_with("Program data: ") {
             if running.is_empty() { return .None }
             let now = running[running.len() - 1]
@@ -343,19 +441,14 @@ priv fn records_of(r: Receipt, steps: [Step]) -> Option<Vec<Vec<Vec<u8>>>> {
             if (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)) is .Ok(data) { out[now].push(data) }
             continue
         }
-        if !line.starts_with("Program ") { continue }
-        let rest: view str = line[8..]
-        let space = rest.find(" ") ?? continue
-        let program: view str = rest[..space]
-        if program.is_empty() || program.ends_with(":") { continue }
-        let what: view str = rest[space + 1..]
-        if what.starts_with("invoke [") {
-            while next < steps.len() && (steps[next].in_batch || is_silent(steps[next].program)) { next += 1 }
+        let .Some((program, what)) = said_of(line) else { continue }
+        if what.starts_with(STARTS) {
+            while next < steps.len() && (steps[next].in_batch || (is_silent(steps[next].program) && "${steps[next].program}" != program)) { next += 1 }
             if next == steps.len() || steps[next].depth != running.len() + 1 { return .None }
             if "${steps[next].program}" != program { return .None }
             running.push(next)
             next += 1
-        } else if what == "success" || what.starts_with("failed: ") {
+        } else if is_end(what) {
             if running.is_empty() { return .None }
             running.truncate(running.len() - 1)
         }
@@ -363,9 +456,29 @@ priv fn records_of(r: Receipt, steps: [Step]) -> Option<Vec<Vec<Vec<u8>>>> {
     .Some(out)
 }
 
-/// The programs that check signatures run outside the machine that writes logs.
+/// What stands in the place of the lines that Solana cut.
+const LOGS_CUT: str = "Log truncated"
+
+/// How a line says that a program starts. Its depth follows.
+const STARTS: str = "invoke ["
+
+/// The program that a line is about, and what happened to it. `.None` for what a program itself says.
+priv fn said_of(line: str) -> Option<(view str, view str)> from { line } {
+    if !line.starts_with("Program ") { return .None }
+    let rest: view str = line[8..]
+    let space = rest.find(" ") ?? return .None
+    let program: view str = rest[..space]
+    if program.is_empty() || program.ends_with(":") { return .None }
+    .Some((program, rest[space + 1..]))
+}
+
+priv fn is_end(what: str) -> bool { what == "success" || what.starts_with("failed: ") }
+
+/// Whether a program can run without a line in the logs. The ones that check signatures run outside the
+/// machine that writes logs, but in 2022 they had lines. The compute budget program had none early in
+/// 2022, and has them now. So a line that names one counts, and a missing one means nothing.
 priv fn is_silent(program: Pubkey) -> bool {
-    program == ED25519_CHECK || program == SECP256K1_CHECK || program == SECP256R1_CHECK
+    program == ED25519_CHECK || program == SECP256K1_CHECK || program == SECP256R1_CHECK || program == ids.COMPUTE_BUDGET
 }
 
 /// `Ed25519SigVerify111111111111111111111111111`
