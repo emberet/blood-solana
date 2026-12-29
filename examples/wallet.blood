@@ -1,6 +1,8 @@
-/// Prints every token a wallet holds. It only reads.
+/// Prints every token a wallet holds, in the amounts that wallets show. It only reads.
 ///
 ///     blood run examples.wallet.main -- WALLET
+///
+/// To use a provider, put its address in SOLANA_RPC_URL. It is not printed, because it can hold a key.
 namespace examples.wallet
 
 /// An amount with its decimals, such as `1.500000` for 1,500,000 and 6.
@@ -13,6 +15,31 @@ pub fn amount(units: u64, decimals: u8) -> str {
     out.push(digits)
     let point = out.len() - after
     "${out[..point]}.${out[point..]}"
+}
+
+/// A line for a holding. If a factor changes what is shown, the line also has the exact units and the
+/// factor. If there is no shown amount, it has the units and why.
+pub fn line(h: solana.rpc.ShownHolding) -> str {
+    let note = if h.holding.frozen { " (frozen)" } else { "" }
+    match h.shown {
+        .Ok(s) => {
+            let factor = if s.factor is .Some(f) && f != 1.0 { " (${h.holding.amount} units, shown times $f)" } else { "" }
+            "${s.text} of ${h.holding.mint}$factor$note\n"
+        }
+        .Err(why) => "${h.holding.amount} units of ${h.holding.mint}, with ${h.holding.decimals} decimals$note: $why\n"
+    }
+}
+
+test "wallet: a line has the shown amount, and the units if the two differ" {
+    let mint = solana.ids.USDC
+    let holding = solana.rpc.Holding { mint, amount: 26_464_216, decimals: 8, account: mint, token_2022: true, frozen: false }
+    let split = solana.ShownAmount { text: "2.6464216", factor: .Some(10.0), since: .Some(1_763_337_300), until: .None }
+    assert line(.{ holding: holding.clone(), shown: .Ok(split) }) == "2.6464216 of $mint (26464216 units, shown times 10.0)\n"
+    let same = solana.ShownAmount { text: "0.26464216", factor: .Some(1.0), since: .None, until: .None }
+    assert line(.{ holding: holding.clone(), shown: .Ok(same) }) == "0.26464216 of $mint\n"
+    let plain = solana.ShownAmount { text: "0.26464216", factor: .None, since: .None, until: .None }
+    assert line(.{ holding: holding.clone(), shown: .Ok(plain) }) == "0.26464216 of $mint\n"
+    assert line(.{ holding, shown: .Err(.BearsInterest) }).starts_with("26464216 units of $mint, with 8 decimals: ")
 }
 
 test "wallet: an amount shows its decimals" {
@@ -32,13 +59,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             return 2
         }
     }
-    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
-    let found = provide { solana.rpc.Host } { try server.holdings(wallet) }
+    let found = provide { solana.rpc.Host } {
+        let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+        try solana.rpc.Endpoint.new(url).shown_holdings(wallet)
+    }
     match found {
         .Ok(holdings) => {
             for h in holdings {
-                let note = if h.frozen { " (frozen)" } else { "" }
-                std.sys.Stdio.write_out("${amount(h.amount, h.decimals)} of ${h.mint}$note\n") catch { std.sys.IoError { .. } => return 1 }
+                std.sys.Stdio.write_out(line(h)) catch { std.sys.IoError { .. } => return 1 }
             }
             0
         }

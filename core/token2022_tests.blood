@@ -114,3 +114,95 @@ test "token-2022: random extensions never crash it" (seed: u64) {
         let _ = TokenAccount.extensions(data)
     }
 }
+
+/// The contents of a factor extension that nobody can change.
+priv fn scaled(older: f64, newer_from: i64, newer: f64) -> Vec<u8> {
+    let out = zeros(32)
+    out.push_u64_le(std.f64.to_bits(older))
+    out.push_u64_le(newer_from.to_u64())
+    out.push_u64_le(std.f64.to_bits(newer))
+    out
+}
+
+priv fn shown_or_why(m: MintRules, amount: u64, time: i64) -> str {
+    match try m.show(amount, time) {
+        .Ok(s) => s.text
+        .Err(e) => "$e"
+    }
+}
+
+test "token-2022: shares after a split are shown by the factor that counts at that time" {
+    // NFLXx, XsEH7wWfJJu2ZT3UCFeVfALnVA6CP5ur7Ee11KmzVpL, which split 1 to 10
+    let data = extended(1, [(25, scaled(1.0, 1_763_337_300, 10.0))])
+    data[44] = 8
+    let .Some(m) = Mint.rules(data) else { fail NotFound {} }
+    let now = m.show(26_464_216, 1_798_579_493)?
+    assert now == ShownAmount { text: "2.6464216", factor: .Some(10.0), since: .Some(1_763_337_300), until: .None }
+    assert m.show(26_464_216, 1_763_337_300)? == now
+    let before = m.show(26_464_216, 1_763_337_299)?
+    assert before == ShownAmount { text: "0.26464216", factor: .Some(1.0), since: .None, until: .Some(1_763_337_300) }
+}
+
+test "token-2022: amounts of a token without a factor are shown exactly" {
+    let mint = zeros(82)
+    mint[45] = 1
+    for x in [(0u64, 6u8, "0"), (1, 6, "0.000001"), (1_500_000, 6, "1.5"), (20_000_000, 6, "20"), (100, 0, "100"), (std.u64.MAX, 9, "18446744073.709551615"), (std.u64.MAX, 0, "18446744073709551615")] {
+        let (amount, decimals, text) = x
+        mint[44] = decimals
+        let .Some(m) = Mint.rules(mint) else { fail NotFound {} }
+        assert m.show(amount, 0)? == ShownAmount { text: text.clone(), factor: .None, since: .None, until: .None }
+    }
+}
+
+test "token-2022: a factor that is no use gives no amount" {
+    for f in [0.0f64, -0.0, -1.0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        let .Some(m) = Mint.rules(extended(1, [(25, scaled(1.0, 5, f))])) else { fail NotFound {} }
+        assert (try m.show(7, 5)) is .Err(.BadFactor(_))
+        // the older one still counts before that
+        assert m.show(7, 4)?.text == "7"
+    }
+    // good, but the amount becomes infinite
+    let .Some(big) = Mint.rules(extended(1, [(25, scaled(std.f64.MAX, 5, 1.0))])) else { fail NotFound {} }
+    assert (try big.show(2, 4)) is .Err(.BadFactor(_)) && big.show(1, 4)?.text.len() == 309
+}
+
+test "token-2022: interest is not guessed, with or without a factor" {
+    let interest = extended(1, [(10, zeros(52))])
+    let both = extended(1, [(10, zeros(52)), (25, scaled(2.0, 0, 2.0))])
+    for data in [interest, both] {
+        let .Some(m) = Mint.rules(data) else { fail NotFound {} }
+        assert m.bears_interest && (try m.show(1, 1)) is .Err(.BearsInterest)
+        assert shown_or_why(m, 1, 1).contains("interest")
+    }
+}
+
+test "token-2022: who can pause and close a mint, and lengths that are wrong" {
+    let pause = zeros(33)
+    pause[0] = 9
+    pause[32] = 1
+    let close = zeros(32)
+    close[31] = 7
+    let data = extended(1, [(26, pause.clone()), (3, close.clone())])
+    let .Some(m) = Mint.rules(data) else { fail NotFound {} }
+    let .Some(p) = m.pausing else { fail NotFound {} }
+    assert p.paused && p.authority.is_some() && m.close_authority == Pubkey.from_slice(close) && m.scaled.is_none()
+    // both are still listed as not read by the older function
+    let .Some(old) = Mint.extensions(data) else { fail NotFound {} }
+    assert old.unknown == [26, 3]
+    for x in [(3u16, 31u64), (3, 33), (25, 55), (25, 57), (26, 32), (26, 34)] {
+        assert Mint.rules(extended(1, [(x.0, zeros(x.1))])).is_none()
+    }
+    assert Mint.rules([]).is_none() && Mint.rules(extended(2, [])).is_none()
+}
+
+test "token-2022: random rules never crash it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let contents: Vec<u8> = []
+        for _ in 0..56 { contents.push(rng.below(256).to_u8()) }
+        let data = extended(1, [(25, contents)])
+        data[44] = rng.below(256).to_u8()
+        let .Some(m) = Mint.rules(data) else { fail NotFound {} }
+        let _ = shown_or_why(m, std.u64.MAX >> rng.below(64), rng.below(3).to_i64())
+    }
+}

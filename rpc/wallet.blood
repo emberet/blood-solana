@@ -6,7 +6,8 @@ namespace solana.rpc
 pub struct Holding {
     pub mint: solana.Pubkey
     /// In the token's smallest unit. For 6 decimals, 1,500,000 is 1.5 tokens. Some Token-2022 tokens,
-    /// such as shares in companies, ask apps to show another number than this one comes to.
+    /// such as shares in companies, ask apps to show another number than this one comes to:
+    /// `Endpoint.shown_holdings` gives it.
     pub amount: u64
     pub decimals: u8
     /// The token account, which is where to send this token from.
@@ -17,8 +18,44 @@ pub struct Holding {
     pub frozen: bool
 }
 
+/// A holding, with the amount that wallets and explorers show for it.
+@derive(Eq)
+pub struct ShownHolding {
+    pub holding: Holding
+    /// An error leaves `holding` right: only the shown amount is missing.
+    pub shown: Result<solana.ShownAmount, solana.NotShown>
+}
+
 /// The most accounts that one request for several can ask for.
 priv const MOST_ACCOUNTS: u64 = 100
+
+/// The account where the chain keeps its time. `SysvarC1ock11111111111111111111111111111111`
+priv const CLOCK: solana.Pubkey = solana.Pubkey { bytes: [
+    6, 167, 213, 23, 24, 199, 116, 201, 40, 86, 99, 152, 105, 29, 94, 182,
+    139, 94, 184, 163, 155, 75, 109, 92, 115, 85, 91, 33, 0, 0, 0, 0,
+] }
+
+/// The program that owns it. `Sysvar1111111111111111111111111111111111111`
+priv const SYSVAR: solana.Pubkey = solana.Pubkey { bytes: [
+    6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32,
+    6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0,
+] }
+
+/// The time in that account, which is `.None` if it is not that account. The time is the last of five
+/// numbers of 8 bytes: `Clock` in
+/// https://github.com/anza-xyz/solana-sdk/blob/5dedf83cf2789b9451289a60e85ba923a51ea71d/clock/src/lib.rs
+priv fn read_time(account: Option<Account>) -> Option<i64> {
+    let .Some(a) = account else { return .None }
+    if a.owner != SYSVAR || a.data.len() != 40 { return .None }
+    .Some(std.bytes.load_i64_le(a.data, 32))
+}
+
+/// The chain's own time, as a Unix time in seconds, at the endpoint's commitment. It decides what
+/// `solana.MintRules.show` shows, and can differ from a computer's clock by some seconds.
+pub fn Endpoint.chain_time(e: Endpoint) -> i64 needs { http.Client } fails { Error } {
+    let .Some(t) = read_time(e.account(CLOCK)?) else { fail Error.BadReply("the chain's clock is missing or cannot be read") }
+    t
+}
 
 /// Every token a wallet holds, from both token programs. Empty accounts are left out, and so is
 /// plain SOL: that is `Endpoint.balance`.
@@ -30,6 +67,95 @@ priv const MOST_ACCOUNTS: u64 = 100
 /// The server must have `getTokenAccountsByOwner`, which Solana's own software drops in version 5.0. A
 /// server without it gives an error for which `Error.is_missing_method` is true. `holdings_of` works there.
 pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> needs { http.Client } fails { Error } {
+    let out = e.held_accounts(wallet)?
+    let _ = e.add_decimals(mut out, false)?
+    out
+}
+
+/// `Endpoint.holdings`, with the amount that wallets show for each. The two differ for tokens of shares, for
+/// example: after a split of 1 to 10, 26,464,216 units with 8 decimals are shown as 2.6464216.
+///
+/// It takes no request more than `holdings`: the chain's own clock, which decides which factor counts,
+/// comes with the first 99 mints. Only 100 tokens, or 200 and so on, take one more. The server's
+/// `getTokenAccountBalance` uses the same clock.
+pub fn Endpoint.shown_holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<ShownHolding> needs { http.Client } fails { Error } {
+    let held = e.held_accounts(wallet)?
+    let shown = e.add_decimals(mut held, true)?
+    with_shown(move held, move shown)
+}
+
+/// `Endpoint.holdings_of`, with the amount that wallets show for each, as `Endpoint.shown_holdings` gives it.
+pub fn Endpoint.shown_holdings_of(e: Endpoint, wallet: solana.Pubkey, mints: [solana.Pubkey]) -> Vec<ShownHolding> needs { http.Client } fails { Error } {
+    let shown: Vec<Result<solana.ShownAmount, solana.NotShown>> = []
+    let held = e.standard_accounts(wallet, mints, true, mut shown)?
+    with_shown(move held, move shown)
+}
+
+/// What wallets show now for these raw amounts of these tokens, in the same order. A token can be there
+/// many times, and is asked for once. It takes a request for each 100 different tokens.
+///
+/// For amounts out of a history, this uses the factor that counts now, as wallets do. What they showed
+/// on the day itself comes from `solana.Mint.rules` and `solana.MintRules.show`, with that day's time.
+pub fn Endpoint.shown_amounts(e: Endpoint, amounts: [(solana.Pubkey, u64)]) -> Vec<Result<solana.ShownAmount, solana.NotShown>> needs { http.Client } fails { Error } {
+    let place: Map<solana.Pubkey, u64> = .new()
+    let wanted: Vec<solana.Pubkey> = []
+    // for each amount, where its mint is in `wanted`
+    let which: Vec<u64> = []
+    for a in amounts {
+        let at = place.get(a.0) ?? wanted.len()
+        if at == wanted.len() {
+            place.insert(a.0, at)
+            wanted.push(a.0)
+        }
+        which.push(at)
+    }
+    let rules: Vec<Option<solana.MintRules>> = []
+    let time: Option<i64> = .None
+    while rules.len() < wanted.len() {
+        for a in e.next_mints(wanted, rules.len(), true, mut time)? {
+            rules.push(match a {
+                .Some(x) if x.owner == solana.ids.TOKEN || x.owner == solana.ids.TOKEN_2022 => solana.Mint.rules(x.data)
+                _ => .None
+            })
+        }
+    }
+    let out: Vec<Result<solana.ShownAmount, solana.NotShown>> = []
+    for i in 0..amounts.len() { out.push(show(rules[which[i]], amounts[i].1, time)) }
+    out
+}
+
+/// What is shown for an amount, if the mint can be read and the time is known when it matters.
+priv fn show(rules: Option<solana.MintRules>, amount: u64, time: Option<i64>) -> Result<solana.ShownAmount, solana.NotShown> {
+    let .Some(r) = rules else { return .Err(.Unreadable) }
+    if time.is_none() && r.scaled.is_some() && !r.bears_interest { return .Err(.NoTime) }
+    try r.show(amount, time ?? 0)
+}
+
+priv fn with_shown(move held: Vec<Holding>, move shown: Vec<Result<solana.ShownAmount, solana.NotShown>>) -> Vec<ShownHolding> {
+    let out: Vec<ShownHolding> = []
+    let i: u64 = 0
+    for holding in move held {
+        out.push(ShownHolding { holding, shown: shown[i].clone() })
+        i += 1
+    }
+    out
+}
+
+/// As many of these mints as one request takes, starting at `from`. If the time is wanted, the first
+/// request also asks for the chain's clock.
+priv fn Endpoint.next_mints(e: Endpoint, wanted: [solana.Pubkey], from: u64, timed: bool, mut time: Option<i64>) -> Vec<Option<Account>> needs { http.Client } fails { Error } {
+    let clock = timed && from == 0
+    let most = if clock { MOST_ACCOUNTS - 1 } else { MOST_ACCOUNTS }
+    let asked: Vec<solana.Pubkey> = wanted[from..std.num.min(from + most, wanted.len())].to_vec()
+    if !clock { return e.exactly(asked)? }
+    asked.push(CLOCK)
+    let accounts = e.exactly(asked)?
+    time = read_time(accounts.pop() ?? .None)
+    accounts
+}
+
+/// Every token account of a wallet that is not empty, with 0 for the decimals.
+priv fn Endpoint.held_accounts(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> needs { http.Client } fails { Error } {
     let out: Vec<Holding> = []
     for extended in [false, true] {
         let program = token_program(extended)
@@ -40,7 +166,6 @@ pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> nee
             _ => ?
         }
     }
-    e.add_decimals(mut out)?
     out
 }
 
@@ -52,15 +177,21 @@ pub fn Endpoint.holdings(e: Endpoint, wallet: solana.Pubkey) -> Vec<Holding> nee
 /// it does not show that a wallet holds nothing else. `Endpoint.holdings` finds all of them. It fails
 /// if one of `mints` is not a token.
 pub fn Endpoint.holdings_of(e: Endpoint, wallet: solana.Pubkey, mints: [solana.Pubkey]) -> Vec<Holding> needs { http.Client } fails { Error } {
+    e.standard_accounts(wallet, mints, false, mut [])?
+}
+
+/// The answer of `holdings_of`. If `timed`, also what is shown for each, into `shown`.
+priv fn Endpoint.standard_accounts(e: Endpoint, wallet: solana.Pubkey, mints: [solana.Pubkey], timed: bool, mut shown: Vec<Result<solana.ShownAmount, solana.NotShown>>) -> Vec<Holding> needs { http.Client } fails { Error } {
     let seen: Set<solana.Pubkey> = .new()
     let wanted: Vec<solana.Pubkey> = []
     for m in mints { if seen.insert(m) { wanted.push(m) } }
     let out: Vec<Holding> = []
+    let time: Option<i64> = .None
     let from: u64 = 0
     while from < wanted.len() {
-        let some: [solana.Pubkey] = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
         // a token belongs to one of the two programs, and the account's address depends on which
-        let kinds = e.exactly(some)?
+        let kinds = e.next_mints(wanted, from, timed, mut time)?
+        let some: [solana.Pubkey] = wanted[from..from + kinds.len()]
         let known: Vec<(u8, bool)> = []
         let addresses: Vec<solana.Pubkey> = []
         for i in 0..some.len() {
@@ -79,6 +210,7 @@ pub fn Endpoint.holdings_of(e: Endpoint, wallet: solana.Pubkey, mints: [solana.P
             // the original program lets a wallet give such an account away
             if t.owner != wallet || t.amount == 0 || t.state is .Uninitialized { continue }
             out.push(Holding { mint: t.mint, amount: t.amount, decimals, account: addresses[i], token_2022: extended, frozen: t.state is .Frozen })
+            if timed { shown.push(show(if kinds[i] is .Some(m) { solana.Mint.rules(m.data) } else { .None }, t.amount, time)) }
         }
         from += some.len()
     }
@@ -109,7 +241,8 @@ priv fn read_holdings(body: [u8], wallet: solana.Pubkey, extended: bool, mut out
     }
 }
 
-priv fn Endpoint.add_decimals(e: Endpoint, mut holdings: Vec<Holding>) needs { http.Client } fails { Error } {
+/// Fills in the decimals. If `timed`, it also gives what is shown for each, and else nothing.
+priv fn Endpoint.add_decimals(e: Endpoint, mut holdings: Vec<Holding>, timed: bool) -> Vec<Result<solana.ShownAmount, solana.NotShown>> needs { http.Client } fails { Error } {
     // in order, so that equal ones are next to each other and each is asked for once
     let mints: Vec<solana.Pubkey> = []
     for h in holdings { mints.push(h.mint) }
@@ -119,20 +252,24 @@ priv fn Endpoint.add_decimals(e: Endpoint, mut holdings: Vec<Holding>) needs { h
         if wanted.is_empty() || wanted[wanted.len() - 1] != m { wanted.push(m) }
     }
     let found: Vec<(u8, bool)> = []
-    let from: u64 = 0
-    while from < wanted.len() {
-        let some: [solana.Pubkey] = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
-        let accounts = e.exactly(some)?
-        for i in 0..some.len() { found.push(read_decimals(some[i], accounts[i])?) }
-        from += some.len()
+    let rules: Vec<Option<solana.MintRules>> = []
+    let time: Option<i64> = .None
+    while found.len() < wanted.len() {
+        for a in e.next_mints(wanted, found.len(), timed, mut time)? {
+            found.push(read_decimals(wanted[found.len()], a)?)
+            if timed { rules.push(if a is .Some(m) { solana.Mint.rules(m.data) } else { .None }) }
+        }
     }
+    let shown: Vec<Result<solana.ShownAmount, solana.NotShown>> = []
     for h in mut holdings {
         let mint = h.mint
-        let at = std.slice.binary_search_by(wanted) { k => std.slice.cmp(k.bytes, mint.bytes) } catch { NotFound {} => continue }
+        let at = std.slice.binary_search_by(wanted) { k => std.slice.cmp(k.bytes, mint.bytes) } catch { NotFound {} => fail Error.BadReply("no answer about the mint $mint") }
         let (decimals, extended) = found[at]
         if extended != h.token_2022 { fail Error.BadReply("${h.mint} is not of the token program of its account") }
         h.decimals = decimals
+        if timed { shown.push(show(rules[at], h.amount, time)) }
     }
+    shown
 }
 
 /// A mint's decimals, and whether it is Token-2022's.

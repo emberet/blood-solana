@@ -24,13 +24,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     }
     let found = provide { solana.rpc.Host } {
         let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
-        try solana.rpc.Endpoint.new(url).holdings_of(keys[0], keys[1..])
+        try solana.rpc.Endpoint.new(url).shown_holdings_of(keys[0], keys[1..])
     }
     match found {
         .Ok(holdings) => {
             for h in holdings {
-                let note = if h.frozen { " (frozen)" } else { "" }
-                std.sys.Stdio.write_out("${examples.wallet.amount(h.amount, h.decimals)} of ${h.mint}$note\n") catch { std.sys.IoError { .. } => return 1 }
+                std.sys.Stdio.write_out(examples.wallet.line(h)) catch { std.sys.IoError { .. } => return 1 }
             }
             0
         }

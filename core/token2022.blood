@@ -90,8 +90,9 @@ pub struct MintExtensions {
     pub metadata: Option<TokenMetadata>
     /// The account that holds the metadata, if the mint names one. It can be the mint.
     pub metadata_address: Option<Pubkey>
-    /// Extensions it has that are not read here, by their Token-2022 numbers. They can matter: 26 lets
-    /// someone pause all transfers, for example.
+    /// Extensions it has that are not read here, by their Token-2022 numbers. They can matter.
+    /// `Mint.rules` reads 3, 25 and 26, which are in this list too: who can close the mint, the factor for
+    /// shown amounts, and who can pause all transfers.
     pub unknown: Vec<u16>
 }
 
@@ -235,4 +236,192 @@ priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
         .Ok(text) => .Some(text)
         .Err(_) => .None
     }
+}
+
+// ---- what a mint asks apps to show, and what can be done to all of its tokens ----
+
+/// A factor for the amounts that apps show. Tokens of shares use it for splits and dividends, so that no
+/// token has to move. What a wallet holds, trades and pays in stays the raw amount.
+///
+/// There are two factors, because a change is announced before it counts. When it changes again the
+/// mint forgets the oldest, so it can't tell what was shown long ago.
+@derive(Eq)
+pub struct ScaledAmount {
+    /// Who can change the factor.
+    pub authority: Option<Pubkey>
+    /// Counts before `newer_from`. Until the first change both factors are the same.
+    pub older: f64
+    pub newer: f64
+    /// The Unix time, in seconds, from which `newer` counts. 0 if it always has.
+    pub newer_from: i64
+}
+
+/// The factor at a Unix time, as the mint has it. It can be a useless number: `MintRules.show` checks.
+pub fn ScaledAmount.at(s: ScaledAmount, unix_time: i64) -> f64 { if unix_time >= s.newer_from { s.newer } else { s.older } }
+
+/// A mint whose tokens someone can stop from being moved, made and burned.
+@derive(Eq)
+pub struct Pausing {
+    /// Who can stop and start them. If `.None`, it stays as it is.
+    pub authority: Option<Pubkey>
+    pub paused: bool
+}
+
+/// What a mint asks apps to show and lets someone do, beside what is in `MintExtensions`.
+@derive(Eq)
+pub struct MintRules {
+    pub decimals: u8
+    /// Who can close the mint, once there are no tokens left.
+    pub close_authority: Option<Pubkey>
+    /// `.None` if nobody can pause it.
+    pub pausing: Option<Pausing>
+    /// `.None` if amounts are shown as they are.
+    pub scaled: Option<ScaledAmount>
+    /// Whether it asks apps to add interest to the amounts they show. That is not worked out here, so
+    /// `MintRules.show` refuses.
+    pub bears_interest: bool
+}
+
+/// Reads them from a mint's data. A plain mint has none. `.None` if it is not a mint or the extensions
+/// do not add up. `Mint.extensions` reads the others, and still lists these in `unknown`.
+///
+/// Layouts and arithmetic: `scaled_ui_amount`, `pausable` and `mint_close_authority` in
+/// https://github.com/solana-program/token-2022/tree/42022bea7a016928066cddf939b535aca6c33dc2/interface/src/extension
+pub fn Mint.rules(data: [u8]) -> Option<MintRules> {
+    // also checks that all of them add up
+    let _ = Mint.extensions(data)?
+    let out = MintRules { decimals: Mint.parse(data)?.decimals, close_authority: .None, pausing: .None, scaled: .None, bears_interest: false }
+    for x in extension_list(data)? {
+        let r = std.bytes.Reader.new(data[x.start..x.end])
+        match x.kind {
+            3 => out.close_authority = set_key(mut r)?
+            10 => {
+                out.bears_interest = true
+                continue
+            }
+            25 => {
+                let authority = set_key(mut r)?
+                let older = std.f64.from_bits(r.u64_le()?)
+                let newer_from = r.i64_le()?
+                out.scaled = .Some(ScaledAmount { authority, older, newer: std.f64.from_bits(r.u64_le()?), newer_from })
+            }
+            26 => out.pausing = .Some(Pausing { authority: set_key(mut r)?, paused: r.u8()? != 0 })
+            _ => continue
+        }
+        if !r.is_empty() { return .None }
+    }
+    .Some(out)
+}
+
+/// An amount as wallets and explorers show it.
+@derive(Eq)
+pub struct ShownAmount {
+    /// In whole tokens, without needless zeros, such as `2.6464216`. The same text as `uiAmountString` of
+    /// `getTokenAccountBalance`. It is for people: it is rounded, so do not calculate with it.
+    pub text: str
+    /// What the raw amount was multiplied by. `.None` if the token has no factor.
+    pub factor: Option<f64>
+    /// The Unix time from which the factor counts. `.None` if it always has, if there is no factor, or
+    /// if it is an older one, because the mint does not say when that began.
+    pub since: Option<i64>
+    /// The Unix time at which another factor takes over, if the mint names one.
+    pub until: Option<i64>
+}
+
+/// Why there is no amount to show. The raw amount is right all the same.
+@derive(Eq)
+pub enum NotShown {
+    /// The token asks apps to add interest, which this library does not work out.
+    BearsInterest
+    /// The mint's factor is zero, negative, infinite or not a number, or makes this amount too large.
+    /// Token-2022 refuses to set such a factor.
+    BadFactor { factor: f64 }
+    /// The token has a factor, but the server did not give the time that decides which one counts.
+    NoTime
+    /// The mint is missing, is not a token program's, or cannot be read.
+    Unreadable
+}
+
+impl std.Show for NotShown {
+    fn show(x: NotShown, mut s: str) {
+        match x {
+            .BearsInterest => s.push("the token asks apps to add interest, which is not worked out here")
+            .BadFactor(f) => s.push("the token's factor for shown amounts, $f, cannot be used")
+            .NoTime => s.push("the token has a factor for shown amounts, and the time that decides it is not known")
+            .Unreadable => s.push("the token's mint cannot be read")
+        }
+    }
+}
+
+/// What apps show for a raw amount at a Unix time in seconds, worked out as Token-2022 does it.
+///
+/// The time decides which factor counts, so take the chain's own: `solana.rpc.Endpoint.chain_time`, or a
+/// transaction's block time to see it as it was then. `ScaledAmount` says how far back that is right.
+/// It fails only with `BearsInterest` and `BadFactor`.
+pub fn MintRules.show(m: MintRules, amount: u64, unix_time: i64) -> ShownAmount fails { NotShown } {
+    if m.bears_interest { fail NotShown.BearsInterest }
+    let .Some(s) = m.scaled else { return ShownAmount { text: with_point("$amount", m.decimals), factor: .None, since: .None, until: .None } }
+    let factor = s.at(unix_time)
+    // NaN is not above 0 either
+    if !(factor > 0.0) { fail NotShown.BadFactor { factor } }
+    // these steps, in this order: another order gives other last digits
+    let scaled = amount.to_f64() * factor
+    if !std.f64.is_finite(scaled) { fail NotShown.BadFactor { factor } }
+    let shown = std.f64.trunc(scaled) / ten_to(m.decimals)
+    let is_newer = unix_time >= s.newer_from
+    ShownAmount {
+        text: with_point(rounded_units(shown, m.decimals), m.decimals)
+        factor: .Some(factor)
+        since: if is_newer && s.newer_from > 0 { .Some(s.newer_from) } else { .None }
+        until: if is_newer { .None } else { .Some(s.newer_from) }
+    }
+}
+
+/// 10 to a power, multiplied in the same order as Rust's `num_traits::pow`, because above 22 each step rounds.
+priv fn ten_to(power: u8) -> f64 {
+    let (base, left) = (10.0f64, power)
+    if left == 0 { return 1.0 }
+    while left % 2 == 0 {
+        base = base * base
+        left = left / 2
+    }
+    let all = base
+    while left > 1 {
+        left = left / 2
+        base = base * base
+        if left % 2 == 1 { all = all * base }
+    }
+    all
+}
+
+/// The exact value of `x` times 10 to `decimals`, rounded to a whole number, and to the even one from
+/// halfway. This is how Rust's `format!("{x:.decimals$}")` rounds. `x` is finite and not negative.
+priv fn rounded_units(x: f64, decimals: u8) -> str {
+    let bits = std.f64.to_bits(x)
+    let (exponent, fraction) = (bits >> 52, bits & 0xf_ffff_ffff_ffff)
+    // the value is `whole` times 2 to `exponent - 1075`, and the smallest numbers have no hidden bit
+    let whole = if exponent == 0 { fraction } else { fraction | 0x10_0000_0000_0000 }
+    let from = if exponent == 0 { 1 } else { exponent }
+    let n = std.bigint.BigInt.from_u64(whole).mul(std.bigint.BigInt.from_u64(10).pow(decimals.to_u32()))
+    if from >= 1_075 { return n.shl(from - 1_075).to_str() }
+    let down = 1_075 - from
+    let units = n.shr(down)
+    let twice = n.sub(units.shl(down)).shl(1)
+    let one = std.bigint.BigInt.one()
+    let over = twice.cmp(one.shl(down))
+    if over is .Greater || (over is .Equal && units.to_str_radix(2).ends_with("1")) { units.add(one).to_str() } else { units.to_str() }
+}
+
+/// Puts the point in, and leaves out zeros at the end.
+priv fn with_point(units: str, decimals: u8) -> str {
+    let after = decimals.to_u64()
+    if after == 0 { return units.clone() }
+    let all = ""
+    for _ in units.len()..after + 1 { all.push("0") }
+    all.push(units)
+    let point = all.len() - after
+    let digits = std.bytes.of_str(all)
+    let end = all.len()
+    while end > point && digits[end - 1] == 48 { end -= 1 }
+    if end == point { "${all[..point]}" } else { "${all[..point]}.${all[point..end]}" }
 }

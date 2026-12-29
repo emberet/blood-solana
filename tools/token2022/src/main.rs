@@ -1,8 +1,10 @@
 //! What Token-2022's own code reads in mints and token accounts, for the tests of this library.
 //!
 //!     cargo run --release -- describe < BASE64_LINES   # one line for each, in the tests' own form
+//!     cargo run --release -- rules < BASE64_LINES      # the same for what Mint.rules reads
 //!     cargo run --release -- make 60                   # made-up ones, with every extension
 //!     cargo run --release -- fees                      # rate, maximum, amount, fee and what arrives
+//!     cargo run --release -- shown 1500                # factors, time, amount, decimals and what is shown
 use base64::{Engine, engine::general_purpose::STANDARD};
 use solana_address::Address;
 use solana_nullable::MaybeNull;
@@ -10,9 +12,9 @@ use solana_program_option::COption;
 use spl_token_2022_interface::extension::{
     BaseStateWithExtensions, BaseStateWithExtensionsMut, ExtensionType, StateWithExtensions, StateWithExtensionsMut,
     default_account_state::DefaultAccountState, immutable_owner::ImmutableOwner, metadata_pointer::MetadataPointer,
-    mint_close_authority::MintCloseAuthority, non_transferable::{NonTransferable, NonTransferableAccount},
+    interest_bearing_mint::InterestBearingConfig, mint_close_authority::MintCloseAuthority, non_transferable::{NonTransferable, NonTransferableAccount},
     pausable::PausableConfig, permanent_delegate::PermanentDelegate, transfer_fee::{TransferFee, TransferFeeAmount, TransferFeeConfig},
-    transfer_hook::{TransferHook, TransferHookAccount},
+    scaled_ui_amount::ScaledUiAmountConfig, transfer_hook::{TransferHook, TransferHookAccount},
 };
 use spl_token_2022_interface::state::{Account, AccountState, Mint};
 use spl_token_metadata_interface::state::TokenMetadata;
@@ -48,6 +50,17 @@ fn describe(data: &[u8]) -> Option<String> {
     Some(format!("account;withheld={withheld};fixed={};other={other}", a.get_extension::<NonTransferableAccount>().is_ok()))
 }
 
+/// The part of a mint that `Mint.rules` reads. Factors are given as their 64 bits.
+fn rules(data: &[u8]) -> Option<String> {
+    let m = StateWithExtensions::<Mint>::unpack(data).ok()?;
+    let close = m.get_extension::<MintCloseAuthority>().map_or("-".into(), |c| key(&c.close_authority));
+    let pausing = m.get_extension::<PausableConfig>().map_or("none".into(), |p| format!("{},{}", key(&p.authority), bool::from(p.paused)));
+    let scaled = m.get_extension::<ScaledUiAmountConfig>().map_or("none".into(), |s| {
+        format!("{},{},{},{}", key(&s.authority), f64::from(s.multiplier).to_bits(), f64::from(s.new_multiplier).to_bits(), i64::from(s.new_multiplier_effective_timestamp))
+    });
+    Some(format!("decimals={};close={close};pausing={pausing};scaled={scaled};interest={}", m.base.decimals, m.get_extension::<InterestBearingConfig>().is_ok()))
+}
+
 /// The same made-up numbers every time.
 struct Dice(u64);
 impl Dice {
@@ -61,7 +74,7 @@ impl Dice {
 
 fn make_mint(d: &mut Dice) -> Vec<u8> {
     use ExtensionType as T;
-    let all = [T::TransferFeeConfig, T::MintCloseAuthority, T::DefaultAccountState, T::NonTransferable, T::PermanentDelegate, T::TransferHook, T::MetadataPointer, T::Pausable];
+    let all = [T::TransferFeeConfig, T::MintCloseAuthority, T::DefaultAccountState, T::NonTransferable, T::PermanentDelegate, T::TransferHook, T::MetadataPointer, T::Pausable, T::ScaledUiAmount, T::InterestBearingConfig];
     let chosen: Vec<T> = all.into_iter().filter(|_| d.yes()).collect();
     let meta = d.yes().then(|| TokenMetadata { update_authority: d.maybe(), mint: d.address(), name: d.text(12), symbol: d.text(5), uri: d.text(60), additional_metadata: (0..d.next() % 4).map(|_| (d.text(8), d.text(20))).collect() });
     let mut size = ExtensionType::try_calculate_account_len::<Mint>(&chosen).unwrap();
@@ -81,7 +94,9 @@ fn make_mint(d: &mut Dice) -> Vec<u8> {
             T::PermanentDelegate => s.init_extension::<PermanentDelegate>(true).unwrap().delegate = d.maybe(),
             T::TransferHook => { let e = s.init_extension::<TransferHook>(true).unwrap(); e.authority = d.maybe(); e.program_id = d.maybe(); }
             T::MetadataPointer => { let e = s.init_extension::<MetadataPointer>(true).unwrap(); e.authority = d.maybe(); e.metadata_address = d.maybe(); }
-            _ => { s.init_extension::<PausableConfig>(true).unwrap(); }
+            T::ScaledUiAmount => { let e = s.init_extension::<ScaledUiAmountConfig>(true).unwrap(); e.authority = d.maybe(); e.multiplier = f64::from_bits(d.next()).into(); e.new_multiplier = f64::from_bits(d.next()).into(); e.new_multiplier_effective_timestamp = (d.next() as i64).into(); }
+            T::InterestBearingConfig => { s.init_extension::<InterestBearingConfig>(true).unwrap(); }
+            _ => { let e = s.init_extension::<PausableConfig>(true).unwrap(); e.authority = d.maybe(); e.paused = d.yes().into(); }
         }
     }
     if let Some(m) = &meta { s.init_variable_len_extension(m, false).unwrap(); }
@@ -110,6 +125,27 @@ fn make_account(d: &mut Dice) -> Vec<u8> {
     data
 }
 
+/// Older factor, newer factor, when it starts, the time, the raw amount and the decimals.
+fn shown_cases(d: &mut Dice, random: u32) -> Vec<(f64, f64, i64, i64, u64, u8)> {
+    let edges = [0.0, -0.0, 1.0, 10.0, 0.1, 0.99, 1.0038023030588032, 1.0 / 3.0, -1.0, -1e-300, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        f64::MAX, f64::MIN_POSITIVE, 5e-324, f64::MIN_POSITIVE / 3.0, 1e-20, 1e19, 1e270, 1e289, 9.745314011399998e288, 1.0 + f64::EPSILON];
+    let mut out = vec![];
+    for f in edges { for a in [0, 1, 5, 101, 26_464_216, 1 << 53, (1 << 53) + 1, u64::MAX - 1, u64::MAX] { for p in [0, 2, 6, 8, 9, 18, 30, 255] { out.push((2.0, f, 0, 0, a, p)); } } }
+    // which factor counts
+    for (from, time) in [(0, -1), (0, 0), (1_763_337_300, 1_763_337_299), (1_763_337_300, 1_763_337_300), (i64::MIN, i64::MIN), (i64::MAX, i64::MAX), (i64::MAX, i64::MAX - 1), (-5, -6), (-5, -5)] {
+        out.push((1.0, 10.0, from, time, 26_464_216, 8));
+    }
+    for i in 0..random {
+        // like real ones, of any size, and any 64 bits at all
+        let mut factor = || match i % 3 { 0 => 1.0 + (d.next() % 1_000_000) as f64 / 1e7, 1 => (d.next() % 1_000_000) as f64 * 10f64.powi((d.next() % 60) as i32 - 40), _ => f64::from_bits(d.next()) };
+        let (older, newer) = (factor(), factor());
+        let shift = d.next() % 64;
+        let decimals = if i % 5 == 0 { d.next() % 256 } else { d.next() % 13 } as u8;
+        out.push((older, newer, (d.next() % 3) as i64, 1, d.next() >> shift, decimals));
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut d = Dice(2022);
@@ -128,6 +164,11 @@ fn main() {
                 println!("{r}\t{m}\t{a}\t{}\t{}", f.calculate_fee(a).unwrap(), f.calculate_post_fee_amount(a).unwrap());
             }
         }
-        _ => eprintln!("usage: token2022 describe | make COUNT | fees"),
+        Some("rules") => for line in std::io::stdin().lock().lines() { println!("{}", rules(&STANDARD.decode(line.unwrap()).unwrap()).unwrap_or("refused".into())); },
+        Some("shown") => for (older, newer, from, time, amount, decimals) in shown_cases(&mut d, args[2].parse().unwrap()) {
+            let c = ScaledUiAmountConfig { multiplier: older.into(), new_multiplier: newer.into(), new_multiplier_effective_timestamp: from.into(), ..Default::default() };
+            println!("{}\t{}\t{from}\t{time}\t{amount}\t{decimals}\t{}", older.to_bits(), newer.to_bits(), c.amount_to_ui_amount(amount, decimals, time).unwrap());
+        },
+        _ => eprintln!("usage: token2022 describe | rules | make COUNT | fees | shown COUNT"),
     }
 }

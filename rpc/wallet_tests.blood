@@ -218,3 +218,192 @@ test "wallet: damaged replies never crash it" (seed: u64) {
         }
     }
 }
+
+/// Rows of `testdata/shown_real.tsv` that start with this word. `tools/shown_vectors.py` makes them: real
+/// mints, the chain's clock, and what the server's `getTokenAccountBalance` said of real accounts.
+priv fn real_rows(kind: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<str>> = []
+    let all = wallet_data("shown_real.tsv")?
+    for line in std.text.split_views(all, "\n") {
+        let row = cells(line)
+        if row[0] == kind { out.push(row) }
+    }
+    out
+}
+
+/// An account with this data, as base64.
+priv fn holding_data(data: str, program: solana.Pubkey) -> str { "{\"lamports\":1,\"data\":[\"$data\",\"base64\"],\"owner\":\"$program\",\"executable\":false}" }
+
+/// The program that a real mint belongs to: the original one has only plain mints, of 82 bytes.
+priv fn program_of(data: str) -> solana.Pubkey { token_program(data.len() > 112) }
+
+/// The chain's clock at this time.
+priv fn clock_at(time: i64) -> str {
+    let data: Vec<u8> = []
+    for _ in 0..32 { data.push(7) }
+    data.push_u64_le(time.to_u64())
+    holding_data(std.enc.base64_str(data, .Standard), SYSVAR)
+}
+
+/// A mint with 8 decimals and a factor: 1 before this time and 10 from it on.
+priv fn split_mint(newer_from: i64) -> str {
+    let data: Vec<u8> = []
+    for _ in 0..166 { data.push(0) }
+    data[44] = 8
+    data[45] = 1
+    data[165] = 1
+    data.push_u16_le(25)
+    data.push_u16_le(56)
+    for _ in 0..32 { data.push(0) }
+    data.push_u64_le(std.f64.to_bits(1.0))
+    data.push_u64_le(newer_from.to_u64())
+    data.push_u64_le(std.f64.to_bits(10.0))
+    holding_data(std.enc.base64_str(data, .Standard), solana.ids.TOKEN_2022)
+}
+
+test "shown amounts: real accounts read as the server's getTokenAccountBalance shows them" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let programs: Map<str, solana.Pubkey> = .new()
+        let mints: Map<str, str> = .new()
+        for m in real_rows("mint")? {
+            programs.insert(m[1].clone(), program_of(m[2]))
+            mints.insert(m[1].clone(), holding_data(m[2], program_of(m[2])))
+        }
+        let clock = holding_data(real_rows("clock")?[0][1], SYSVAR)
+        let rows = real_rows("balance")?
+        // as if one wallet held them all
+        let (old, new, amounts): (Vec<str>, Vec<str>, Vec<(solana.Pubkey, u64)>) = ([], [], [])
+        for r in rows {
+            let (mint, amount, program) = (solana.Pubkey.parse(r[2])?, std.num.parse_u64(r[3])?, programs.get(r[2])?)
+            let text = listed(mint, me, amount, 1, program)
+            if program == solana.ids.TOKEN { old.push(text) } else { new.push(text) }
+            amounts.push((mint, amount))
+        }
+        // `holdings` asks for mints in the order of their bytes, and `shown_amounts` in the order given
+        let sorted: Vec<solana.Pubkey> = []
+        let given: Vec<solana.Pubkey> = []
+        for a in amounts { if !given.contains(a.0) { given.push(a.0); sorted.push(a.0) } }
+        sorted.sort_by { (a: solana.Pubkey, b: solana.Pubkey) -> Ordering => std.slice.cmp(a.bytes, b.bytes) }
+        let replies: Vec<str> = []
+        for order in [sorted, given] {
+            let texts: Vec<str> = []
+            for k in order { texts.push(mints.get("$k")?) }
+            texts.push(clock.clone())
+            replies.push(listing(std.text.join(texts, ",")))
+        }
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            Turns.add(listing(std.text.join(old, ",")))
+            Turns.add(listing(std.text.join(new, ",")))
+            Turns.add(replies[0])
+            Turns.add(replies[1])
+            let held = Endpoint.new(MAINNET).shown_holdings(me)?
+            assert held.len() == rows.len() && rows.len() > 25
+            let scaled: u64 = 0
+            for r in rows {
+                let found = held.find_index { h => "${h.holding.mint}" == r[2] && "${h.holding.amount}" == r[3] }
+                let .Some(at) = found else { fail NotFound {} }
+                let .Ok(s) = held[at].shown else { fail NotFound {} }
+                std.test.assert_eq("account ${r[1]}", s.text, r[4])
+                if s.factor is .Some(f) && f != 1.0 { scaled += 1 }
+            }
+            assert scaled > 12
+            // no request more than `holdings`
+            assert all_asked().len() == 3
+            let shown = Endpoint.new(MAINNET).shown_amounts(amounts)?
+            assert shown.len() == rows.len() && all_asked().len() == 4
+            for i in 0..rows.len() {
+                let .Ok(s) = shown[i] else { fail NotFound {} }
+                assert s.text == rows[i][4]
+            }
+        }
+    }
+}
+
+/// What is shown for 26,464,216 units of a token with this mint, beside this clock.
+priv fn shown_beside(mint: str, clock: str) -> Result<solana.ShownAmount, solana.NotShown> fails { solana.base58.Error, Error, NotFound } {
+    let me = solana.Pubkey.parse(WALLET)?
+    let token = solana.Pubkey.parse("XsEH7wWfJJu2ZT3UCFeVfALnVA6CP5ur7Ee11KmzVpL")?
+    provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+        Turns.add(listing(""))
+        Turns.add(listing(listed(token, me, 26_464_216, 1, solana.ids.TOKEN_2022)))
+        Turns.add(listing("$mint,$clock"))
+        let held = Endpoint.new(MAINNET).shown_holdings(me)?
+        // the raw amount and the decimals are there whatever is shown
+        if held.len() != 1 || held[0].holding.amount != 26_464_216 || held[0].holding.decimals != 8 { fail NotFound {} }
+        assert all_asked()[2].contains("[\"$token\",\"SysvarC1ock11111111111111111111111111111111\"]")
+        held[0].shown.clone()
+    }
+}
+
+test "shown amounts: the chain's clock decides, and without it nothing is guessed" {
+    provide { std.sys.Host } {
+        assert shown_beside(split_mint(1_763_337_300), clock_at(1_763_337_300))? is .Ok(s) && s.text == "2.6464216"
+        assert shown_beside(split_mint(1_763_337_300), clock_at(1_763_337_299))? is .Ok(s) && s.text == "0.26464216"
+        // no clock, another program's account, or one of another size
+        for clock in ["null".clone(), holding_data("", SYSVAR), split_mint(0)] {
+            assert shown_beside(split_mint(1_763_337_300), clock)? is .Err(.NoTime)
+        }
+        // a token without a factor needs no clock
+        assert shown_beside(mint_account(8, solana.ids.TOKEN_2022), "null")? is .Ok(s) && s.text == "0.26464216" && s.factor.is_none()
+    }
+}
+
+test "shown amounts: a mint whose extensions are damaged still gives the raw amount" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = []
+        for _ in 0..166 { data.push(0) }
+        data[44] = 8
+        data[45] = 1
+        data[165] = 1
+        data.push_bytes([25, 0, 3, 0, 1, 2, 3])
+        let bad = holding_data(std.enc.base64_str(data, .Standard), solana.ids.TOKEN_2022)
+        assert shown_beside(bad, clock_at(5))? is .Err(.Unreadable)
+    }
+}
+
+test "shown amounts: 99 mints and the clock fill a request, and the next has no clock" {
+    provide { std.sys.Host } {
+        let wanted: Vec<(solana.Pubkey, u64)> = []
+        for i in 0..130 { wanted.push((solana.Pubkey { bytes: std.crypto.sha256([i.to_u8()]) }, i)) }
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            let many: Vec<str> = []
+            for _ in 0..99 { many.push(split_mint(50)) }
+            Turns.add(listing("${std.text.join(many, ",")},${clock_at(50)}"))
+            // the time of the first request counts for the rest. One mint is gone, and one is no token
+            many.truncate(29)
+            Turns.add(listing("${std.text.join(many, ",")},null,${holding_data("", solana.ids.SYSTEM)}"))
+            let shown = Endpoint.new(MAINNET).shown_amounts(wanted)?
+            let asked = all_asked()
+            assert asked.len() == 2 && asked[0].contains("SysvarC1ock") && !asked[1].contains("SysvarC1ock")
+            assert shown.len() == 130 && shown[127] is .Ok(s) && s.text == "0.0000127" && shown[98] is .Ok(t) && t.text == "0.0000098"
+            assert shown[128] is .Err(.Unreadable) && shown[129] is .Err(.Unreadable)
+        }
+    }
+}
+
+test "shown amounts: known tokens at their standard addresses" {
+    provide { std.sys.Host } {
+        let me = solana.Pubkey.parse(WALLET)?
+        let (old, new) = (solana.ids.USDC, solana.ids.PUMP_FUN)
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            Turns.add(listing("${mint_account(6, solana.ids.TOKEN)},${split_mint(50)},${clock_at(60)}"))
+            Turns.add(listing("null,${bare(listed(new, me, 7, 1, solana.ids.TOKEN_2022))}"))
+            let got = Endpoint.new(MAINNET).shown_holdings_of(me, [old, new])?
+            assert got.len() == 1 && got[0].holding.mint == new && got[0].holding.amount == 7
+            assert got[0].shown == .Ok(solana.ShownAmount { text: "0.0000007", factor: .Some(10.0), since: .Some(50), until: .None })
+            assert all_asked().len() == 2
+        }
+    }
+}
+
+test "rpc: the chain's time" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":1},\"value\":${clock_at(1_798_579_493)}},\"id\":1}")
+        assert Endpoint.new(MAINNET).chain_time()? == 1_798_579_493
+    }
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"context":{"slot":1},"value":null},"id":1}"#)
+        assert (try Endpoint.new(MAINNET).chain_time()) is .Err(.BadReply(_))
+    }
+}

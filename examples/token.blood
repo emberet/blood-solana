@@ -1,6 +1,8 @@
 /// Looks up a token and its newest transactions on mainnet.
 ///
 ///     blood run examples.token.main -- EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+///
+/// To use a provider, put its address in SOLANA_RPC_URL. It is not printed, because it can hold a key.
 namespace examples.token
 
 priv fn authority(a: Option<solana.Pubkey>) -> str {
@@ -10,8 +12,24 @@ priv fn authority(a: Option<solana.Pubkey>) -> str {
     }
 }
 
-priv fn report(address: solana.Pubkey) -> str needs { http.Client } fails { solana.rpc.Error } {
-    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+/// What a Token-2022 mint lets someone do, and the factor for shown amounts.
+priv fn rules_text(r: solana.MintRules) -> str {
+    let out = ""
+    if r.close_authority.is_some() { out.push("can close ${authority(r.close_authority)}\n") }
+    if r.pausing is .Some(p) { out.push("can pause ${authority(p.authority)}${if p.paused { ", and it is paused now" } else { "" }}\n") }
+    if r.scaled is .Some(s) { out.push("factor    ${s.older} before Unix time ${s.newer_from}, ${s.newer} from then on\n") }
+    if r.bears_interest { out.push("interest  apps are asked to add it to the amounts they show\n") }
+    out
+}
+
+test "token: what can be done to a token is told" {
+    let one = solana.ids.USDC
+    let r = solana.MintRules { decimals: 8, close_authority: .None, pausing: .Some(solana.Pausing { authority: .Some(one), paused: true }), scaled: .Some(solana.ScaledAmount { authority: .None, older: 1.0, newer: 10.0, newer_from: 1_763_337_300 }), bears_interest: false }
+    assert rules_text(r) == "can pause $one, and it is paused now\nfactor    1.0 before Unix time 1763337300, 10.0 from then on\n"
+}
+
+priv fn report(url: str, address: solana.Pubkey) -> str needs { http.Client } fails { solana.rpc.Error } {
+    let server = solana.rpc.Endpoint.new(url)
     let .Some(account) = server.account(address)? else { return "no such account\n" }
     let by_token_program = account.owner == solana.ids.TOKEN || account.owner == solana.ids.TOKEN_2022
     let .Some(mint) = solana.Mint.parse(account.data) else { return "not a token mint\n" }
@@ -20,6 +38,7 @@ priv fn report(address: solana.Pubkey) -> str needs { http.Client } fails { sola
     out.push("supply    ${mint.supply} units, ${mint.decimals} decimals\n")
     out.push("can mint  ${authority(mint.mint_authority)}\n")
     out.push("can freeze ${authority(mint.freeze_authority)}\n")
+    if solana.Mint.rules(account.data) is .Some(r) { out.push(rules_text(r)) } else { out.push("its extensions cannot be read\n") }
     for s in server.signatures_for(address, 3)? {
         let state = if s.failed { "failed" } else { "ok" }
         out.push("slot ${s.slot} $state ${s.signature}\n")
@@ -39,7 +58,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
             return 2
         }
     }
-    let text = try { provide { solana.rpc.Host } { report(address)? } }
+    let text = try {
+        provide { solana.rpc.Host } { report(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET, address)? }
+    }
     match text {
         .Ok(t) => {
             std.sys.Stdio.write_out(t)?

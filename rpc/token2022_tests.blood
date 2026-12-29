@@ -34,6 +34,14 @@ priv fn describe_extensions(data: [u8]) -> str {
     "refused"
 }
 
+/// The line `tools/token2022 rules` prints.
+priv fn describe_rules(data: [u8]) -> str {
+    let .Some(m) = solana.Mint.rules(data) else { return "refused" }
+    let pausing = if m.pausing is .Some(p) { "${key_text(p.authority)},${p.paused}" } else { "none" }
+    let scaled = if m.scaled is .Some(s) { "${key_text(s.authority)},${std.f64.to_bits(s.older)},${std.f64.to_bits(s.newer)},${s.newer_from}" } else { "none" }
+    "decimals=${m.decimals};close=${key_text(m.close_authority)};pausing=$pausing;scaled=$scaled;interest=${m.bears_interest}"
+}
+
 test "token-2022: real and made-up mints and accounts read the same as Token-2022's own code" {
     provide { std.sys.Host } {
         let count: u64 = 0
@@ -42,11 +50,20 @@ test "token-2022: real and made-up mints and accounts read the same as Token-202
             if line.is_empty() { continue }
             let tab = line.find("\t") ?? return
             let data = std.enc.base64_decode_vec(std.bytes.of_str(line[..tab]), .Standard)?
-            std.test.assert_eq("mint or account ${count + 1}", describe_extensions(data), line[tab + 1..])
+            let parts = cells(line[tab + 1..])
+            std.test.assert_eq("mint or account ${count + 1}", describe_extensions(data), parts[0])
+            std.test.assert_eq("rules of mint ${count + 1}", describe_rules(data), parts[1])
             count += 1
         }
         assert count > 100
     }
+}
+
+/// What has tabs between.
+priv fn cells(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split_views(line, "\t") { out.push(part.to_owned()) }
+    out
 }
 
 /// Whole numbers with tabs between.
@@ -69,6 +86,31 @@ test "token-2022: fees come to the same as Token-2022's own code" {
             count += 1
         }
         assert count > 500
+    }
+}
+
+test "token-2022: shown amounts are the same as Token-2022's own code gives" {
+    provide { std.sys.Host } {
+        let (count, refused): (u64, u64) = (0, 0)
+        let all = wallet_data("token2022_shown.tsv")?
+        for line in std.text.split_views(all, "\n") {
+            if line.is_empty() { continue }
+            let p = cells(line)
+            let s = solana.ScaledAmount { authority: .None, older: std.f64.from_bits(std.num.parse_u64(p[0])?), newer: std.f64.from_bits(std.num.parse_u64(p[1])?), newer_from: std.num.parse_i64(p[2])? }
+            let time = std.num.parse_i64(p[3])?
+            let factor = s.at(time)
+            let m = solana.MintRules { decimals: std.num.parse_u64(p[5])?.to_u8(), close_authority: .None, pausing: .None, scaled: .Some(s), bears_interest: false }
+            match try m.show(std.num.parse_u64(p[4])?, time) {
+                .Ok(got) => std.test.assert_eq("line ${count + 1}", got.text, p[6])
+                .Err(_) => {
+                    // only where the official text is no amount: negative, zero by the factor, inf or NaN
+                    assert p[6].starts_with("-") || p[6] == "inf" || p[6] == "NaN" || (p[6] == "0" && factor == 0.0)
+                    refused += 1
+                }
+            }
+            count += 1
+        }
+        assert count > 3_000 && refused > 300 && refused < count / 2
     }
 }
 
