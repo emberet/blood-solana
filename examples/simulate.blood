@@ -1,4 +1,5 @@
-/// Tries a transfer of SOL without signing or sending it, and says what to pay for it.
+/// Tries a transfer of SOL without signing or sending it, and says what to pay for it. For another server
+/// than Solana's public one, put its address in SOLANA_RPC_URL.
 ///
 ///     blood run examples.simulate.main -- FROM TO LAMPORTS
 namespace examples.simulate
@@ -27,7 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln("that is not two addresses and a whole number")
         return 2
     }
-    let text = try { provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(solana.rpc.MAINNET), from, to, lamports)? } } catch {
+    let text = try { provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET), from, to, lamports)? } } catch {
         solana.rpc.Error.Http { error } => "${solana.rpc.Error.Http { error }}"
         solana.rpc.Error.Refused { message, .. } => message
         solana.rpc.Error.BadReply { detail } => detail

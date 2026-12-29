@@ -4,7 +4,7 @@
 ///
 /// One line for each: what it is, the slot, the mint, the creator, the pool, the transaction, and for a
 /// new coin the symbol. STREAM_URL is for a server that takes streams at another address, such as
-/// `ws://127.0.0.1:8900`.
+/// `ws://127.0.0.1:8900`. For another server for everything, put its address in SOLANA_RPC_URL.
 namespace examples.coins
 
 /// Text that a stranger chose, without characters that can steer a terminal, and not too long.
@@ -34,8 +34,8 @@ priv fn line(x: solana.rpc.CoinNews) -> str {
     }
 }
 
-priv fn watch(seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, solana.rpc.Error, std.sys.IoError } {
-    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+priv fn watch(seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio, std.sys.Env } fails { solana.rpc.StreamError, solana.rpc.HealingError, solana.rpc.Error, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
     let local = if stream_url is .Some(u) { u.starts_with("ws://") } else { false }
     let options = solana.rpc.CoinFeedOptions { stream: solana.rpc.StreamOptions { local } }
     let f = if stream_url is .Some(u) { solana.rpc.CoinFeed.open_apart(server, solana.rpc.Endpoint.new(u), options)? } else { solana.rpc.CoinFeed.open(server, options)? }

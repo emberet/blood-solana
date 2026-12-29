@@ -1,3 +1,5 @@
+/// Solana over JSON-RPC and WebSocket: balances, holdings, trades, a wallet's whole history, simulation, and
+/// live streams that mend themselves. It only reads.
 Package {
     name: "solana.rpc"
     version: "0.5.0"

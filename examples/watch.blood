@@ -2,7 +2,8 @@
 ///
 ///     blood run examples.watch.main -- 20 10
 ///
-/// stops after 20 trades or 10 seconds, whichever is first.
+/// stops after 20 trades or 10 seconds, whichever is first. For another server than Solana's public
+/// one, put its address in SOLANA_RPC_URL.
 namespace examples.watch
 
 /// `units` of something with this many decimals, such as `1.500000000` for 1,500,000,000 and 9.
@@ -46,8 +47,8 @@ priv fn watch(mut s: solana.rpc.Stream, trades: u64, seconds: u64) -> u64 needs 
     seen
 }
 
-priv fn run(trades: u64, seconds: u64) -> u64 needs { solana.rpc.Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { solana.rpc.StreamError, std.sys.IoError } {
-    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+priv fn run(trades: u64, seconds: u64) -> u64 needs { solana.rpc.Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Env } fails { solana.rpc.StreamError, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
     let s = solana.rpc.Stream.open(server, solana.rpc.StreamOptions {})?
     defer s.close()
     watch(mut s, trades, seconds)?

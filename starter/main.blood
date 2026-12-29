@@ -1,0 +1,71 @@
+/// Prints what a wallet holds and the trades in its newest transactions. It only reads.
+///
+///     blood run -- WALLET
+///
+/// It asks Solana's public server, which is slow and allows few requests. For another server, put its
+/// address in SOLANA_RPC_URL.
+namespace starter
+
+/// How many of the wallet's newest transactions to look at. Each one is a request.
+const TRANSACTIONS: u64 = 10
+
+/// Amounts are whole numbers of a token's smallest unit. This puts the point in: 1500000 with 6 decimals
+/// is 1.500000.
+fn with_point(units: u64, decimals: u8) -> str {
+    let after = decimals.to_u64()
+    let digits = "$units"
+    if after == 0 { return digits }
+    let padded = ""
+    for _ in digits.len()..after + 1 { padded.push("0") }
+    padded.push(digits)
+    let point = padded.len() - after
+    "${padded[..point]}.${padded[point..]}"
+}
+
+fn report(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("${with_point(server.balance(wallet)?, 9)} SOL\n")?
+    for h in server.holdings(wallet)? {
+        std.sys.Stdio.write_out("${with_point(h.amount, h.decimals)} of ${h.mint}\n")?
+    }
+    std.sys.Stdio.write_out("\nTrades in the newest $TRANSACTIONS transactions, in smallest units:\n")?
+    for s in server.signatures_for(wallet, TRANSACTIONS)? {
+        // a failed transaction moved nothing
+        if s.failed { continue }
+        let .Some(trades) = server.trades(s.signature)? else {
+            std.sys.Stdio.write_out("${s.signature}: the server does not have it\n")?
+            continue
+        }
+        for t in trades {
+            std.sys.Stdio.write_out("${t.venue}: ${t.amount_in} of ${t.token_in} for ${t.amount_out} of ${t.token_out}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood run -- WALLET")
+        return 2
+    }
+    let wallet = solana.Pubkey.parse(args[0]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("${args[0]}: not a Solana address")
+            return 2
+        }
+    }
+    let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
+    try {
+        provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(url), wallet)? }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}
+
+test "starter: an amount shows its decimals" {
+    assert with_point(1_500_000, 6) == "1.500000" && with_point(5, 6) == "0.000005" && with_point(7, 0) == "7"
+}

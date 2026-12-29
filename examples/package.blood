@@ -1,3 +1,4 @@
+/// Small whole programs that use the packages. Each one says at its top how to run it.
 Package {
     name: "examples"
     entry: "examples.inspect.main"

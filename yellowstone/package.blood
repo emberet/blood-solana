@@ -1,3 +1,5 @@
+/// Solana as it happens, from a provider's Yellowstone gRPC server: whole transactions, accounts and slots.
+/// It only reads.
 Package {
     name: "solana.yellowstone"
     version: "0.5.0"

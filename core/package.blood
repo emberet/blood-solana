@@ -1,3 +1,6 @@
+/// Reads Solana and prepares transactions for a wallet to sign: addresses, base58, token accounts and mints,
+/// Token-2022, trades from the main exchanges, profit, and legacy, v0 and v1 transactions. No network, no
+/// private keys, and no signing or sending.
 Package {
     name: "solana"
     version: "0.5.0"

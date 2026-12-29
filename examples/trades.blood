@@ -1,4 +1,5 @@
-/// Prints the trades in transactions that landed, one a line. It only reads.
+/// Prints the trades in transactions that landed, one a line. It only reads. For another
+/// server than Solana's public one, put its address in SOLANA_RPC_URL.
 ///
 ///     blood run examples.trades.main -- SIGNATURE [SIGNATURE ...]
 ///
@@ -55,9 +56,9 @@ priv fn saved(path: str) -> Vec<solana.Trade> needs { std.sys.Fs } fails { Probl
     out
 }
 
-priv fn landed(text: str) -> Vec<solana.Trade> needs { http.Client } fails { Problem } {
+priv fn landed(text: str) -> Vec<solana.Trade> needs { http.Client, std.sys.Env } fails { Problem } {
     let signature = solana.Signature.parse(text) catch { _ => fail Problem { text: "$text: not a signature" } }
-    let found = solana.rpc.Endpoint.new(solana.rpc.MAINNET).trades(signature) catch { e => fail Problem { text: "$text: $e" } }
+    let found = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET).trades(signature) catch { e => fail Problem { text: "$text: $e" } }
     if found is .Some(trades) { trades } else { fail Problem { text: "$text: the server does not have it" } }
 }
 

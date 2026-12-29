@@ -4,6 +4,7 @@
 ///     blood run examples.follow.main -- ADDRESS SECONDS [STREAM_URL]
 ///
 /// STREAM_URL is for a server that takes streams at another address, such as `ws://127.0.0.1:8900`.
+/// For another server for everything, put its address in SOLANA_RPC_URL.
 namespace examples.follow
 
 priv fn line(x: solana.rpc.Healed) -> str {
@@ -18,8 +19,8 @@ priv fn line(x: solana.rpc.Healed) -> str {
     }
 }
 
-priv fn follow(address: solana.Pubkey, seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio } fails { solana.rpc.StreamError, solana.rpc.HealingError, std.sys.IoError } {
-    let server = solana.rpc.Endpoint.new(solana.rpc.MAINNET)
+priv fn follow(address: solana.Pubkey, seconds: u64, stream_url: Option<str>) needs { solana.rpc.Healers, std.sys.Stdio, std.sys.Env } fails { solana.rpc.StreamError, solana.rpc.HealingError, std.sys.IoError } {
+    let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
     let options = solana.rpc.StreamOptions { local: if stream_url is .Some(u) { u.starts_with("ws://") } else { false } }
     let healing = solana.rpc.Healing {}
     let h = if stream_url is .Some(u) { solana.rpc.HealingStream.open_apart(server, solana.rpc.Endpoint.new(u), options, healing)? } else { solana.rpc.HealingStream.open(server, options, healing)? }

@@ -1,0 +1,18 @@
+/// A first program for blood-solana. Copy this folder, and it is a project of its own.
+Package {
+    name: "starter"
+    version: "0.1.0"
+    entry: "starter.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "core" }, caps: [] }
+        Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // What Blood's own http package needs to open TLS connections.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

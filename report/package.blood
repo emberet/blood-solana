@@ -1,3 +1,4 @@
+/// Writes a wallet's trades and profit as CSV files. It runs on your computer and only reads.
 Package {
     name: "report"
     version: "0.5.0"
