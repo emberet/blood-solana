@@ -79,6 +79,33 @@ fn show_coins(server: solana.rpc.Endpoint) needs { solana.rpc.Healers, std.sys.S
     }
 }
 
+fn show_block(server: solana.rpc.Endpoint, slot: u64) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    match server.block(slot)? {
+        .Found { block } => {
+            for r in block.receipts { for t in r.trades() { std.sys.Stdio.write_out("${t.venue}: ${t.amount_in} of ${t.token_in}\n")? } }
+            std.sys.Stdio.write_out("${block.unread.len()} transactions could not be read\n")?
+        }
+        // skipped, not settled yet, deleted and so on: each one says so
+        other => std.sys.Stdio.write_out("$other\n")?
+    }
+}
+
+fn v1_message(server: solana.rpc.Endpoint, payer: solana.Pubkey, work: [solana.Instruction]) -> Option<solana.Message> needs { http.Client } fails { solana.rpc.Error, solana.BuildError } {
+    // the widest limits, only to measure with
+    let widest = solana.Config { compute_unit_limit: .Some(solana.rpc.MAX_COMPUTE_UNITS), loaded_accounts_bytes: .Some(solana.rpc.MAX_LOADED_ACCOUNTS_BYTES) }
+    let draft = solana.Message.build_v1(payer, work, solana.ids.SYSTEM, widest)?
+    let writes = draft.writable_keys([]) ?? []
+    // a tenth more than it used. It is `.None` if the transaction would fail.
+    let .Some(limits) = server.measure(solana.Transaction.unsigned(draft)?)?.v1_limits(10) else { return .None }
+    let price = server.priority_fees(writes)?.middle
+    let config = solana.Config {
+        priority_fee: solana.rpc.priority_fee_total(price, limits.compute_units)
+        compute_unit_limit: .Some(limits.compute_units)
+        loaded_accounts_bytes: .Some(limits.loaded_accounts_bytes)
+    }
+    .Some(solana.Message.build_v1(payer, work, server.latest_blockhash()?.hash, config)?)
+}
+
 test "readme: the examples in the README are these ones" {
     provide { std.sys.Host } {
         let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
@@ -91,6 +118,27 @@ test "readme: the examples in the README are these ones" {
             assert code.contains(part[..end])
             count += 1
         }
-        assert count == 9
+        assert count == 11
+    }
+}
+
+test "readme: the first program is examples.first, and every install line names this version" {
+    provide { std.sys.Host } {
+        let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
+        let readme = std.sys.Fs.read_text("${here}README.md")?
+        let program = std.sys.Fs.read_text("${here}examples/first.blood")?
+        let start = program.find("pub fn main") ?? 0
+        assert start > 0 && readme.contains(program[start..])
+        let version = std.sys.Fs.read_text("${here}core/package.blood")?
+        let at = (version.find("version: \"") ?? 0) + "version: \"".len()
+        let number = version[at..at + (version[at..].find("\"") ?? 0)]
+        for name in ["README.md", "starter/package.blood"] {
+            let text = std.sys.Fs.read_text("$here$name")?
+            for part in std.text.split_views(text, "tag: \"v") {
+                if part.starts_with("0") || part.starts_with("1") { assert part.starts_with("$number\"") }
+            }
+            assert text.contains("tag: \"v$number\"")
+        }
+        assert readme.contains("blood-solana@v$number ")
     }
 }

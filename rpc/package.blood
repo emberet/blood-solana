@@ -2,7 +2,7 @@
 /// live streams that mend themselves. It only reads.
 Package {
     name: "solana.rpc"
-    version: "0.5.0"
+    version: "0.5.1"
     deps: [
         Dep { name: "solana", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

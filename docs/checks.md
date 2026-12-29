@@ -1,0 +1,48 @@
+# How it was checked
+
+The newest version comes first. Older checks still hold for what did not change since.
+
+## For 0.5.1, on 30 December 2026
+
+On Solana's public server only. No provider's server was used, paid or free.
+
+- **Reading transactions:** 1,166 from two new mainnet blocks read the same as with Solana's own code, and so did 20,000 damaged ones wherever both accept them (`tools/compare.py`).
+- **Trades:** 458 new ones in 402 mainnet transactions, all 13 venues included (`tools/trade_check.py`). It disputes one, and the trade is right: the seller also claimed a pump.fun cashback of 682,375 lamports in the same transaction, and the tool takes that for a part of the sale. One odd Jupiter instruction in a block is not read as a trade.
+- **Old trades:** 43 from 2021 to 2023 at Raydium, Orca and Jupiter agree with the balances. Without the depths that servers give today, the saved transactions still give the same depths and trades, except where Solana cut the logs. In 133,747 transactions of old blocks, 113 that succeeded cannot be put together, and 14 of those involve a venue that is read here.
+- **Whole blocks:** 20 blocks from 2021 to now have the same 25,648 transactions, in the same order, as the server's own lists. For 282 of them every field was compared with `getTransaction`. The other 25,366 were compared by signature only.
+- **v1 limits:** a transfer and an account opening pass on a simulation with exactly the measured limits, and fail with one unit or one byte less. 40 whole v1 messages are built as solders does.
+- **Shown amounts:** 21,737 made-up cases give the same text as Token-2022's own Rust code wherever this gives an amount. 33 real accounts of 15 tokens, 7 of them stock tokens, show the same as `getTokenAccountBalance`. A token that adds interest was only tried with made-up mints.
+- **Money beside trades:** for three wallets with 35, 87 and 171 transactions, trades, other money and network fees add up to the SOL that they have, to the lamport. A fourth traded again before it could be compared. For USDC and USDT there was no wallet that still held some and could be compared. 3,000 made-up histories agree with a second program.
+- **The wallet report:** every number is the same as in a second program for 500 made-up histories and four real wallets.
+- **Refusals:** pretend servers that answer as Chainstack, QuickNode, Alchemy, Triton and Helius document it. A real used-up quota was not tried.
+- **Yellowstone:** 285 trades in 342 mainnet transactions from a pretend server, through 6 drops, connections cut at 16 chosen places, servers that keep 100 or 150 slots, pings without slots and short faults. **It was not run against any provider's server.**
+- **0.5.0's own examples, report and README code** compile and pass unchanged, and no public name was removed or changed. Histories saved by 0.4.0 and 0.5.0 open.
+- **Not checked again:** anything with Helius, such as the quick history and the comparison of trades.
+
+## For 0.5.0, on 29 and 30 December 2026
+
+- 1,768 transactions from two new mainnet blocks read the same as with Solana's own code.
+- 1,325 trades in 1,415 new mainnet transactions, every venue included, went through `tools/trade_check.py`, and it found no wrong trade. For one transaction it could not prove the balances, because a token's tax was collected and the account closed in the same transaction.
+- v1 messages with 64, 65 and 96 accounts are built as solders does, and ones with 128 accounts or over 4,096 bytes are read as it writes them.
+- **The report:** every number is the same as in a second program, [`tools/report_check.py`](../tools/report_check.py), for 500 made-up histories and for two real wallets with 27 and 390 transactions. All 303 token accounts of those two end at what the chain says they hold.
+- **The quick history gives the same as the other way** on a pretend server that fails, leaves things out and sends too much. **Against Helius** it was used on two real wallets with 32 and 394 transactions: every transaction, trade and profit was the same as when read the other way from Solana's own server.
+- **Yellowstone on Helius's devnet server:** an account that changes in every slot was followed for 106 slots in a row, with none missed or repeated, and a wrong token was refused with a clear error. No trades came there, and it was not tried on mainnet or through a drop on a provider's server.
+
+## Before 0.5.0
+
+[`tools/compare.py`](../tools/compare.py) compares every field with Solana's own Rust code, through [solders](https://github.com/kevinheavey/solders):
+
+- **Real transactions:** 1,444 from four mainnet blocks, with no differences. Each one also turns back into the same bytes.
+- **Damaged transactions:** two runs of 20,000. The two never disagreed on contents, and this library never accepted one that solders refused. It refuses about 10% that solders accepts, nearly all for leftover bytes.
+
+- **Trades:** 785 in 1,920 mainnet transactions, with [`tools/trade_check.py`](../tools/trade_check.py). It replays every movement of tokens and SOL, proves the replay against the balances the chain recorded, and then finds each trade in it. 222 of them, at least 20 for each venue, are in [`testdata/trades`](../testdata/trades/) for the tests.
+- **The same 222 trades against [Helius](https://www.helius.dev)**, an outside service, with [`tools/trade_indexer.py`](../tools/trade_indexer.py). 217 agree: the amounts are equal, or differ by exactly the fees listed here. For 3 of those the tool adds the second part of a pump.fun buy, which Helius leaves out. The other 5 are `multi_hop_swap`s, which Helius does not list, so only the balances prove them. Helius does not confirm which pool was used or how the fees were divided.
+- **Orca and Meteora:** 969 trades in the same way, at least 55 for each of the six programs, and at least 24 transactions for each are in the tests. Every fee is what the venue's record says when it is read a second time from its published layout. Helius was asked about 41 of them: it agrees on 31, and does not list the other 10, which are DLMM Pro's.
+- **Wallet history:** three wallets of 29, 321 and 2,847 transactions, with 824 trades, by [`tools/history_check.py`](../tools/history_check.py). It follows each of their 138 token accounts from nothing through every change. 137 end at what the chain says they hold, and one had moved since. `unread` names 3 transactions: two go through venues that are not here, and one pays a taxed token twice into one account.
+- **Profit:** the same as a second program, [`tools/profit_check.py`](../tools/profit_check.py), on those wallets and on 3,000 made-up histories.
+- **New coins:** in two runs of 4 minutes on mainnet, through 13 forced drops, 393 launches and 2 moves came, which is all that the chain has, each once. The ones that did not come live were fetched.
+- **Yellowstone:** 183 trades in 144 mainnet transactions, sent by a server that uses the project's own messages, came once each and in order through 6 forced drops, and with a server that failed when asked to go on. Where the server could not go on, every trade that was lost was in a `Gap`: [`tools/yellowstone_check.py`](../tools/yellowstone_check.py).
+- **Token-2022:** 401 mainnet mints and 120 made-up mints and accounts read the same as Token-2022's own Rust code, and 564 fees come to the same.
+- **Healing streams:** 2,000 pretend chains with random drops, refusals, failed requests and news left out. Every transaction came exactly once.
+
+The tests also compare built messages, lookup tables, derived addresses, token accounts and mints with solders. The test data comes from the scripts in [`tools/`](../tools/).

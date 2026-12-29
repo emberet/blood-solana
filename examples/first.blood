@@ -1,0 +1,26 @@
+/// Prints how much SOL a wallet has. This is the first program in README.md.
+///
+///     blood run examples.first.main -- WALLET
+namespace examples.first
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let wallet = solana.Pubkey.parse(if args.len() > 0 { args[0] } else { "" }) catch {
+        _ => {
+            std.sys.Stdio.eprintln("usage: blood run -- WALLET")
+            return 2
+        }
+    }
+    // Solana's public server, or your provider's
+    let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
+    match provide { solana.rpc.Host } { try server.balance(wallet) } {
+        .Ok(lamports) => {
+            std.sys.Stdio.eprintln("$lamports lamports, and 1,000,000,000 of them are 1 SOL")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}
