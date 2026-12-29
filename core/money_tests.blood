@@ -1,0 +1,74 @@
+/// Money beside trades in small histories that can be added up by hand. `tools/profit_check.py` compares
+/// large random ones with a second program, and real wallets with what they hold.
+namespace solana
+
+/// Transaction `n` of a wallet that has `before` lamports and then `after`.
+priv fn with_sol(n: u8, move trades: Vec<Trade>, before: u64, after: u64) -> WalletActivity {
+    let changes: Vec<AccountChange> = []
+    for t in trades {
+        if t.token_in != ids.WRAPPED_SOL { changes.push(AccountChange { account: addr(2), mint: t.token_in, before: t.amount_in, after: 0 }) }
+        if t.token_out != ids.WRAPPED_SOL { changes.push(AccountChange { account: addr(2), mint: t.token_out, before: 0, after: t.amount_out }) }
+    }
+    WalletActivity { signature: Signature { bytes: [n; 64] }, slot: n.to_u64(), time: .Some(n.to_i64()), trades, changes, sol_before: before, sol_after: after, network_fee: 5_000, decimals: [] }
+}
+
+priv fn exchanged(token_in: Pubkey, amount_in: u64, token_out: Pubkey, amount_out: u64) -> Trade {
+    Trade { venue: .PumpSwap, pool: .None, trader: addr(1), token_in, token_out, amount_in, amount_out, fees: [], slot: 1, signature: Signature { bytes: [1; 64] } }
+}
+
+test "money: an app that takes 1% each way leaves a wallet with less, though the trades made a profit" {
+    let coin = addr(50)
+    // bought for 1 SOL and sold for 1.01, with 0.01 and 0.0101 to the app
+    let history = [
+        with_sol(1, [exchanged(ids.WRAPPED_SOL, 1_000_000_000, coin, 7)], 5_000_000_000, 3_989_995_000)
+        with_sol(2, [exchanged(coin, 7, ids.WRAPPED_SOL, 1_010_000_000)], 3_989_995_000, 4_989_890_000)
+    ]
+    let profit = profit(history, ProfitOptions {}) ?? fail NotFound {}
+    assert profit.tokens[0].results[0].realised() == 10_000_000 && profit.tokens[0].flags.is_empty()
+    let beside = money_beside_trades(history, ProfitOptions {}) ?? fail NotFound {}
+    assert beside.moves == [
+        MoneyMove { signature: Signature { bytes: [1; 64] }, time: .Some(1), money: ids.WRAPPED_SOL, amount: 10_000_000, came: false, with_trade: true }
+        MoneyMove { signature: Signature { bytes: [2; 64] }, time: .Some(2), money: ids.WRAPPED_SOL, amount: 10_100_000, came: false, with_trade: true }
+    ]
+    assert beside.totals == [MoneyTotal { money: ids.WRAPPED_SOL, paid: 1_000_000_000, got: 1_010_000_000, came: 0, left: 20_100_000, came_with_trade: 0, left_with_trade: 20_100_000, network_fees: 10_000 }]
+    // the wallet has 0.01011 SOL less than before
+    assert beside.totals[0].change() == -10_110_000 && beside.totals[0].change() == 4_989_890_000 - 5_000_000_000
+}
+
+test "money: deposits and transfers are told apart from what moved with a trade" {
+    let coin = addr(50)
+    let dollars = with_sol(3, [], 900_000, 895_000)
+    dollars.changes.push(AccountChange { account: addr(3), mint: ids.USDC, before: 0, after: 80 })
+    let history = [with_sol(1, [], 0, 1_000_000), with_sol(2, [exchanged(ids.WRAPPED_SOL, 90_000, coin, 7)], 1_000_000, 900_000), dollars, with_sol(4, [exchanged(ids.USDC, 80, coin, 1)], 895_000, 890_000)]
+    let beside = money_beside_trades(history, ProfitOptions {}) ?? fail NotFound {}
+    // the first one also paid its own network fee
+    assert beside.totals[0] == MoneyTotal { money: ids.WRAPPED_SOL, paid: 90_000, got: 0, came: 1_005_000, left: 5_000, came_with_trade: 0, left_with_trade: 5_000, network_fees: 20_000 }
+    assert beside.totals[0].change() == 890_000
+    // USDT was never there
+    assert beside.totals.len() == 2 && beside.totals[1] == MoneyTotal { money: ids.USDC, paid: 80, got: 0, came: 80, left: 0, came_with_trade: 0, left_with_trade: 0, network_fees: 0 }
+    assert beside.totals[1].change() == 0 && beside.moves.len() == 3 && !beside.moves[2].with_trade
+    // a coin is money only if it is one of the stablecoins, and one that is named twice counts once
+    let other = money_beside_trades(history, ProfitOptions { stablecoins: [coin, coin, ids.WRAPPED_SOL] }) ?? fail NotFound {}
+    assert other.totals.len() == 2 && other.totals[1].money == coin && other.totals[1].got == 8 && other.totals[0] == beside.totals[0]
+}
+
+test "money: opening an account of the wallet's own is no payment, and one for somebody else is" {
+    let r = receipt(ran(TOKEN_1, [TRADER_A, MINT_A, TRADER], [1]), [], [], [owns(holds(TRADER_A, MINT_A, 0), TRADER)])
+    // 2,039,280 lamports went to the new account and are still the wallet's
+    r.lamports_before = [9_000_000, 0, 0, 0, 0, 0]
+    r.lamports_after = [6_955_720, 0, 0, 0, 0, 0]
+    r.lamports_after[TRADER_A.to_u64()] = 2_039_280
+    let own = money_beside_trades([r.activity(addr(TRADER), .None)], ProfitOptions {}) ?? fail NotFound {}
+    assert own.moves.is_empty() && own.totals[0].change() == -5_000 && own.totals[0].network_fees == 5_000
+    r.tokens_after[0].owner = .Some(addr(STRANGER))
+    let given = money_beside_trades([r.activity(addr(TRADER), .None)], ProfitOptions {}) ?? fail NotFound {}
+    assert given.totals[0].left == 2_039_280 && given.totals[0].left_with_trade == 0 && given.moves.len() == 1
+}
+
+test "money: amounts that cannot be added up give nothing, never a wrong sum" {
+    let most = std.u64.MAX
+    assert money_beside_trades([with_sol(1, [], 0, most - 5_000), with_sol(2, [], 0, 1)], ProfitOptions {}).is_none()
+    assert money_beside_trades([], ProfitOptions {}) is .Some(x) && x.moves.is_empty() && x.totals.len() == 1 && x.totals[0].change() == 0
+    let t = MoneyTotal { paid: most, left: most, ..no_money(ids.USDC) }
+    assert t.change() == -std.i64.MAX && MoneyTotal { got: most, ..no_money(ids.USDC) }.change() == std.i64.MAX
+}

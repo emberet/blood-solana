@@ -6,7 +6,8 @@
     python3 tools/report_check.py --sample FOLDER             # the made-up history of report/sample
 
 It reads the saved history itself, works out the profit with tools/profit_check.py, and compares every
-number in trades.csv and profit.csv. Everything that the profit leaves out must be in not_included.csv.
+number in trades.csv and profit.csv. Everything that the profit leaves out must be in not_included.csv,
+with the money that moved beside trades, and its first line must say so if something could not be read.
 """
 import collections, csv, datetime, hashlib, os, random, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +52,13 @@ def check(folder, average):
     out = rows(folder, "not_included.csv"); kinds = collections.Counter(r["what"] for r in out)
     names = {"arrived": "arrived", "left": "left", "bought-with-token": "bought with a token", "sold-for-token": "sold for a token", "sold-without-cost": "sold without a cost", "sold-for-other-money": "sold for other money", "not-in-history": "not in the history"}
     listed = collections.Counter((r["what"], r["token"], n(r["amount"], r["token"]), r["signature"]) for r in out if r["token"] and r["what"] != "network fees")
+    moved = collections.Counter((r["what"][6:], r["token"], n(r["amount"], r["token"]), r["signature"], "with a trade" in r["explanation"]) for r in out if r["what"] in ("money came", "money left"))
+    if moved != collections.Counter((way, m, x, s, traded) for m, x, way, traded, s in want["beside"]): wrong.append("not_included.csv: other money beside trades")
+    sums = {(r["what"][15:], r["token"]): n(r["amount"], r["token"]) for r in out if r["what"].startswith("all money that ")}
+    if sums != {(way, m): v[k] for m, v in want["money"].items() for way, k in (("came", 2), ("left", 3)) if v[k]}: wrong.append(f"not_included.csv: other sums of money beside trades: {sums}")
+    missing = sum(kinds[k] for k in ("transaction not read", "transactions missing", "exchange not read", "order not known"))
+    first = out[0]["explanation"] if out[0]["what"] == "READ THIS FIRST" else ""
+    if kinds["READ THIS FIRST"] != bool(missing) or bool(missing) != first.startswith(f"{missing} thing"): wrong.append("not_included.csv: the first line does not say what is missing")
     for m, flags in want["flags"].items():
         for f in flags:
             what = names.get(f[0]) or f"{f[2]} in a mixed trade"
@@ -65,25 +73,29 @@ def sample(folder):
     """A made-up wallet that has a bit of everything."""
     name = lambda t: pc.b58(hashlib.sha256(f"sample {t}".encode()).digest()); sig = lambda k: pc.b58(hashlib.sha512(f"sample {k}".encode()).digest())
     me, a, b, c = name("wallet"), name("token a"), name("token b"), name("token c"); out = []; held = collections.Counter(); time = 1_798_000_000
-    def tx(trades, others=(), reading="read"):
+    def tx(trades, others=(), reading="read", fee_paid=5_000):
         nonlocal time
         k = sum(l.startswith("transaction") for l in out); time += 5_000; before = dict(held)
         for v, x, n, y, m, fee in trades: held[x] -= n; held[y] += m
         for m, n in others: held[m] += n
-        out.append(f"transaction\t{sig(k)}\t{300_000_000 + k * 12_000}\t{time}\t-\t" + (f"read\t5000000000\t{4_999_000_000 if trades else 4_999_995_000}\t5000" if reading == "read" else reading))
+        held[pc.SOL] -= fee_paid
+        out.append(f"transaction\t{sig(k)}\t{300_000_000 + k * 12_000}\t{time}\t-\t" + (f"read\t{before.get(pc.SOL, 0)}\t{held[pc.SOL]}\t{fee_paid}" if reading == "read" else reading))
         if reading != "read": return
         for v, x, n, y, m, fee in trades: out.append(f"trade\t{v}\t{name('pool ' + v)}\t{x}\t{n}\t{y}\t{m}" + (f"\tpool\t{pc.SOL}\t{fee}" if fee else ""))
         used = [m for m in (a, b, c, pc.USDC) if held[m] != before.get(m, 0)]
         for m in used: out.append(f"change\t{name('account ' + m)}\t{m}\t{before.get(m, 0)}\t{held[m]}")
         for m in used: out.append(f"decimals\t{m}\t{ {a: 6, b: 9, c: 0, pc.USDC: 6}[m] }")
-    tx([("PumpSwap", pc.SOL, 1_000_000_000, a, 2_500_000_000, 2_500_000)])
-    tx([("PumpSwap", pc.SOL, 500_000_000, a, 1_000_000_000, 1_250_000)])
-    tx([("Jupiter", a, 3_000_000_000, pc.SOL, 1_800_000_000, 0)])
+    tx([], [(pc.SOL, 5_000_000_000)], fee_paid=0)  # somebody sent it, and paid for that
+    # an app takes 1% beside the first three trades
+    tx([("PumpSwap", pc.SOL, 1_000_000_000, a, 2_500_000_000, 2_500_000)], [(pc.SOL, -10_000_000)])
+    tx([("PumpSwap", pc.SOL, 500_000_000, a, 1_000_000_000, 1_250_000)], [(pc.SOL, -5_000_000)])
+    tx([("Jupiter", a, 3_000_000_000, pc.SOL, 1_800_000_000, 0)], [(pc.SOL, -18_000_000)])
     tx([], [(b, 7_000_000_000)])
     tx([("Orca Whirlpool", b, 4_000_000_000, pc.USDC, 12_340_000, 0)])
     tx([], reading="failed")
     tx([("Raydium CPMM", pc.USDC, 10_000_000, c, 42, 0)])
     tx([("Raydium CPMM", c, 40, pc.USDC, 8_500_000, 0)])
+    tx([], [(pc.USDC, -5_000_000)])
     tx([], reading='unread\t=HYPERLINK("http://example.com","the server\'s own words, which must not run")')
     tx([("Meteora DLMM", a, 200_000_000, b, 1_000_000_000, 0)])
     count = sum(l.startswith("transaction") for l in out)

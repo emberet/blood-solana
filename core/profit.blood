@@ -5,6 +5,8 @@
 /// of the purchase. So costs always add up to what was paid.
 ///
 /// This only does sums over trades that a wallet made. It does not know any country's tax rules.
+/// SOL and stablecoins that moved beside the trades, such as what an app takes for itself, are in none of
+/// it: `money_beside_trades` lists them. A wallet can have a profit here and hold less than before.
 namespace solana
 
 /// Which tokens a sale takes, when the wallet has bought at several prices.
@@ -121,7 +123,8 @@ pub struct ProfitReport {
 }
 
 /// Works out profits from a wallet's transactions, oldest first, such as
-/// `solana.rpc.WalletHistory.activity` gives. `.None` if amounts are too large to add up, which no real
+/// `solana.rpc.WalletHistory.activity` gives. Show it together with `money_beside_trades`, which has the
+/// money that this leaves out. `.None` if amounts are too large to add up, which no real
 /// ones are.
 pub fn profit(history: [WalletActivity], options: ProfitOptions) -> Option<ProfitReport> {
     let b = Books { options: ProfitOptions { method: options.method, stablecoins: options.stablecoins.clone(), prices: options.prices.clone() }, books: [], book_of: .new(), exchanges: [], round_trips: [], network_fees: 0 }

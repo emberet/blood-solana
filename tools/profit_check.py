@@ -3,12 +3,20 @@
     blood build examples.profit.main -o /tmp/profit
     python3 tools/profit_check.py /tmp/profit history.txt ...     # saved by examples/history.blood
     python3 tools/profit_check.py /tmp/profit --random 2000       # on made-up histories
+    python3 tools/profit_check.py /tmp/profit --chain history.txt ...  # and with what the wallet has now
 
 It keeps every unit that came as an interval on a line and lets each sale take the next stretch of it,
 instead of a queue of purchases. It also checks that nothing gets lost: all that was paid is in the
 cost of something sold, held or gone, all that was got is somewhere, and so is every unit.
+
+The money that moved beside trades has a check of its own: for SOL, USDC and USDT, what trades gave and
+took, what came and left beside them, and the network's fees must be what the wallet has now.
+With `--chain` that is asked from Solana's public server, or the one in SOLANA_RPC_URL, a request a second. A
+wallet's SOL there is its own and all that its token accounts hold, their deposits included. A history
+does not have the fees of failed transactions, so `--chain` asks for those too, one by one. It can only
+compare a wallet that did nothing since its history was saved, and says so if that is not the case.
 """
-import collections, hashlib, itertools, os, random, subprocess, sys, tempfile
+import collections, hashlib, itertools, json, os, random, subprocess, sys, tempfile, time as clock, urllib.error, urllib.request
 
 SOL, USDC, USDT = "So11111111111111111111111111111111111111112", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
 MONEY = {SOL, USDC, USDT}
@@ -89,12 +97,20 @@ def work_out(history, fees, average=False, prices=()):
             if short: flags[a].append(("not-in-history", short, t["sig"]))
             flags[a].append(("sold-for-token", x, b, costs(parts), t["sig"]))
             line(b).come(y, None, average); flags[b].append(("bought-with-token", y, a, t["sig"]))
+    beside, totals = [], {m: [0] * 8 for m in (SOL, USDC, USDT)}
     for t in history:
         sums = collections.OrderedDict()
         for a, x, b, y in t["trades"]: sums[a] = sums.get(a, 0) - x; sums[b] = sums.get(b, 0) + y
         rest = collections.OrderedDict()
         for _, m, before, after in t["changes"]: rest[m] = rest.get(m, 0) + after - before
         for m, n in sums.items(): rest[m] = rest.get(m, 0) - n
+        # SOL is what all of the wallet's accounts have in lamports, so a change of wrapped SOL is in it already
+        before, after, fee = (int(x) for x in t["rest"][:3]); left_over = {m: rest.get(m, 0) for m in (USDC, USDT)} | {SOL: after - before + fee - sums.get(SOL, 0)}
+        for m, v in totals.items():
+            v[0] += sum(x for a, x, _, _ in t["trades"] if a == m); v[1] += sum(y for _, _, b, y in t["trades"] if b == m); n = left_over[m]
+            if n: v[2 if n > 0 else 3] += abs(n); beside.append((m, abs(n), "came" if n > 0 else "left", bool(t["trades"]), t["sig"]))
+            if n and t["trades"]: v[4 if n > 0 else 5] += abs(n)
+            v[6] += fee if m == SOL else 0; v[7] += after - before if m == SOL else sum(z - y for _, k, y, z in t["changes"] if k == m)
         for m, n in rest.items():
             if n > 0 and m not in MONEY: line(m).come(n, None, average); flags[m].append(("arrived", n, t["sig"]))
         up = [(m, n) for m, n in sums.items() if n > 0]; down = [(m, -n) for m, n in sums.items() if n < 0]
@@ -125,16 +141,19 @@ def work_out(history, fees, average=False, prices=()):
     for (m, money), r in table.items():
         held = [p for p in lines[m].pieces if p["cost"] and p["cost"][0] == money and p["left"]]
         rows[m, money] = (r["paid"], r["got"], r["sold"], r["cost"], r["brought"], r["brought"] - r["cost"], sum(p["left"] for p in held), sum(p["cost"][1] for p in held))
-    return dict(rows=rows, held={m: sum(p["left"] for p in lines[m].pieces) for m in order}, flags={m: f for m, f in flags.items() if f}, swaps=swaps, rounds=rounds, fees=fees)
+    return dict(rows=rows, held={m: sum(p["left"] for p in lines[m].pieces) for m in order}, flags={m: f for m, f in flags.items() if f}, swaps=swaps, rounds=rounds, fees=fees, beside=sorted(beside), money={m: tuple(v) for m, v in totals.items() if m == SOL or any(v)})
 
 def parse(text):
-    rows, held, flags, swaps, rounds, fees = {}, {}, collections.defaultdict(list), [], [], 0
+    rows, held, flags, swaps, rounds, fees, beside, money = {}, {}, collections.defaultdict(list), [], [], 0, [], {}
     pair = lambda s: (s.split(" ")[1], int(s.split(" ")[0]))
     pairs = lambda s: () if s == "-" else tuple(pair(x) for x in s.split(","))
-    for l in (l.split("\t") for l in text.splitlines()):
+    first, *lines = text.splitlines(); assert first.startswith("history\t")
+    for l in (l.split("\t") for l in lines):
         if l[0] == "token": rows[l[1], l[2]] = tuple(int(x) for x in l[3:])
         elif l[0] == "held": held[l[1]] = int(l[2])
         elif l[0] == "network-fees": fees = int(l[1])
+        elif l[0] == "beside": m, n = pair(l[1]); beside.append((m, n, l[2], l[3] == "with-trade", l[4]))
+        elif l[0] == "money": money[l[1]] = tuple(int(x) for x in l[2:])
         elif l[0] in ("exchange", "round-trip"): a, x = pair(l[1]); b, y = pair(l[2]); (swaps if l[0] == "exchange" else rounds).append((a, x, b, y, l[3]))
         else:
             kind, units, more, s = l[2], int(l[3]), l[4], l[5]
@@ -145,7 +164,7 @@ def parse(text):
             elif kind == "sold-without-cost": f = (kind, units, pair(more), s)
             else: a = more.split(" "); f = (kind, units, (a[1], int(a[0])), (a[3], int(a[2])), s)
             flags[l[1]].append(f)
-    return dict(rows=rows, held=held, flags=dict(flags), swaps=swaps, rounds=rounds, fees=fees)
+    return dict(rows=rows, held=held, flags=dict(flags), swaps=swaps, rounds=rounds, fees=fees, beside=sorted(beside), money=money)
 
 def balanced(r):
     """What is wrong with the sums, whatever the method."""
@@ -162,6 +181,8 @@ def balanced(r):
             if t != m: continue
             if not mixed and v[0] != v[3] + v[7] + gone[money]: out.append(f"{m}: paid {v[0]} {money}, and {v[3]} + {v[7]} + {gone[money]} are accounted for")
             if v[1] != v[4] + got[money]: out.append(f"{m}: got {v[1]} {money}, and {v[4]} + {got[money]} are accounted for")
+    for m, (paid, got, came, left, _, _, fees, change) in r["money"].items():
+        if got - paid + came - left - fees != change: out.append(f"{m}: {got} - {paid} + {came} - {left} - {fees} is not {change}")
     return out
 
 def compare(program, path, average, prices, name):
@@ -175,8 +196,10 @@ def made_up(rng, path):
     name = lambda n: b58(hashlib.sha256(f"{n}".encode()).digest())
     tokens = [name(i) for i in range(4)]; wallet = name("w"); have = collections.Counter(); time = 1_700_000_000; out = []; big = rng.random() < 0.2
     amount = lambda: rng.randrange(1, 10 ** rng.choice([1, 3, 6, 16 if big else 9]))
+    cash = [SOL, USDC, USDT]; start = {m: 10 ** 17 for m in cash}  # comes in the first transaction
     for n in range(rng.randrange(1, 40)):
         time += rng.randrange(1, 1000); trades = []; before = dict(have)
+        if n == 0: have.update(start)
         if rng.random() < 0.15: have[rng.choice(tokens)] += amount()
         for _ in range(rng.choice([0, 1, 1, 1, 2, 3])):
             kind = rng.random(); money = rng.choice([SOL, SOL, USDC, USDT]); t = rng.choice(tokens)
@@ -191,10 +214,12 @@ def made_up(rng, path):
         if rng.random() < 0.15:
             t = rng.choice(tokens)
             if have[t]: have[t] -= rng.randrange(1, have[t] + 1)
+        if rng.random() < 0.5: have[rng.choice([SOL, SOL, USDC, USDT])] += rng.choice([1, -1, -1]) * amount()  # a tip, a deposit or a transfer
+        fee = rng.randrange(9999); have[SOL] -= fee
         if any(v >= 2 ** 63 for v in have.values()): break
-        s = b58(hashlib.sha512(f"{n}".encode()).digest()); out.append(f"transaction\t{s}\t{n + 1}\t{time}\t-\tread\t1\t0\t{rng.randrange(9999)}")
+        s = b58(hashlib.sha512(f"{n}".encode()).digest()); out.append(f"transaction\t{s}\t{n + 1}\t{time}\t-\tread\t{before.get(SOL, 0)}\t{have[SOL]}\t{fee}")
         out += [f"trade\tJupiter\t-\t{a}\t{x}\t{b}\t{y}" for a, x, b, y in trades]
-        out += [f"change\t{name('a' + t)}\t{t}\t{before.get(t, 0)}\t{have[t]}" for t in tokens if have[t] != before.get(t, 0)]
+        out += [f"change\t{name('a' + t)}\t{t}\t{before.get(t, 0)}\t{have[t]}" for t in tokens + [USDC, USDT] if have[t] != before.get(t, 0)]
     count = sum(l.startswith("transaction") for l in out); order = ",".join(str(i) for i in reversed(range(count))) or "-"
     open(path, "w").write("\n".join(["blood-solana wallet history 1", f"wallet\t{wallet}\t1", f"list\t{wallet}\t1\t-\t{order}\t-"] + out + ["end"]) + "\n")
     return [(m, rng.randrange(1_699_999_000, time), rng.randrange(10 ** 5, 10 ** 7), rng.randrange(1, 10 ** 8)) for m in (USDC, USDC, USDT) if rng.random() < 0.5]
@@ -204,6 +229,45 @@ def b58(b):
     while n: n, r = divmod(n, 58); s = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[r] + s
     return "1" * (len(b) - len(b.lstrip(b"\0"))) + s
 
+def ask(method, params, last=[0.0]):
+    url = os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com"
+    for wait in range(10):
+        clock.sleep(max(0, last[0] + 1.1 - clock.time())); last[0] = clock.time()
+        try:
+            body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)).encode()
+            with urllib.request.urlopen(urllib.request.Request(url, body, {"Content-Type": "application/json", "User-Agent": "rpc-client"}), timeout=60) as f: reply = json.load(f)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500: raise SystemExit(f"{method}: the server answered {e.code}")  # the address can hold a key
+            clock.sleep(float(e.headers.get("Retry-After") or 0) + 2 * wait); continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError): clock.sleep(1 + 2 * wait); continue
+        if "error" in reply: raise SystemExit(f"{method}: {reply['error']}")
+        return reply["result"]
+    raise SystemExit("the server keeps refusing")
+
+def on_chain(path, money):
+    """Compares what the program says a wallet's money came to with what the wallet has now."""
+    lines = [l.split("\t") for l in open(path).read().splitlines()]; wallet = lines[1][1]; known = {l[1]: l[5] for l in lines if l[0] == "transaction"}
+    accounts = [a for p in ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        for a in ask("getTokenAccountsByOwner", [wallet, {"programId": p}, {"encoding": "jsonParsed", "commitment": "finalized"}])["value"]]
+    own = ask("getBalance", [wallet, {"commitment": "finalized"}])["value"]; deposits = wrapped = 0; now = {m: 0 for m in (SOL, USDC, USDT)}; now[SOL] = own
+    for a in accounts:
+        i = a["account"]["data"]["parsed"]["info"]; now[SOL] += a["account"]["lamports"]; units = int(i["tokenAmount"]["amount"])
+        if i["mint"] == SOL: wrapped += units; deposits += a["account"]["lamports"] - units
+        else: deposits += a["account"]["lamports"]
+        if i["mint"] in (USDC, USDT): now[i["mint"]] += units
+    new = [x["signature"] for k in [wallet] + [a["pubkey"] for a in accounts] for x in ask("getSignaturesForAddress", [k, {"limit": 25, "commitment": "finalized"}]) if x["signature"] not in known]
+    if new: print(f"{path}: the wallet did something since, such as {new[0]}. Run examples.history again first"); return 1
+    failed = 0
+    for s, kind in known.items():
+        if kind == "failed":
+            t = ask("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 1, "commitment": "finalized"}])
+            if t["transaction"]["message"]["accountKeys"][0] == wallet: failed += t["meta"]["fee"]
+    print(f"{path}: {len(known)} transactions. SOL now: {own} of its own, {wrapped} wrapped, {deposits} as deposits in {len(accounts)} token accounts"); bad = 0
+    for m, name in ((SOL, "SOL"), (USDC, "USDC"), (USDT, "USDT")):
+        paid, got, came, left, came_too, left_too, fees, change = money.get(m, (0,) * 8); short = failed if m == SOL else 0; fits = change - short == now[m]; bad += not fits
+        print(f"  {name}: trades {got} - {paid}, beside them {came} - {left} ({came_too} - {left_too} with a trade), network fees {fees} and {short} for failed ones = {change - short}. It has {now[m]}: {'the same' if fits else f'OFF BY {now[m] - change + short}'}")
+    return bad
+
 if __name__ == "__main__":
     program = sys.argv[1]; bad = 0
     if sys.argv[2] == "--random":
@@ -212,12 +276,14 @@ if __name__ == "__main__":
             prices = made_up(random.Random(seed), path)
             n, r = compare(program, path, seed % 2 == 1, prices, f"seed {seed}"); bad += n
             for f in itertools.chain(*r["flags"].values()): seen[f[0]] += 1
-            seen["exchange"] += len(r["swaps"]); seen["round trip"] += len(r["rounds"]); seen["result"] += len(r["rows"])
+            seen["exchange"] += len(r["swaps"]); seen["round trip"] += len(r["rounds"]); seen["result"] += len(r["rows"]); seen["money beside trades"] += len(r["beside"])
             if bad > 5: break
         print("compared:", dict(seen))
     else:
-        for path in sys.argv[2:]:
+        chain = sys.argv[2] == "--chain"
+        for path in sys.argv[2 + chain:]:
             for average in (False, True):
                 n, r = compare(program, path, average, (), path); bad += n
             print(f"{path}: {len(r['held'])} tokens, {len(r['rows'])} results")
+            if chain: bad += on_chain(path, r["money"])
     print("nothing is wrong" if not bad else f"{bad} differences"); sys.exit(1 if bad else 0)

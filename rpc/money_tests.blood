@@ -1,0 +1,23 @@
+/// Money beside a real trade: `testdata/money_beside.jsonl` is mainnet's reply to `getTransaction` for
+/// `32A6UhKnmnm2PKgozPd5CKzhKUhXx3e5qCVL5U2TuhHXkZuWu49qS7PtSzr51AhpVEkMpYfFmCggx7MgZFj1GJM8`.
+namespace solana.rpc
+
+/// Tests run from the top of the repository or from this package's folder.
+test "money: a real sale through an app shows what went to two others beside it" {
+    provide { std.sys.Host } {
+        let path = "testdata/money_beside.jsonl"
+        let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+        let .Some(r) = read_receipt(std.bytes.of_str(text))? else { fail NotFound {} }
+        let a = r.activity(solana.Pubkey.parse("7Zb3a9EtbA8dk9XuHSmfaUJc5e9SSLLMZuCSuuVQreNU")?, .Some(1_798_569_316))
+        assert a.trades.len() == 1 && a.trades[0].token_out == solana.ids.WRAPPED_SOL && a.trades[0].amount_out == 1_087_375_117
+        let beside = solana.money_beside_trades([a.clone()], solana.ProfitOptions {}) ?? fail NotFound {}
+        // 10,873,751 to one and 1,000,000 to another
+        assert beside.moves == [solana.MoneyMove { signature: a.signature, time: a.time, money: solana.ids.WRAPPED_SOL, amount: 11_873_751, came: false, with_trade: true }]
+        assert beside.totals.len() == 1 && beside.totals[0].left == 11_873_751 && beside.totals[0].network_fees == 15_000
+        // the server's own balances of the wallet
+        assert beside.totals[0].change() == 2_035_950_643 - 960_464_277
+        // 11,873,751 lamports are in no profit
+        let profit = solana.profit([a.clone()], solana.ProfitOptions {}) ?? fail NotFound {}
+        assert profit.tokens.len() == 1 && profit.tokens[0].results[0].got == 1_087_375_117
+    }
+}

@@ -15,6 +15,29 @@ test "report: the files of the sample come out the same" {
     }
 }
 
+/// A trade of a coin with SOL, in which the wallet also paid an app and the network.
+priv fn through_app(n: u8, buys: bool, lamports: u64, before: u64, after: u64) -> solana.WalletActivity {
+    let coin = solana.ids.SYSTEM
+    let sol = solana.ids.WRAPPED_SOL
+    let signature = solana.Signature { bytes: [n; 64] }
+    let t = solana.Trade { venue: .PumpSwap, pool: .None, trader: solana.ids.USDC, token_in: if buys { sol } else { coin }, token_out: if buys { coin } else { sol }, amount_in: if buys { lamports } else { 7 }, amount_out: if buys { 7 } else { lamports }, fees: [], slot: 1, signature }
+    let change = solana.AccountChange { account: solana.ids.USDT, mint: coin, before: if buys { 0 } else { 7 }, after: if buys { 7 } else { 0 } }
+    solana.WalletActivity { signature, slot: n.to_u64(), time: .None, trades: [t], changes: [change], sol_before: before, sol_after: after, network_fee: 5_000, decimals: [] }
+}
+
+test "report: a profit stands next to what left beside the trades, and nothing missing means no warning" {
+    // 1% to an app each way
+    let all = [through_app(1, true, 1_000_000_000, 5_000_000_000, 3_989_995_000), through_app(2, false, 1_010_000_000, 3_989_995_000, 4_989_890_000)]
+    let text = summary(all, .Fifo) ?? fail NotFound {}
+    assert text == "SOL: 0.010000000 profit on what was sold. Not in it: 0.000000000 came and 0.020100000 left beside trades (0.000000000 and 0.020100000 of that together with a trade), and 0.000010000 for the network, without failed transactions. In all the wallet has 0.010110000 less than before\n"
+    let f = files(all, [], .Fifo) ?? fail NotFound {}
+    assert !f.not_included.contains("READ THIS FIRST") && f.not_included.contains("\nmoney left,,So11111111111111111111111111111111111111112,0.010100000,")
+    assert f.not_included.contains("\nall money that left,,So11111111111111111111111111111111111111112,0.020100000,")
+    assert f.profit.contains(",0.010000000,")
+    let missing = files(all, [solana.rpc.Unread.Order { slot: 1 }, solana.rpc.Unread.Order { slot: 2 }], .Fifo) ?? fail NotFound {}
+    assert missing.not_included.contains("signature,explanation\nREAD THIS FIRST,,,,,,,\"2 things in this history could not be read")
+}
+
 test "report: no text can run as a formula, and commas and quotes stay in their cell" {
     assert cell("=1+1") == "'=1+1" && cell("+1") == "'+1" && cell("-1") == "'-1" && cell("@SUM(A1)") == "'@SUM(A1)"
     assert cell("\t=1") == "'\t=1" && cell("\r=1") == "\"'\r=1\"" && cell("\n=1") == "\"'\n=1\""

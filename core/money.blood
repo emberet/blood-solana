@@ -1,0 +1,106 @@
+/// The money that came and went beside a wallet's trades: payments to an app, tips, deposits, and plain
+/// transfers. `solana.profit` leaves all of that out, so a wallet can have a profit there and hold less
+/// than before.
+///
+/// The chain does not say what a payment was for, so nothing here is called a fee, and nothing here
+/// is taken off a profit.
+namespace solana
+
+/// Money that came to a wallet or left it in one transaction, other than by its trades and the
+/// network's fee. It is the difference: if 5 left and 2 came back, it says that 3 left.
+@derive(Copy, Eq)
+pub struct MoneyMove {
+    pub signature: Signature
+    /// Unix time in seconds, when the server knows it.
+    pub time: Option<i64>
+    /// `solana.ids.WRAPPED_SOL` for SOL, or a stablecoin.
+    pub money: Pubkey
+    pub amount: u64
+    pub came: bool
+    /// Whether the wallet also traded in this transaction. A tip or an app's payment often comes with a
+    /// trade, but an app can also take it in a transaction of its own.
+    pub with_trade: bool
+}
+
+/// All that changed how much a wallet has of one kind of money.
+@derive(Copy, Eq)
+pub struct MoneyTotal {
+    /// `solana.ids.WRAPPED_SOL` for SOL, or a stablecoin.
+    pub money: Pubkey
+    /// What all trades took and gave, also those that are no purchase or sale of a token, such as SOL for
+    /// a stablecoin.
+    pub paid: u64
+    pub got: u64
+    /// What came and left beside trades: the sums of `MoneyBesideTrades.moves`.
+    pub came: u64
+    pub left: u64
+    /// The part of `came` and `left` in transactions that also had a trade.
+    pub came_with_trade: u64
+    pub left_with_trade: u64
+    /// What the wallet paid the network, in lamports. 0 for a stablecoin.
+    pub network_fees: u64
+}
+
+/// What the wallet has more than before, or less as a negative number: `got + came - paid - left -
+/// network_fees`. For a complete history in which everything was read, that is what it has now, but
+/// for the network's fees of failed transactions, which a history does not have.
+///
+/// It stops at what an `i64` holds, which is far more lamports than there are.
+pub fn MoneyTotal.change(t: MoneyTotal) -> i64 {
+    let most = std.i64.MAX.to_u64()
+    let more = t.got.saturating_add(t.came)
+    let less = t.paid.saturating_add(t.left).saturating_add(t.network_fees)
+    if more >= less { std.num.min(more - less, most).to_i64() } else { -std.num.min(less - more, most).to_i64() }
+}
+
+@derive(Eq)
+pub struct MoneyBesideTrades {
+    /// In the order of the history. A transaction has at most one for each kind of money.
+    pub moves: Vec<MoneyMove>
+    /// SOL first, and then each stablecoin that the history has.
+    pub totals: Vec<MoneyTotal>
+}
+
+/// Lists the money that moved outside a wallet's trades, and adds it up. Give it the history and the
+/// options that `solana.profit` gets. Of the options it uses only `stablecoins`, and each stays in its own
+/// unit. `.None` if amounts are too large to add up, which no real ones are.
+///
+/// SOL is all that the wallet has: its own, wrapped SOL, and the deposits in its token accounts. So the
+/// deposit for a new token account of its own is not listed, because the wallet still has it and gets it
+/// back when it closes the account. A deposit for an account of somebody else or of a program is
+/// listed as left, and as come if it is paid back.
+pub fn money_beside_trades(history: [WalletActivity], options: ProfitOptions) -> Option<MoneyBesideTrades> {
+    let moves: Vec<MoneyMove> = []
+    let totals: Vec<MoneyTotal> = [no_money(ids.WRAPPED_SOL)]
+    for m in options.stablecoins {
+        if !(totals.any { t => t.money == m }) { totals.push(no_money(m)) }
+    }
+    for a in history {
+        totals[0].network_fees = sum(totals[0].network_fees, a.network_fee)?
+        let with_trade = !a.trades.is_empty()
+        for t in a.trades {
+            for x in mut totals {
+                if t.token_in == x.money { x.paid = sum(x.paid, t.amount_in)? }
+                if t.token_out == x.money { x.got = sum(x.got, t.amount_out)? }
+            }
+        }
+        for m in a.other_moves() {
+            for x in mut totals {
+                if x.money != m.mint { continue }
+                if m.came {
+                    x.came = sum(x.came, m.amount)?
+                    if with_trade { x.came_with_trade = sum(x.came_with_trade, m.amount)? }
+                } else {
+                    x.left = sum(x.left, m.amount)?
+                    if with_trade { x.left_with_trade = sum(x.left_with_trade, m.amount)? }
+                }
+                moves.push(MoneyMove { signature: a.signature, time: a.time, money: m.mint, amount: m.amount, came: m.came, with_trade })
+            }
+        }
+    }
+    let used: Vec<MoneyTotal> = []
+    for t in totals { if t.money == ids.WRAPPED_SOL || t != no_money(t.money) { used.push(t) } }
+    .Some(MoneyBesideTrades { moves, totals: used })
+}
+
+priv fn no_money(money: Pubkey) -> MoneyTotal { MoneyTotal { money, paid: 0, got: 0, came: 0, left: 0, came_with_trade: 0, left_with_trade: 0, network_fees: 0 } }

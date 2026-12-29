@@ -3,10 +3,21 @@
 ///
 ///     blood run examples.profit.main -- PROGRESS_FILE [average] [MINT:FROM:UNITS:LAMPORTS ...]
 ///
-/// Prints one line for each token and kind of money, with tabs between: the token, the money, what
+/// The first line starts with `history` and says whether to trust the rest: `complete`, `not-all-read`
+/// if something could not be read, or `unfinished` if `examples.history` has more to do. Then comes how many
+/// things could not be read, and what that means.
+///
+/// After it comes a line for each token and kind of money, with tabs between: the token, the money, what
 /// was paid and got in all, the units sold, their cost, what they brought, the profit, the units
-/// held and their cost. Lines that start with `flag` tell what is not in those. Every number is in
-/// smallest units. A price says that UNITS of a stablecoin are worth LAMPORTS from the Unix time FROM on.
+/// held and their cost. Lines that start with `flag` tell what is not in those.
+///
+/// `beside` is money that came or left other than by a trade: a payment to an app, a tip, a deposit or a
+/// transfer. The chain does not say which, and no profit has it. `money` adds up each kind of money: what
+/// all trades took and gave, what came and left beside them, the parts of those two that moved in a
+/// transaction with a trade, the network's fees, and what all of that comes to for the wallet.
+///
+/// Every number is in smallest units. A price says that UNITS of a stablecoin are worth LAMPORTS from
+/// the Unix time FROM on. `beside` and `money` do not use it.
 namespace examples.profit
 
 priv struct Problem { text: str }
@@ -31,6 +42,29 @@ priv fn flag_text(f: solana.ProfitFlag) -> str {
         .Mixed { signature, units, came } => "mixed\t$units\t${if came { "came" } else { "went" }}\t$signature"
         .NotInHistory { signature, units } => "not-in-history\t$units\t-\t$signature"
     }
+}
+
+/// The first line: whether the history is whole.
+pub fn status_text(h: solana.rpc.WalletHistory) -> str {
+    let missing = h.unread().len()
+    let p = h.progress()
+    if !p.is_complete {
+        return "history\tunfinished\t$missing\tDo not use these numbers yet: ${p.accounts_listed} of ${p.accounts} accounts listed, ${p.transactions_read} of ${p.transactions} transactions read. Run examples.history again to go on\n"
+    }
+    if missing > 0 { return "history\tnot-all-read\t$missing\tThe numbers can be wrong: $missing of the things in this history could not be read. examples.history lists them\n" }
+    "history\tcomplete\t0\tEverything was read\n"
+}
+
+/// The money beside the trades as text.
+pub fn beside_text(b: solana.MoneyBesideTrades) -> str {
+    let out = ""
+    for m in b.moves {
+        out.push("beside\t${m.amount} ${m.money}\t${if m.came { "came" } else { "left" }}\t${if m.with_trade { "with-trade" } else { "alone" }}\t${m.signature}\n")
+    }
+    for t in b.totals {
+        out.push("money\t${t.money}\t${t.paid}\t${t.got}\t${t.came}\t${t.left}\t${t.came_with_trade}\t${t.left_with_trade}\t${t.network_fees}\t${t.change()}\n")
+    }
+    out
 }
 
 /// The report as text.
@@ -72,8 +106,27 @@ priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { Problem } {
     }
     let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
     let h = solana.rpc.WalletHistory.load(text) catch { e => fail Problem { text: "$path: $e" } }
-    let r = solana.profit(h.activity(), options) ?? fail Problem { text: "the amounts are too large to add up" }
-    report_text(r)
+    let all = h.activity()
+    let r = solana.profit(all, options) ?? fail Problem { text: "the amounts are too large to add up" }
+    let beside = solana.money_beside_trades(all, options) ?? fail Problem { text: "the amounts are too large to add up" }
+    "${status_text(h)}${report_text(r)}${beside_text(beside)}"
+}
+
+/// Tests run from the top of the repository or from this package's folder.
+test "profit: the first line says when something is missing" {
+    provide { std.sys.Host } {
+        let path = "report/sample/progress.txt"
+        let here = if std.sys.Fs.exists(path)? { path.clone() } else { "../$path" }
+        // the sample has one transaction that could not be read
+        let shown = run([here.clone()]) catch { Problem { text } => text }
+        assert shown.starts_with("history\tnot-all-read\t1\t")
+        let text = std.sys.Fs.read_text(here)?
+        let h = solana.rpc.WalletHistory.load(text)?
+        assert status_text(solana.rpc.WalletHistory.new(h.wallet())).starts_with("history\tunfinished\t0\t")
+        // nothing but transactions that were read
+        let whole = solana.rpc.WalletHistory.load(std.text.replace(text, "\tunread\t=HYPERLINK(\"http://example.com\",\"the server's own words, which must not run\")", "\tfailed"))?
+        assert whole.progress().is_complete && status_text(whole).starts_with("history\tcomplete\t0\t")
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {

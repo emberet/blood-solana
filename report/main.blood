@@ -3,7 +3,9 @@
 ///     blood run report.main -- WALLET FOLDER [--average] [--quick] [--offline]
 ///
 /// The folder gets `trades.csv`, `profit.csv` with a line for each token, and `not_included.csv` with
-/// everything that could not be read or is in no profit. It can be stopped at any time: run it again
+/// everything that could not be read or is in no profit, which includes the money that moved beside
+/// trades: payments to an app, tips, deposits and transfers. If something could not be read, the first
+/// line it prints about the result says so, and so does the first one in `not_included.csv`. It can be stopped at any time: run it again
 /// with the same folder and it goes on, from `progress.txt`. After it has finished, that adds what
 /// happened since.
 ///
@@ -86,10 +88,13 @@ priv fn run(t: Task) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clo
     put("${t.folder}/trades.csv", f.trades)?
     put("${t.folder}/profit.csv", f.profit)?
     put("${t.folder}/not_included.csv", f.not_included)?
+    let sums = summary(all, t.method) ?? fail Problem { text: "the amounts are too large to add up" }
+    // first, because all that follows can be wrong for it
+    if unread.len() > 0 { std.sys.Stdio.eprintln("Not everything could be read, so the profit can be wrong. The top of not_included.csv lists what is missing: ${unread.len()}") }
     let trades: u64 = 0
     for a in all { trades += a.trades.len() }
     std.sys.Stdio.eprintln("$trades trades, in ${t.folder}: trades.csv, profit.csv and not_included.csv")
-    if unread.len() > 0 { std.sys.Stdio.eprintln("${unread.len()} things could not be read. They are at the top of not_included.csv, and the profit is without them") }
+    std.sys.Stdio.eprintln(std.text.trim(sums))
     std.sys.Stdio.eprintln("This is arithmetic and not tax advice.")
 }
 

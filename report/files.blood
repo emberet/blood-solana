@@ -7,7 +7,8 @@ namespace report
 pub struct Files {
     pub trades: str
     pub profit: str
-    /// What could not be read, and what is in no profit.
+    /// What could not be read, and what is in no profit. If something could not be read, the first line
+    /// under the names of the columns says so.
     pub not_included: str
 }
 
@@ -98,8 +99,40 @@ priv fn fee_name(k: solana.FeeKind) -> str {
 /// The three files. `.None` if the amounts are too large to add up, which no real ones are.
 pub fn files(all: [solana.WalletActivity], unread: [solana.rpc.Unread], method: solana.CostMethod) -> Option<Files> {
     let report = solana.profit(all, solana.ProfitOptions { method })?
+    let beside = solana.money_beside_trades(all, solana.ProfitOptions {})?
     let k = known_from(all)
-    .Some(Files { trades: trades_file(all, k), profit: profit_file(report, k), not_included: not_included_file(report, unread, k) })
+    .Some(Files { trades: trades_file(all, k), profit: profit_file(report, k), not_included: not_included_file(report, beside, unread, k) })
+}
+
+/// A line for each kind of money, with the profit next to all that is not in it. A profit by itself can
+/// hide that an app took more than the trades made.
+///
+/// SOL is all that the wallet has, with wrapped SOL and the deposits in its own token accounts. `.None` if the amounts are too large to add up.
+pub fn summary(all: [solana.WalletActivity], method: solana.CostMethod) -> Option<str> {
+    let report = solana.profit(all, solana.ProfitOptions { method })?
+    let beside = solana.money_beside_trades(all, solana.ProfitOptions {})?
+    let out = ""
+    for t in beside.totals {
+        for m in MONEY {
+            if m.0 != t.money { continue }
+            let d: Option<u8> = .Some(m.2)
+            let sales = solana.MoneyResult { money: t.money, paid: 0, got: 0, sold: 0, cost: 0, proceeds: 0, held: 0, held_cost: 0 }
+            for x in report.tokens {
+                for r in x.results {
+                    if r.money != t.money { continue }
+                    sales.cost = sales.cost.saturating_add(r.cost)
+                    sales.proceeds = sales.proceeds.saturating_add(r.proceeds)
+                }
+            }
+            out.push("${m.1.upper()}: ${signed(sales.realised(), m.2)} profit on what was sold. Not in it: ${amount(t.came, d)} came and ${amount(t.left, d)} left beside trades")
+            if t.came_with_trade > 0 || t.left_with_trade > 0 { out.push(" (${amount(t.came_with_trade, d)} and ${amount(t.left_with_trade, d)} of that together with a trade)") }
+            if t.network_fees > 0 { out.push(", and ${amount(t.network_fees, d)} for the network, without failed transactions") }
+            let change = t.change()
+            out.push(". In all the wallet has ${if change < 0 { "${signed(change, m.2)[1..]} less" } else { "${signed(change, m.2)} more" }} than before")
+            out.push("\n")
+        }
+    }
+    .Some(out)
 }
 
 priv fn trades_file(all: [solana.WalletActivity], k: Known) -> str {
@@ -152,15 +185,46 @@ priv fn push_line(mut out: str, x: Line, k: Known) {
     out.push("${cell(x.what)},${when(x.time)},$token,$other,$signature,${cell(x.why)}\n")
 }
 
-priv fn not_included_file(r: solana.ProfitReport, unread: [solana.rpc.Unread], k: Known) -> str {
+priv fn not_included_file(r: solana.ProfitReport, beside: solana.MoneyBesideTrades, unread: [solana.rpc.Unread], k: Known) -> str {
     let out = "what,time_utc,token,amount,other_token,other_amount,signature,explanation\n"
+    if unread.len() > 0 {
+        push_line(mut out, Line { what: "READ THIS FIRST", time: .None, token: .None, signature: .None, why: missing_text(unread.len()) }, k)
+    }
     for x in unread { push_line(mut out, unread_line(x, k), k) }
     for t in r.tokens { for f in t.flags { push_line(mut out, flag_line(t.mint, f, k), k) } }
     for x in r.exchanges { push_line(mut out, exchange_line("money exchanged", x, "SOL or a stablecoin was changed for another. That is no profit or loss here", k), k) }
     for x in r.round_trips { push_line(mut out, exchange_line("round trip", x, "One transaction went through several tokens and back to the money it started with. The difference is in no profit", k), k) }
+    for m in beside.moves { push_line(mut out, move_line(m), k) }
+    for t in beside.totals {
+        if t.came > 0 { push_line(mut out, total_line("all money that came", t.money, t.came), k) }
+        if t.left > 0 { push_line(mut out, total_line("all money that left", t.money, t.left), k) }
+    }
     let sol = solana.ids.WRAPPED_SOL
     push_line(mut out, Line { what: "network fees", time: .None, token: .Some(sol), units: r.network_fees, signature: .None, why: "All that the wallet paid the network for the transactions that did something. It is in no profit. Fees of failed transactions are not counted" }, k)
     out
+}
+
+/// What it means that some things could not be read.
+priv fn missing_text(count: u64) -> str {
+    if count == 1 { "1 thing in this history could not be read, so the profit can be wrong. It is in the next line" } else { "$count things in this history could not be read, so the profit can be wrong. They are in the next $count lines" }
+}
+
+priv const SUM: str = "The sum of the lines above for this money. It is in no profit, and the chain does not say what it was for"
+priv const SUM_OF_SOL: str = "The sum of the lines above for SOL. It is in no profit, and the chain does not say what it was for. The deposit in a token account of the wallet's own is not in it, because the wallet still has that"
+
+/// Money beside trades in one transaction. Nothing here says what it was for, because the chain does not.
+priv fn move_line(m: solana.MoneyMove) -> Line {
+    let what = if m.came { "money came" } else { "money left" }
+    let why = if m.with_trade {
+        if m.came { "It came in a transaction with a trade, but not by the trade. It can be a deposit that was paid back, or anything else" } else { "It left in a transaction with a trade, but not by the trade. It can be a payment to an app, a tip, a deposit or anything else" }
+    } else {
+        if m.came { "It came in a transaction without a trade that could be read, such as a transfer" } else { "It left in a transaction without a trade that could be read, such as a transfer" }
+    }
+    Line { what, time: m.time, token: .Some(m.money), units: m.amount, signature: .Some(m.signature), why }
+}
+
+priv fn total_line(what: str, money: solana.Pubkey, units: u64) -> Line {
+    Line { what: what.clone(), time: .None, token: .Some(money), units, signature: .None, why: if money == solana.ids.WRAPPED_SOL { SUM_OF_SOL } else { SUM } }
 }
 
 priv fn exchange_line(what: str, x: solana.MoneyExchange, why: str, k: Known) -> Line {
