@@ -12,7 +12,7 @@ pub const MAINNET: str = "https://api.mainnet-beta.solana.com"
 pub const DEVNET: str = "https://api.devnet.solana.com"
 
 /// How settled an answer must be. `.Processed` can still be undone, and `.Finalized` cannot. On mainnet
-/// `.Finalized` came about 0.05 seconds after `.Confirmed` when this was measured, on 29 December 2026.
+/// `.Finalized` came about 0.04 seconds after `.Confirmed` when this was measured, on 29 December 2026.
 @derive(Copy, Eq)
 pub enum Commitment { Processed, Confirmed, Finalized }
 

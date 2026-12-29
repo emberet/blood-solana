@@ -1,9 +1,11 @@
 /// Saves every trade a wallet made as a CSV file. It only reads.
 ///
-///     blood run examples.history.main -- WALLET trades.csv [PROGRESS_FILE]
+///     blood run examples.history.main -- WALLET trades.csv [PROGRESS_FILE] [--quick]
 ///
 /// With a progress file it can be stopped at any time, and goes on from there when it is run again.
 /// Run it again after it has finished, and it adds what happened since.
+///
+/// With `--quick` it gets many transactions at a time, which only Helius's servers can do.
 ///
 /// It uses Solana's public server, which answers a few requests a second, and each transaction takes
 /// one. To use a provider, put its address in SOLANA_RPC_URL. It is not printed or saved, because it
@@ -106,13 +108,13 @@ priv fn start(wallet: solana.Pubkey, path: Option<str>) -> solana.rpc.WalletHist
     h
 }
 
-priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
+priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>, quick: bool) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Problem } {
     let url = std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET
     let server = solana.rpc.Endpoint.new(url)
     let h = start(wallet, path)?
     let count: u64 = 0
     loop {
-        let more = h.step(server, solana.rpc.HistoryOptions {}) catch {
+        let more = h.step(server, solana.rpc.HistoryOptions { quick }) catch {
             e => {
                 if path is .Some(p) { save(h, p)? }
                 // the address can hold a key
@@ -137,9 +139,11 @@ priv fn run(wallet: solana.Pubkey, target: str, path: Option<str>) needs { http.
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+    let args: Vec<str> = []
+    let quick = false
+    for a in std.os.args() { if a == "--quick" { quick = true } else { args.push(a.clone()) } }
     if args.len() < 2 || args.len() > 3 {
-        std.sys.Stdio.eprintln("usage: history WALLET FILE.csv [PROGRESS_FILE]")
+        std.sys.Stdio.eprintln("usage: history WALLET FILE.csv [PROGRESS_FILE] [--quick]")
         return 2
     }
     let wallet = solana.Pubkey.parse(args[0]) catch {
@@ -150,7 +154,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     }
     let path: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
     try {
-        provide { solana.rpc.Host } { run(wallet, args[1], path)? }
+        provide { solana.rpc.Host } { run(wallet, args[1], path, quick)? }
         0
     } catch {
         Problem { text } => {

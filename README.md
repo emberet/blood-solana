@@ -25,7 +25,22 @@ blood run examples.token.main -- EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
 blood run examples.watch.main -- 20 10
 ```
 
-The last two look up USDC on mainnet, and print up to 20 pump.fun trades as they happen, for at most 10 seconds. [`examples/`](examples/) has more: `trades`, `wallet`, `history`, `profit`, `coins`, `simulate`, `follow` and `yellowstone`.
+The last two look up USDC on mainnet, and print up to 20 pump.fun trades as they happen, for at most 10 seconds. [`examples/`](examples/) has more: `trades`, `wallet`, `known`, `history`, `profit`, `coins`, `simulate`, `follow` and `yellowstone`.
+
+## Make a wallet report
+
+[`report/`](report/) is a program that writes a wallet's trades and profit as files for a spreadsheet:
+
+```sh
+blood run report.main -- WALLET FOLDER
+```
+
+- **`trades.csv`** has a line for each trade, with the time in UTC, both tokens and amounts, the exchange, the fees and the signature. **`profit.csv`** has a line for each token. **`not_included.csv`** has everything that could not be read or is in no profit, with the reason.
+- **It can be stopped.** Run it again with the same folder and it goes on. After it has finished, that adds what is new. No report is written for a history that is not complete.
+- **It runs on your computer** and sends the wallet's address to one server: Solana's own, or the one in `SOLANA_RPC_URL`. It never asks for a private key or recovery words.
+- Amounts are exact, but a spreadsheet can round long numbers when it shows them. Fees of failed transactions are not counted. **This is arithmetic, not tax advice.**
+
+[`report/sample/`](report/sample/) has the files for a made-up wallet. `--average` uses the average cost and not first in, first out, and `--quick` is for [Helius](#read-a-wallets-history).
 
 ## Add it to a project
 
@@ -55,7 +70,9 @@ fn send_sol(from: solana.Pubkey, to: solana.Pubkey, blockhash: solana.Pubkey) ->
 
 The result has a blank signature, in the base64 form wallets take.
 
-To fit more accounts, read a lookup table with `solana.LookupTable.parse` and build with `solana.Message.build_with_tables`.
+**For new code, use v1:** `solana.Message.build_v1` takes the fee and the limits as settings, needs no lookup tables, and has room for 4,096 bytes. Solana has [a proposal to remove v0](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0741-remove-transaction-v0.md). v0 and legacy stay here.
+
+A v1 message may have 64 accounts. [SIMD-0596](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0596-increase-txv1-account-lock-limit-to-96.md) raises that to 96, but was not on yet on mainnet on 29 December 2026. When it is, give `solana.V1_ACCOUNTS_SIMD_0596` to `Message.build_v1_up_to`. To fit more accounts into v0, read a lookup table with `solana.LookupTable.parse` and build with `solana.Message.build_with_tables`.
 
 ## Read trades
 
@@ -89,6 +106,18 @@ fn show_wallet(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.
 
 It covers both token programs. SOL itself is `Endpoint.balance`. A wallet with more than about 20,000 token accounts is too much for one reply, and gives an error.
 
+**Not every server can do this.** It needs `getTokenAccountsByOwner`, which Solana's own server software [drops in version 5.0](https://github.com/anza-xyz/agave/blob/master/CHANGELOG.md). On a server without it, the error names the method, and `Error.is_missing_method` is true. Then use a provider that still has it, or ask for tokens you know, which works everywhere:
+
+```blood
+fn show_known(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    for h in server.holdings_of(wallet, [solana.ids.USDC, solana.ids.USDT])? {
+        std.sys.Stdio.write_out("${h.amount} of ${h.mint}\n")?
+    }
+}
+```
+
+`holdings_of` looks only at the wallet's standard account for each token. It misses what is in any other token account, so it never shows that a wallet holds nothing else.
+
 ## Read a wallet's history
 
 `WalletHistory` finds every transaction of a wallet, also those that mention only one of its token accounts, and gives its trades in order, each once.
@@ -111,6 +140,8 @@ blood run examples.history.main -- WALLET trades.csv progress.txt
 ```
 
 - **It takes time.** Each transaction is one request, and Solana's free server answers about one a second. It waits when the server says there are too many. A provider's server is faster: put its address in `SOLANA_RPC_URL`.
+- **It is quicker on Helius:** with `HistoryOptions { quick: true }`, or `--quick` for the example, it first gets up to 1,000 transactions at a time with Helius's own `getTransactionsForAddress`. That costs [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress). Then it lists everything as it does without this and reads what is missing, such as token accounts before December 2022, so the result is the same. Other servers do not have it.
+- **It needs `getTokenAccountsByOwner`**, as [above](#list-a-wallet). On a server without it, it fails at once and never counts as complete.
 - **`unread` tells what is missing:** transactions that the server does not have, stretches where a token account changed in between, and exchanges by means that this library does not read.
 - **Trades that an app makes from its own account** count as the wallet's if one instruction shows what the wallet gave and got. Otherwise they are in `unread`.
 - Before December 2022, servers do not say who owned a token account, so older history is not complete. A wallet with more than about 30,000 token accounts gives an error.
@@ -169,6 +200,8 @@ Solana's servers know only the lowest fee that got into each block, which is oft
 Calls need `http.Client`. Provide `solana.rpc.Host` in `main`, and `http.Client.Stub` in tests. [`examples/token.blood`](examples/token.blood) is a whole program, and [`rpc/rpc_tests.blood`](rpc/rpc_tests.blood) shows the stub.
 
 `solana.rpc.Host` prefers IPv4. Blood 0.0.23 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
+
+**Answers are final by default.** `Endpoint` asks for `.Finalized`, which cannot be undone. On mainnet that came 0.04 seconds after `.Confirmed` (the middle of 211 slots on 29 December 2026). For `.Confirmed`, write `Endpoint { commitment: .Confirmed, ..Endpoint.new(url) }`.
 
 ## Follow the chain live
 
@@ -293,6 +326,14 @@ The tests also compare built messages, lookup tables, derived addresses, token a
 - Trades on other venues, except inside a Jupiter route
 - Yellowstone's blocks, entries and filters by cuckoo hash
 - Signing and sending, which are left out on purpose
+
+## Changes in 0.5.0
+
+- New: the [wallet report](#make-a-wallet-report), `Endpoint.holdings_of`, `HistoryOptions.quick`, `Error.is_missing_method` and `Message.build_v1_up_to`.
+- **`Endpoint` and Yellowstone's `Filters` now ask for `.Finalized` by default**, and not `.Confirmed`. Calls that cannot use `.Processed` ask for `.Finalized` too. To keep the old way, set `commitment: .Confirmed`.
+- `HistoryOptions` has a new field, `quick`. Code that names every field needs it.
+- A server that does not have a method gives an error that names it, with the same code as before, -32601. A wallet history then stops at once and does not try again.
+- Histories saved by 0.4.0 still open. One that was read with `quick` does not open in 0.4.0.
 
 ## Changes in 0.4.0
 

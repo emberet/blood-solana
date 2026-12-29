@@ -41,6 +41,12 @@ fn follow(server: solana.rpc.Endpoint, address: solana.Pubkey) needs { solana.rp
     }
 }
 
+fn show_known(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    for h in server.holdings_of(wallet, [solana.ids.USDC, solana.ids.USDT])? {
+        std.sys.Stdio.write_out("${h.amount} of ${h.mint}\n")?
+    }
+}
+
 fn show_history(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
     let h = solana.rpc.WalletHistory.new(wallet)
     h.read(server, solana.rpc.HistoryOptions {})?
@@ -85,6 +91,6 @@ test "readme: the examples in the README are these ones" {
             assert code.contains(part[..end])
             count += 1
         }
-        assert count == 8
+        assert count == 9
     }
 }
