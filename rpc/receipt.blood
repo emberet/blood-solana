@@ -12,6 +12,9 @@ priv const MAX_INNER: u64 = 256
 /// accounts, and numbers them with one byte: `collect_balances` in Agave's svm/src/transaction_balances.rs.
 priv const MAX_BALANCES: u64 = 256
 
+/// The most accounts of one instruction to read. A transaction states their number in 16 bits.
+priv const MAX_ACCOUNTS: u64 = 0xffff
+
 /// Everything the chain recorded about a transaction that landed, or `.None` if the server does not
 /// have it. `solana.Receipt.trades` reads the trades from it.
 pub fn Endpoint.receipt(e: Endpoint, signature: solana.Signature) -> Option<solana.Receipt> needs { http.Client } fails { Error } {
@@ -145,7 +148,10 @@ priv fn as_inner(c: std.json.Cursor, under: u64) -> solana.InnerInstruction fail
     let program_index = as_byte(c.field("programIdIndex")?)?
     let accounts: Vec<u8> = []
     let list = c.field("accounts")?
-    while list.next_elem()? is .Some(x) { accounts.push(as_byte(x)?) }
+    while list.next_elem()? is .Some(x) {
+        if accounts.len() == MAX_ACCOUNTS { fail Error.BadReply("more accounts than an instruction can have") }
+        accounts.push(as_byte(x)?)
+    }
     let data = solana.base58.decode_within(c.field("data")?.as_str()?, MAX_DATA_TEXT) catch {
         _ => fail Error.BadReply("instruction data is not base58, or is too long")
     }

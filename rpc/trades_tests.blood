@@ -501,3 +501,14 @@ test "receipt: a list of token balances is one for each account at most" {
         }
     }
 }
+
+test "receipt: an instruction with more accounts than one can have is refused" {
+    for count in [65_535u64, 65_536] {
+        let many: Vec<str> = []
+        for _ in 0..count { many.push("1") }
+        let inner = "[{\"index\":0,\"instructions\":[{\"programIdIndex\":1,\"accounts\":[${std.text.join(many, ",")}],\"data\":\"\",\"stackHeight\":2}]}]"
+        let text = provide { std.sys.Host } { changed("\"innerInstructions\":", "\"innerInstructions\":$inner,\"notUsed\":")? }
+        let read = try read_receipt(std.bytes.of_str(text))
+        if count == 65_535 { assert read is .Ok(.Some(r)) && r.inner[0].instruction.accounts.len() == count } else { assert read is .Err(_) }
+    }
+}
