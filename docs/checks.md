@@ -2,17 +2,25 @@
 
 The newest version comes first. Older checks still hold for what did not change since.
 
-## For 0.6.0, on TODO(builder): the date
+## For 0.6.0, on 30 December 2026
 
-TODO(builder): fill in every number marked TODO from a run on mainnet, or take the line out. Nothing marked TODO was done yet.
+On Solana's public server only. No provider's server was used, paid or free. Blood 0.0.27, on macOS.
 
-- **Nothing changed by accident:** 68,000 damaged copies of the 381 saved transactions give the same trades, fees and activity as with 0.5.1, for up to four wallets each.
-- **Transfers:** in 365 saved transactions, what came and left by transfers is exactly what each owner's balance changed by, for 2,206 balances (`tools/transfer_check.py`). On new mainnet transactions: TODO transactions, TODO balances.
-- **Raydium CLMM's router:** only made-up transactions, with one to three pools, a token that keeps a fee, and a way back to the first token. `tools/trade_check.py` agrees with each. On mainnet: TODO signatures of `swap_router_base_in`.
-- **Names:** 12 saved mints. On mainnet: TODO mints, compared with TODO second source.
-- **Quick history:** pretend servers with pages of 100, ones that refuse, and ones that lack things. With Helius: TODO. **Not tried:** Triton, QuickNode, Alchemy and Shyft.
-- **Failed fees:** pretend servers. A real wallet: TODO failed transactions, TODO lamports, with `tools/profit_check.py --chain`.
+- **Reading transactions:** 915 from two new mainnet blocks read the same as with Solana's own code, and so did 20,000 damaged ones wherever both accept them (`tools/compare.py`).
+- **Nothing changed by accident:** 68,000 damaged copies of saved transactions give the same trades, fees, activity and errors as with 0.5.1. So did 102,000 on an earlier build of the same day.
+- **Trades:** 3,126 in 19,606 mainnet transactions, all 13 venues included. LaunchLab has only 10 of them. 0.5.1 gives the same, except for one Jupiter route that it left out. `tools/trade_check.py` cannot prove 6 transactions, where a token that keeps a fee came in several parts to an account that was closed again. This library leaves a trade out in each of those. Two Jupiter round trips that name an account that got nothing are left out as well.
+- **Raydium CLMM's router:** four real swaps, all by one wallet, from USDT and through two pools. The balances prove each. No real one through a single pool or with a token that keeps a fee was found, so those were only tried with made-up transactions.
+- **Transfers:** in 14,221 mainnet transactions, what came and left by transfers is what each owner's balance changed by, for all but one of 12,022 balances that changed (`tools/transfer_check.py`). In that one, a new position's token account was given to another owner after its token came, which is no transfer. A second decoder, written apart from this one, agrees on both wallets, the token and the amount for 1,136 sends of SOL, 1,813 of tokens and 357 closed accounts. 941 fees that were worked out from balances are what the tokens' own settings say. For SOL, everything that transfers do not explain was moved by programs from accounts of their own. **Never seen on mainnet,** and only tried with made-up ones or not at all: nonce withdrawals, transfers with a seed, burns that a mint has a say in, and an owner that changes before a transfer.
+- **Names:** 1,238 mints read the same as with a separate program in Python (`tools/name_check.py`). For 826 of them Jupiter's list was asked too: 661 the same, 50 without a name in both, 14 that Jupiter names otherwise, 3 that only Jupiter names, and 98 that it does not list.
+- **Wallet histories:** three wallets with 183, 111 and 362 transactions give the same files in 0.5.1 and 0.6.0, byte for byte. The first took 445 requests and not 316, because it has 129 token accounts. How much longer that takes was not measured. The replies were saved first, because the server refused `getTransaction` for long stretches.
+- **Failed fees:** 204 failed transactions in two wallets, 202 of them paid by the wallet itself, for 2,209,094 lamports. Each is the fee that the chain recorded.
+- **Quick history:** pretend servers with pages of 100, ones that refuse, and ones that lack things. **Not tried:** Helius with this version, Triton, QuickNode, Alchemy and Shyft.
 - **Amounts:** 10,000 random amounts, with up to 255 decimals, are written as Python's `decimal` does, with and without the zeros at the end. For 10,000 random texts, 5,178 of them amounts and the others not, `parse_units` gives the same number or refuses as it should. The files in `report/sample` and those of 400 made-up histories are the same, byte for byte, as before the four copies of that code became one.
+- **Compressed replies:** a block of 4,080,442 bytes came as 1,302,484 with gzip, and 11 transactions at 38% of their size. After unpacking they are the same.
+- **Streams:** `examples/coins` told all 32 launches of a minute on mainnet. `examples/watch` told the same as the blocks in 4 of 6 slots, and the server sent the other 2 twice. A recorder without Blood saw the same from the server. The example leaves out what comes twice now: in 40 seconds it printed 2,484 trades.
+- **TLS:** a certificate from an unknown authority and a server with TLS 1.2 only are refused for requests, streams and Yellowstone.
+- **Yellowstone:** a pretend server only. **It was not run against any provider's server.**
+- **Old code:** 0.5.1's own examples, report and benchmark compile and pass with only the Blood version and the grants changed, and its README code compiles. No public name was removed. Histories saved by 0.4.0, 0.5.0 and 0.5.1 open and go on.
 
 ## For 0.5.1, on 30 December 2026
 
