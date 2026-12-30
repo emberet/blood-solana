@@ -430,7 +430,6 @@ priv fn add_arrivals(r: Receipt, mut steps: Vec<Step>) {
     if !(steps.any { s => s.program == ids.TOKEN_2022 }) { return }
     // what came to each account and left it, how often, and whether all of that can be told
     let sums: Vec<(u64, u64, u64, bool)> = []
-    for _ in 0..256u64 { sums.push((0, 0, 0, true)) }
     let dests: Vec<Option<u64>> = Vec.with_capacity(steps.len())
     for i in 0..steps.len() {
         let .Some(m) = move_in(steps, i) else {
@@ -439,18 +438,20 @@ priv fn add_arrivals(r: Receipt, mut steps: Vec<Step>) {
         }
         dests.push(m.dest)
         if m.dest is .Some(to) {
+            make_room(mut sums, to)
             let (came, left, times, is_known) = sums[to]
             let all: Option<u64> = if m.amount is .Some(n) { sum(came, n) } else { .None }
             sums[to] = (all ?? 0, left, times + 1, is_known && all.is_some())
         }
         if m.source is .Some(from) {
+            make_room(mut sums, from)
             let (came, left, times, is_known) = sums[from]
             let all: Option<u64> = if m.amount is .Some(n) { sum(left, n) } else { .None }
             sums[from] = (came, all ?? 0, times, is_known && all.is_some())
         }
     }
-    let found: Vec<Option<Arrivals>> = []
-    for k in 0..256u64 {
+    let found: Vec<Option<Arrivals>> = Vec.with_capacity(sums.len())
+    for k in 0..sums.len() {
         let (sent, left, times, is_known) = sums[k]
         found.push(if times > 0 && is_known { arrivals_at(r, k, sent, left, times) } else { .None })
     }
@@ -458,6 +459,9 @@ priv fn add_arrivals(r: Receipt, mut steps: Vec<Step>) {
         if dests[i] is .Some(to) { steps[i].arrivals = found[to] }
     }
 }
+
+/// Makes the list long enough for this account. One byte numbers it, so that is 256 at most.
+priv fn make_room(mut sums: Vec<(u64, u64, u64, bool)>, account: u64) { while sums.len() <= account { sums.push((0, 0, 0, true)) } }
 
 priv fn arrivals_at(r: Receipt, account: u64, sent: u64, left: u64, times: u64) -> Option<Arrivals> {
     let end = sum(held(r.tokens_after, account), left)?

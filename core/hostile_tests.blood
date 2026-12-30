@@ -61,9 +61,10 @@ test "hostile: what a token kept is the same as when each move is looked at by i
         let r = plain_swap()
         r.inner = []
         let huge = rng.below(20) == 0
+        let places: [u8; 6] = if rng.below(2) == 0 { [1, 2, 3, 4, 5, 6] } else { [1, 2, 14, 15, 200, 255] }
         for _ in 0..1 + rng.below(6) {
-            let from = (1 + rng.below(6)).to_u8()
-            let to = (1 + rng.below(6)).to_u8()
+            let from = places[rng.below(6)]
+            let to = places[rng.below(6)]
             let n = if huge { std.u64.MAX - rng.below(3) } else { rng.below(5) }
             let data: Vec<u8> = [[3u8, 7, 8, 45, 17][rng.below(5)]]
             data.push_bytes(sends(n)[1..])
@@ -72,7 +73,7 @@ test "hostile: what a token kept is the same as when each move is looked at by i
         }
         r.tokens_before = []
         r.tokens_after = []
-        for k in 1u8..7 {
+        for k in places {
             if rng.below(4) > 0 { r.tokens_before.push(holds(k, MINT_A, rng.below(9))) }
             if rng.below(4) > 0 { r.tokens_after.push(holds(k, MINT_A, rng.below(9))) }
         }
@@ -90,6 +91,23 @@ test "hostile: what a token kept is the same as when each move is looked at by i
         }
     }
     assert told > 20 && taxed > 5
+}
+
+test "hostile: account numbers past the last key count like others, and name no trade" {
+    // the swap's own keys end at 14, and 255 is the highest number that a byte holds
+    for (from, to) in [(TRADER_A, 15u8), (15, POOL_A), (TRADER_A, 255), (255, POOL_A), (255, 255), (200, 254)] {
+        let r = plain_swap()
+        assert r.key(to.to_u64()).is_none() || r.key(from.to_u64()).is_none()
+        r.inner[0].instruction = ran(TOKEN_2, [from, to, TRADER], sends(100))
+        r.tokens_before = [holds(from, MINT_A, 100)]
+        r.tokens_after = [holds(to, MINT_A, 97)]
+        let steps = steps_of(r) ?? fail NotFound {}
+        let m = move_in(steps, 1) ?? fail NotFound {}
+        assert mint_of_move(r, m) == .Some(addr(MINT_A)) && after_tax(m, 100) == after_tax_slowly(r, steps, to.to_u64(), 100)
+        if from != to { assert after_tax(m, 100) == .Some(97) }
+        assert r.trades().is_empty() && r.instructions().is_none() && r.transfers().is_some()
+        assert r.activity(addr(TRADER), .None).trades.is_empty()
+    }
 }
 
 test "hostile: transfers of the largest receipt take no time either" {
