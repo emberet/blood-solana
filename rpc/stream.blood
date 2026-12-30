@@ -1,8 +1,9 @@
 /// Following Solana live over one WebSocket: accounts, logs, signatures and slots as they change.
 ///
-/// Events can be missed, and nothing marks the gap. Solana sends each one once and keeps none, so
-/// whatever happens between two streams never arrives, and a server may also drop a reader that
-/// falls behind. A stream never reconnects on its own: every call fails once the connection is
+/// Events can be missed, and nothing marks the gap. Solana keeps none, so whatever happens between two
+/// streams never arrives, and a server may also drop a reader that falls behind. An event can also come
+/// twice: Solana's public server sends all of some slots two or three times. Go by the signature before
+/// adding anything up. A stream never reconnects on its own: every call fails once the connection is
 /// gone. After opening another, read the state again with `Endpoint.account`,
 /// `Endpoint.signatures_for` or `Endpoint.transaction` if a gap matters. `HealingStream` does all that.
 ///
@@ -99,6 +100,8 @@ priv fn show_broken(e: http.WsConnError, mut s: str) {
         }
         .Protocol(.TooLarge { max, .. }) => s.push("a message is over the limit of $max bytes")
         .Transport(.Insecure { .. }) => s.push("plain ws:// needs the `local` option")
+        // how Solana's public server ends a stream: with the code 1006, which must not be sent
+        .Protocol(.MalformedFrame) => s.push("the server ended the stream, or sent something that WebSocket does not allow")
         .Transport(.Tls { err }) => s.push(tls_text(err))
         .Protocol(.BadUpgrade { status, .. }) if status != 0 => {
             s.push("the server answered HTTP $status instead of opening a stream")

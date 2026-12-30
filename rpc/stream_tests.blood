@@ -700,6 +700,19 @@ test "stream: a connection that just ends is an error too" {
     }
 }
 
+test "stream: an end with a code that must not be sent is an end, and says so" {
+    provide { FakeHost } {
+        // as Solana's public server sent it on 30 December 2026: 1006 and "unexpected EOF"
+        let s = slot_stream(StreamOptions {}, [slot_event(5)])?
+        defer s.close()
+        later(0, close_frame(1006, "unexpected EOF"))
+        assert s.next(in_ms(1_000))?.is_some()
+        let .Err(e) = try s.next(in_ms(1_000)) else { fail NotFound {} }
+        assert "$e" == "the server ended the stream, or sent something that WebSocket does not allow"
+        assert !s.is_open()
+    }
+}
+
 priv fn said(move err: tls.Error) -> str { "${StreamError.Broken { error: .Transport(.Tls { err }) }}" }
 
 test "stream: a server without TLS 1.3 or with a certificate nobody knows is named as that" {
