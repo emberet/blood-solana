@@ -1,0 +1,70 @@
+/// Servers that send compressed replies, and get it wrong.
+namespace solana.rpc
+
+@derive(Copy, Eq)
+priv enum Wrong { No, CutShort, Garbage, NotPacked, OtherName, Twice }
+
+/// `AsksChain` for a server that packs its replies if the client lets it. Each `one_in`th is wrong.
+priv layer PacksReplies(wrong: Wrong, one_in: u64): http.Client needs { http.Client, http.ClientStubCtrl, FakeChain } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text: str = match req.body {
+            .Json(data) => data.clone()
+            _ => ""
+        }
+        let from = (text.find("\"method\":\"") ?? 0) + 10
+        let rest = text[from..]
+        let method = rest[..rest.find("\"") ?? 0]
+        let params = rest[(rest.find("\"params\":") ?? 0) + 9..]
+        let (status, reply, _) = FakeChain.reply(method.clone(), params.clone())
+        let headers = http.ClientHeaders.new()
+        let body = std.bytes.of_str(reply)
+        if (req.headers.get("Accept-Encoding") ?? "").contains("gzip") {
+            let kind: Wrong = if FakeChain.count() % one_in == 0 { wrong } else { .No }
+            let packed = std.compress.gzip.compress(std.bytes.of_str(reply).view_of())
+            body = match kind {
+                .No | .OtherName | .Twice => packed
+                .CutShort => packed.slice(0, packed.len() - 4)
+                .Garbage => [0u8, 1, 2].to_vec()
+                .NotPacked => std.bytes.of_str(reply)
+            }
+            headers.set("Content-Encoding", if kind == .OtherName { "br" } else if kind == .Twice { "gzip, gzip" } else { "gzip" }) catch { _ => () }
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(.Post), matcher: .Any, reply: .Ok { status, headers, body } })
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// What reading a short chain comes to.
+priv fn read_packed(wrong: Wrong, one_in: u64) -> str {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, PacksReplies(wrong, one_in) } {
+        FakeChain.start(short_chain(), [1], 1)
+        let h = WalletHistory.new(who(0))
+        let end = match try h.read(HERE, HistoryOptions {}) {
+            .Ok(_) => "read"
+            .Err(e) => "stopped: $e"
+        }
+        "$end, ${if h.progress().is_complete { "complete" } else { "not complete" }}, ${h.unread().len()} unread, ${FakeChain.count()} asked"
+    }
+}
+
+test "compressed replies: a wrong one is asked for again without, and stops nothing and marks nothing unread" {
+    assert read_packed(.No, 1) == "read, complete, 0 unread, 9 asked"
+    for w in [Wrong.CutShort, .Garbage, .NotPacked, .OtherName, .Twice] {
+        assert read_packed(w, 1) == "read, complete, 0 unread, 18 asked"
+        assert read_packed(w, 3) == "read, complete, 0 unread, 13 asked"
+    }
+}
+
+test "compressed replies: one that is too long unpacked is too long, and is not asked for twice" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, PacksReplies(.No, 1) } {
+        let long = "\"${std.text.repeat("a", 100_000)}\""
+        FakeChain.start([], [], 1)
+        FakeChain.plan(Planned { method: "getSlot", status: 200, reply: long, times: 9 })
+        // it is under 1,000 bytes as it comes
+        assert (try ask_up_to(HERE, "getSlot", "[]", 10_000)) is .Err(fault) && is_too_long(fault.error)
+        assert FakeChain.count() == 1
+        assert ask_up_to(HERE, "getSlot", "[]", 100_002)?.len() == 100_002
+    }
+}

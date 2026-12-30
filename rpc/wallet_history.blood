@@ -19,9 +19,10 @@ pub struct HistoryOptions {
     /// The least time between two requests. It grows by itself when the server says that there are
     /// too many, and shrinks again when it does not.
     pub least_pause_ms: u64 = 0
-    /// Gets most transactions many at a time, with `getTransactionsForAddress`. Only Helius's servers
-    /// have it, and it costs credits there. After that everything is listed as it is without this, and
-    /// what did not come is read one at a time. So the result is the same, only sooner.
+    /// Gets most transactions many at a time, with `getTransactionsForAddress`. That is no part of Solana's
+    /// own server software, but Helius, Triton, QuickNode, Alchemy and Shyft document it, and it can cost
+    /// more there. After that everything is listed as it is without this, and what did not come is read one
+    /// at a time. So the result is the same, only sooner.
     pub quick: bool = false
 }
 
@@ -111,6 +112,8 @@ pub struct WalletHistory {
     priv next_list: u64
     /// Slots whose order the server could not say.
     priv unordered: Vec<u64>
+    /// Slots whose order is still to be asked, newest first, so that not every answer needs a new sort.
+    priv to_order: Vec<u64>
     priv is_ordered: bool
     /// The time between requests that the server seems to like, and when the last one was.
     priv pause_ns: u64
@@ -118,13 +121,16 @@ pub struct WalletHistory {
     /// How many transactions a server lists at once.
     priv page_size: u64
     priv quick: Quick
+    /// What the wallet paid for the failed ones, by their place in `entries`, and whether to save that.
+    priv fees: Map<u64, u64>
+    priv keeps_fees: bool
 }
 
 pub fn WalletHistory.new(wallet: solana.Pubkey) -> WalletHistory {
     let h = WalletHistory {
         wallet, lists: [], list_of: .new(), entries: [], entry_of: .new(), activities: [], has_accounts: false
-        next_entry: 0, next_list: 0, unordered: [], is_ordered: false, pause_ns: 0, asked_at: 0, page_size: MOST_LISTED
-        quick: Quick {}
+        next_entry: 0, next_list: 0, unordered: [], to_order: [], is_ordered: false, pause_ns: 0, asked_at: 0, page_size: MOST_LISTED
+        quick: Quick {}, fees: .new(), keeps_fees: false
     }
     h.add_list(wallet)
     h
@@ -212,6 +218,7 @@ pub fn WalletHistory.refresh(mut h: WalletHistory) {
     for x in h.entries { newest = std.num.max(newest, x.info.slot) }
     h.quick = Quick { from: newest }
     h.unordered = []
+    h.to_order = []
     h.next_list = 0
     h.next_entry = 0
     h.has_accounts = false
@@ -223,8 +230,8 @@ priv fn find_place(mut h: WalletHistory) {
     while h.next_list < h.lists.len() && h.lists[h.next_list].is_done { h.next_list += 1 }
     while h.next_entry < h.entries.len() && !(h.entries[h.next_entry].reading is .Waiting) { h.next_entry += 1 }
     if h.next_list < h.lists.len() || h.next_entry < h.entries.len() { return }
-    let (_, unknown) = h.sorted()
-    h.is_ordered = unknown.is_none()
+    let (_, unknown) = sorted(h)
+    h.is_ordered = unknown.is_empty()
 }
 
 // ---- asking ----
@@ -277,6 +284,17 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
                     h.quick.size /= 2
                     continue
                 }
+                // the server understands the method and not this question: its pages are shorter, or it cannot
+                // look through the token accounts. The other way finds everything without it.
+                if trouble_of(fault) is .Refused {
+                    if h.quick.size <= FIRST_PAGE {
+                        h.quick.is_done = true
+                        return
+                    }
+                    h.quick.size = FIRST_PAGE
+                    h.quick.largest = FIRST_PAGE
+                    continue
+                }
                 tries += 1
                 let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
@@ -291,14 +309,20 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
         if k == h.entries.len() {
             h.entry_of.insert(signature, k)
             h.entries.push(Entry { info: x.info.clone(), reading: .Waiting, place: .None })
-            h.is_ordered = false
+            h.order_again()
         }
-        if h.entries[k].place.is_none() { h.entries[k].place = x.place }
+        if h.entries[k].place.is_none() && x.place.is_some() {
+            h.entries[k].place = x.place
+            h.order_again()
+        }
+        // a list can have told already that it failed, but not what it cost
+        if x.receipt.failed && h.entries[k].reading is .Failed { h.fees.insert(k, fee_paid_by(x.receipt, h.wallet)) }
         if !(h.entries[k].reading is .Waiting) && !(h.entries[k].reading is .Unread { .. }) { continue }
         has_new = true
-        h.is_ordered = false
+        h.order_again()
         if x.receipt.failed {
             h.entries[k].reading = .Failed
+            h.fees.insert(k, fee_paid_by(x.receipt, h.wallet))
             continue
         }
         for a in x.receipt.accounts_of(h.wallet) { h.add_list(a) }
@@ -313,7 +337,7 @@ priv fn WalletHistory.quick_page(mut h: WalletHistory, e: Endpoint, options: His
     h.quick.empty = if has_new { 0 } else { h.quick.empty + 1 }
     if page.next.is_none() || page.next == h.quick.token || h.quick.empty > MOST_EMPTY { h.quick.is_done = true }
     h.quick.token = page.next.clone()
-    if page.bytes < SMALL_REPLY { h.quick.size = std.num.min(h.quick.size * 2, LARGEST_PAGE) }
+    if page.bytes < SMALL_REPLY { h.quick.size = std.num.min(h.quick.size * 2, h.quick.largest) }
 }
 
 /// Finds the token accounts that the wallet has now, empty ones included.
@@ -402,12 +426,13 @@ priv fn WalletHistory.list_page(mut h: WalletHistory, e: Endpoint, options: Hist
             h.entry_of.insert(signature, k)
             let reading: Reading = if s.failed { .Failed } else { .Waiting }
             h.entries.push(Entry { info: s, reading, place: .None })
-            h.is_ordered = false
+            h.order_again()
         }
         h.lists[i].fresh.push(k)
     }
-    // the wallet's own list goes on until there is nothing, because some servers give short pages
-    if count == 0 || (count < h.page_size && i > 0) {
+    // Only an empty page is the end. Some servers give fewer than were asked for, and a list that stops there
+    // can look whole: an account that was empty at that point hides what came before.
+    if count == 0 {
         let all = h.lists[i].fresh.clone()
         for k in h.lists[i].order { all.push(k) }
         h.lists[i].order = all
@@ -430,43 +455,112 @@ priv fn whole_receipt(e: Endpoint, signature: solana.Signature) -> Option<solana
 priv fn WalletHistory.read_entry(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
     let k = h.next_entry
     let signature = h.entries[k].info.signature
+    let reading: Reading = match h.fetch(e, options, signature)? {
+        .Found { receipt } if receipt.can_read_trades() => {
+            for a in receipt.accounts_of(h.wallet) { h.add_list(a) }
+            h.activities.push(receipt.activity(h.wallet, h.entries[k].info.block_time))
+            .Read { at: h.activities.len() - 1 }
+        }
+        .Found { receipt } => {
+            for a in receipt.accounts_of(h.wallet) { h.add_list(a) }
+            .Unread { why: UNCLEAR_TRADES }
+        }
+        .Not { why } => .Unread { why: why.clone() }
+    }
+    h.entries[k].reading = reading
+    h.next_entry += 1
+}
+
+/// A transaction, or why the server has no answer for it that can be read.
+priv enum Fetched {
+    Found { receipt: solana.Receipt }
+    Not { why: str }
+}
+
+/// Asks for one transaction until there is an answer about it. It fails for what is wrong with the server.
+priv fn WalletHistory.fetch(mut h: WalletHistory, e: Endpoint, options: HistoryOptions, signature: solana.Signature) -> Fetched needs { http.Client, std.sys.Clock } fails { Error } {
     let tries: u64 = 0
     // answers about this transaction, and not about the server
     let denials: u64 = 0
     let most_denials = std.num.min(options.most_tries, 3)
-    let reading: Reading = loop {
+    loop {
         h.take_turn(options)
         tries += 1
         match try whole_receipt(e, signature) {
-            .Ok(.Some(r)) => {
+            .Ok(.Some(receipt)) => {
                 h.answered()
-                for a in r.accounts_of(h.wallet) { h.add_list(a) }
-                if !r.can_read_trades() { break .Unread { why: UNCLEAR_TRADES } }
-                h.activities.push(r.activity(h.wallet, h.entries[k].info.block_time))
-                break .Read { at: h.activities.len() - 1 }
+                return .Found { receipt }
             }
             .Ok(.None) => {
                 h.answered()
                 // it is final, so a server that has it at all has it now. But one of several behind
                 // the same address can be slower.
                 denials += 1
-                if denials >= most_denials { break .Unread { why: "the server does not have it" } }
+                if denials >= most_denials { return .Not { why: "the server does not have it" } }
                 std.sys.Clock.sleep(std.time.nanos(options.first_wait_ms.saturating_mul(1_000_000)))
             }
             .Err(fault) => {
-                if is_other_version(fault.error) { break .Unread { why: "${fault.error}" } }
+                if is_other_version(fault.error) { return .Not { why: "${fault.error}" } }
                 // what is wrong with this one transaction must not hold up the others
                 let trouble = trouble_of(fault)
                 if trouble is .Unclear { denials += 1 }
-                if trouble is .Refused || (trouble is .Unclear && denials >= most_denials) { break .Unread { why: "${fault.error}" } }
+                if trouble is .Refused || (trouble is .Unclear && denials >= most_denials) { return .Not { why: "${fault.error}" } }
                 let ns = h.wait_after(fault, tries, options) ?? fail fault.error
                 std.sys.Clock.sleep(std.time.nanos(ns))
             }
         }
     }
-    h.entries[k].reading = reading
-    h.next_entry += 1
 }
+
+// ---- fees of failed transactions ----
+
+/// What a wallet's failed transactions cost it.
+@derive(Copy, Eq)
+pub struct FailedFees {
+    /// How many transactions that name the wallet, or one of its token accounts, failed.
+    pub failed: u64 = 0
+    /// For how many of them the fee is known. If this is less than `failed`, `lamports` can be too low.
+    pub known: u64 = 0
+    /// What this wallet paid for those. If another one paid the fee, it is 0 for this one.
+    pub lamports: u64 = 0
+}
+
+/// The fees that the wallet paid for transactions that failed. They are in no other result: `activity` has
+/// only transactions that changed something.
+///
+/// A history that is read with `HistoryOptions.quick` knows most of them at once. Otherwise none are known
+/// until `read_failed_fees` has asked for them. `save` keeps them only after `read_failed_fees`, so call that
+/// before saving also with `quick`: it asks for nothing that is known.
+pub fn WalletHistory.failed_fees(h: WalletHistory) -> FailedFees {
+    let out = FailedFees {}
+    for k in 0..h.entries.len() {
+        if !(h.entries[k].reading is .Failed) { continue }
+        out.failed += 1
+        if h.fees.lookup(k) is .Some(n) {
+            out.known += 1
+            out.lamports = out.lamports.saturating_add(n)
+        }
+    }
+    out
+}
+
+/// Asks for the fee of each failed transaction that is not known yet. That is a request for each, and an
+/// active wallet can have thousands. If it fails, call it again, and it goes on from there. One that the
+/// server cannot give stays unknown, and the next call asks for it again.
+///
+/// From then on `save` keeps the fees, and version 0.5.1 and older cannot read that file.
+pub fn WalletHistory.read_failed_fees(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
+    let final = Endpoint { url: e.url.clone(), commitment: .Finalized }
+    h.keeps_fees = true
+    for k in 0..h.entries.len() {
+        if !(h.entries[k].reading is .Failed) || h.fees.contains(k) { continue }
+        let signature = h.entries[k].info.signature
+        if h.fetch(final, options, signature)? is .Found { receipt } && receipt.failed { h.fees.insert(k, fee_paid_by(receipt, h.wallet)) }
+    }
+}
+
+/// The first account of a transaction pays its fee.
+priv fn fee_paid_by(r: solana.Receipt, wallet: solana.Pubkey) -> u64 { if r.key(0) == .Some(wallet) { r.fee } else { 0 } }
 
 // ---- order ----
 
@@ -481,8 +575,8 @@ priv fn WalletHistory.matters(h: WalletHistory, k: u64) -> bool {
     !a.trades.is_empty() || !a.changes.is_empty() || a.sol_before != a.sol_after
 }
 
-/// The entries that matter, oldest first, and the first slot whose order is not known.
-priv fn WalletHistory.sorted(h: WalletHistory) -> (Vec<u64>, Option<u64>) {
+/// The entries that matter, oldest first, and the slots whose order is not known.
+priv fn sorted(h: WalletHistory) -> (Vec<u64>, Vec<u64>) {
     let all: Vec<u64> = []
     for k in 0..h.entries.len() { if h.matters(k) { all.push(k) } }
     all.sort_by { (a: u64, b: u64) -> Ordering => h.entries[a].info.slot.cmp(h.entries[b].info.slot) }
@@ -492,7 +586,7 @@ priv fn WalletHistory.sorted(h: WalletHistory) -> (Vec<u64>, Option<u64>) {
         let slot = h.entries[all[i]].info.slot
         if slot == h.entries[all[i - 1]].info.slot { let _ = crowded.insert(slot) }
     }
-    if crowded.len() == 0 { return (all, .None) }
+    if crowded.len() == 0 { return (all, []) }
     let pairs: Vec<Pair> = []
     for l in h.lists {
         let later: Option<u64> = .None
@@ -505,7 +599,9 @@ priv fn WalletHistory.sorted(h: WalletHistory) -> (Vec<u64>, Option<u64>) {
     }
     pairs.sort_by { (a: Pair, b: Pair) -> Ordering => a.slot.cmp(b.slot) }
     let out: Vec<u64> = []
-    let unknown: Option<u64> = .None
+    let unknown: Vec<u64> = []
+    let unordered: Set<u64> = .new()
+    for slot in h.unordered { let _ = unordered.insert(slot) }
     let i: u64 = 0
     let p: u64 = 0
     while i < all.len() {
@@ -515,8 +611,8 @@ priv fn WalletHistory.sorted(h: WalletHistory) -> (Vec<u64>, Option<u64>) {
         while p < pairs.len() && pairs[p].slot < slot { p += 1 }
         let q = p
         while q < pairs.len() && pairs[q].slot == slot { q += 1 }
-        let is_sure = h.sort_slot(all[i..end], pairs[p..q], mut out)
-        if !is_sure && unknown.is_none() && !(h.unordered.any { s => s == slot }) { unknown = .Some(slot) }
+        let is_sure = sort_slot(h, all[i..end], pairs[p..q], mut out)
+        if !is_sure && !unordered.contains(slot) { unknown.push(slot) }
         p = q
         i = end
     }
@@ -524,7 +620,7 @@ priv fn WalletHistory.sorted(h: WalletHistory) -> (Vec<u64>, Option<u64>) {
 }
 
 /// Adds one slot's entries in order. False if the order had to be guessed.
-priv fn WalletHistory.sort_slot(h: WalletHistory, group: [u64], pairs: [Pair], mut out: Vec<u64>) -> bool {
+priv fn sort_slot(h: WalletHistory, group: [u64], pairs: [Pair], mut out: Vec<u64>) -> bool {
     if group.len() == 1 {
         out.push(group[0])
         return true
@@ -535,31 +631,61 @@ priv fn WalletHistory.sort_slot(h: WalletHistory, group: [u64], pairs: [Pair], m
         for k in placed { out.push(k) }
         return true
     }
-    let left = group.to_vec()
+    let place_of: Map<u64, u64> = .new()
+    for i in 0..group.len() { place_of.insert(group[i], i) }
+    // how many must still come before each one, and which come after it
+    let waits: Vec<u64> = []
+    let after: Vec<Vec<u64>> = []
+    for _ in group {
+        waits.push(0)
+        after.push([])
+    }
+    for x in pairs {
+        let (.Some(first), .Some(second)) = (place_of.lookup(x.first), place_of.lookup(x.second)) else { continue }
+        waits[second] += 1
+        after[first].push(second)
+    }
+    let free: std.BinaryHeap<std.Reverse<u64>> = .new()
+    for i in 0..group.len() { if waits[i] == 0 { free.push(std.Reverse { value: i }) } }
+    let is_done: Vec<bool> = []
+    for _ in group { is_done.push(false) }
     let is_sure = true
-    while !left.is_empty() {
-        let free: Vec<u64> = []
-        for k in left {
-            if !(pairs.any { x => x.second == k && left.any { y => y == x.first } }) { free.push(k) }
-        }
+    let left: u64 = 0
+    for _ in group {
         if free.len() != 1 { is_sure = false }
         // in a circle there is none, and only a server that contradicts itself makes one
-        let next = if free.is_empty() { left[0] } else { free[0] }
-        out.push(next)
-        let rest: Vec<u64> = []
-        for k in left { if k != next { rest.push(k) } }
-        left = rest
+        let next = if free.pop() is .Some(x) { x.value } else {
+            while is_done[left] { left += 1 }
+            left
+        }
+        is_done[next] = true
+        out.push(group[next])
+        for i in after[next] {
+            waits[i] -= 1
+            if waits[i] == 0 && !is_done[i] { free.push(std.Reverse { value: i }) }
+        }
     }
     is_sure
 }
 
+/// Works out the order again from what is known now, with nothing left of an earlier time.
+priv fn WalletHistory.order_again(mut h: WalletHistory) {
+    h.is_ordered = false
+    h.to_order = []
+}
+
 /// Asks for one block whose order is not known, if there is one.
 priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: HistoryOptions) needs { http.Client, std.sys.Clock } fails { Error } {
-    let (_, unknown) = h.sorted()
-    let .Some(slot) = unknown else {
-        h.is_ordered = true
-        return
+    if h.to_order.is_empty() {
+        let (_, unknown) = sorted(h)
+        if unknown.is_empty() {
+            h.is_ordered = true
+            return
+        }
+        h.to_order = unknown
+        h.to_order.reverse()
     }
+    let slot = h.to_order[h.to_order.len() - 1]
     let tries: u64 = 0
     let denials: u64 = 0
     let signatures: Vec<solana.Signature> = loop {
@@ -589,6 +715,7 @@ priv fn WalletHistory.ask_order(mut h: WalletHistory, e: Endpoint, options: Hist
         h.entries[k].place = place
     }
     if missing { h.unordered.push(slot) }
+    h.to_order.truncate(h.to_order.len() - 1)
 }
 
 /// The transactions of a block, in the order they ran.
@@ -614,9 +741,10 @@ priv fn read_block_signatures(body: [u8]) -> Vec<solana.Signature> fails { Error
 // ---- results ----
 
 /// What each transaction did for the wallet, oldest first. Ones that changed nothing are left out, and
-/// so are ones that failed, though they cost the wallet a fee. Before the history is complete, this is what is known so far.
+/// so are ones that failed, though they cost the wallet a fee: see `failed_fees`. Before the history is
+/// complete, this is what is known so far.
 pub fn WalletHistory.activity(h: WalletHistory) -> Vec<solana.WalletActivity> {
-    let (order, _) = h.sorted()
+    let (order, _) = sorted(h)
     let out: Vec<solana.WalletActivity> = []
     for k in order {
         if h.entries[k].reading is .Read { at } { out.push(h.activities[at].clone()) }
@@ -626,7 +754,7 @@ pub fn WalletHistory.activity(h: WalletHistory) -> Vec<solana.WalletActivity> {
 
 /// The wallet's trades, oldest first, each once.
 pub fn WalletHistory.trades(h: WalletHistory) -> Vec<solana.Trade> {
-    let (order, _) = h.sorted()
+    let (order, _) = sorted(h)
     let out: Vec<solana.Trade> = []
     for k in order {
         if h.entries[k].reading is .Read { at } {
@@ -697,7 +825,7 @@ pub fn WalletHistory.unread(h: WalletHistory) -> Vec<Unread> {
     for x in h.entries {
         if x.reading is .Unread { why } { out.push(.Transaction { signature: x.info.signature, slot: x.info.slot, time: x.info.block_time, why: why.clone() }) }
     }
-    let (order, _) = h.sorted()
+    let (order, _) = sorted(h)
     // what each account held after the last transaction that changed it
     let last: Map<solana.Pubkey, (u64, solana.Signature)> = .new()
     for k in order {

@@ -1,11 +1,13 @@
-/// Reading most of a wallet's history many transactions at a time, from Helius.
+/// Reading most of a wallet's history many transactions at a time, from servers that can.
 ///
 /// `getTransactionsForAddress` gives whole transactions, oldest first, also those of the wallet's token
 /// accounts. For the time before servers recorded who owns a token account it leaves those out. So this
 /// only fetches ahead: `WalletHistory` lists every account afterwards, and reads what is not here.
 namespace solana.rpc
 
-/// How many transactions to ask for at first, and at most. Helius counts each 100 it gives, or a part.
+/// How many transactions to ask for at first, and at most. Helius counts each 100 it gives, or a part. Read
+/// on 30 December 2026: Helius gives up to 1,000. Triton, Alchemy and Shyft give up to 100, and Shyft
+/// refuses to be asked for more: https://docs.shyft.to/solana/get-transactions-for-address
 priv const FIRST_PAGE: u64 = 100
 priv const LARGEST_PAGE: u64 = 1_000
 
@@ -25,6 +27,8 @@ priv struct Quick {
     /// Where the next page starts, in the server's words.
     token: Option<str> = .None
     size: u64 = FIRST_PAGE
+    /// It is `FIRST_PAGE` once the server has refused more.
+    largest: u64 = LARGEST_PAGE
     empty: u64 = 0
     is_done: bool = false
 }

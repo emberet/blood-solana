@@ -7,7 +7,8 @@ namespace solana.rpc
 priv const FIRST_LINE: str = "blood-solana wallet history 1"
 
 /// The history as text, whether it is complete or not. `WalletHistory.load` reads it. It holds what the
-/// chain says about the wallet, and never the server's address or a key for it.
+/// chain says about the wallet, and never the server's address or a key for it. The fees of failed
+/// transactions are in it only after `WalletHistory.read_failed_fees`.
 pub fn WalletHistory.save(h: WalletHistory) -> str {
     let out = ""
     out.push("$FIRST_LINE\nwallet\t${h.wallet}\t${flag_text(h.has_accounts)}\n")
@@ -21,13 +22,15 @@ pub fn WalletHistory.save(h: WalletHistory) -> str {
         push_places(mut out, l.fresh)
         out.push("\n")
     }
-    for x in h.entries {
+    for k in 0..h.entries.len() {
+        let x = h.entries[k]
         let time = if x.info.block_time is .Some(t) { "$t" } else { "-" }
         let place = if x.place is .Some(n) { "$n" } else { "-" }
         out.push("transaction\t${x.info.signature}\t${x.info.slot}\t$time\t$place\t")
         match x.reading {
             .Waiting => out.push("waiting\n")
-            .Failed => out.push("failed\n")
+            // the fee only if it was asked for, so that version 0.5.1 can read the others
+            .Failed => out.push(if h.keeps_fees && h.fees.lookup(k) is .Some(n) { "failed\t$n\n" } else { "failed\n" })
             .Unread { why } => {
                 out.push("unread\t")
                 // one line, whatever the server said
@@ -112,7 +115,13 @@ priv fn WalletHistory.add_line(mut h: WalletHistory, parts: [str]) -> Option<()>
             let block_time: Option<i64> = if parts[3] == "-" { .None } else { .Some(time_in(parts[3])?) }
             let place: Option<u64> = if parts[4] == "-" { .None } else { .Some(number_in(parts[4])?) }
             let kind = parts[5].clone()
-            let reading: Reading = if kind == "waiting" && count == 6 { .Waiting } else if kind == "failed" && count == 6 { .Failed } else if kind == "unread" && count == 7 {
+            let reading: Reading = if kind == "waiting" && count == 6 { .Waiting } else if kind == "failed" && (count == 6 || count == 7) {
+                if count == 7 {
+                    h.fees.insert(h.entries.len(), number_in(parts[6])?)
+                    h.keeps_fees = true
+                }
+                .Failed
+            } else if kind == "unread" && count == 7 {
                 .Unread { why: parts[6].clone() }
             } else if kind == "read" && count == 9 {
                 h.activities.push(solana.WalletActivity {

@@ -35,6 +35,10 @@ priv struct Faults {
     old_before: u64 = 0
     /// It cannot give more whole transactions than this without a reply that is too long. 0 for any.
     fits: u64 = 0
+    /// It refuses to be asked for more whole transactions than this at a time.
+    most_asked: Option<u64> = .None
+    /// It lists at most this many at a time, whatever it is asked for. 0 for any.
+    lists: u64 = 0
     /// Its list of whole transactions says for ever that there is more.
     has_no_end: bool = false
 }
@@ -129,6 +133,7 @@ priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
     }
     if method == "getSignaturesForAddress" {
         let limit = number_after(params, "\"limit\":")
+        if s.faults.lists > 0 { limit = std.num.min(limit, s.faults.lists) }
         let list: Vec<str> = []
         let is_past = !params.contains("\"before\"")
         let i = s.landed
@@ -145,6 +150,7 @@ priv fn fake_reply(mut s: ChainState, method: str, params: str) -> (u16, str) {
     }
     if method == "getTransactionsForAddress" {
         let limit = number_after(params, "\"limit\":")
+        if s.faults.most_asked is .Some(most) && limit > most { return (200, refusal_text("-32602", "Invalid params: limit must be at most $most")) }
         // over the 8 MiB that the client takes
         if s.faults.fits > 0 && limit > s.faults.fits { return (200, std.text.repeat(" ", 8_388_609)) }
         let from = number_after(params, "\"gte\":")
@@ -353,6 +359,25 @@ priv fn short_chain() -> Vec<FakeTx> {
     ]
 }
 
+test "history: a server that lists fewer at a time than it is asked for loses nothing" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        // account 1 is empty after every second one, so its balances cannot show that something is missing
+        let chain: Vec<FakeTx> = []
+        for n in 1..8u64 { chain.push(FakeTx { n, slot: 100 + n, mentions: [1], changes: [if n % 2 == 1 { (1, 0, n) } else { (1, n - 1, 0) }], failed: false }) }
+        for lists in [1u64, 2, 3, 5] {
+            FakeChain.start(chain, [1], 1)
+            FakeChain.set(Faults { lists })
+            let h = read_all(HistoryOptions {})?
+            assert found(h) == "1 2 3 4 5 6 7 " && h.unread().is_empty()
+            let asked = FakeChain.count()
+            h.refresh()
+            h.read(HERE, HistoryOptions {})?
+            // nothing new: the two programs' accounts and one question for each list
+            assert FakeChain.count() - asked == 4 && found(h) == "1 2 3 4 5 6 7 "
+        }
+    }
+}
+
 test "history: a transaction that the server never lists is noticed" {
     provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
         FakeChain.start(short_chain(), [1], 1)
@@ -545,6 +570,26 @@ test "history: without blocks, what it cannot order is told" {
     }
 }
 
+test "quick history: places that it gives are kept, also when the other way had begun to ask for blocks" {
+    // two blocks whose order no list tells
+    let chain: Vec<FakeTx> = [
+        FakeTx { n: 1, slot: 100, mentions: [0, 1, 2], changes: [(1, 0, 5), (2, 0, 5)], failed: false }
+        FakeTx { n: 2, slot: 101, mentions: [2], changes: [(2, 5, 6)], failed: false }
+        FakeTx { n: 3, slot: 101, mentions: [1], changes: [(1, 5, 7)], failed: false }
+        FakeTx { n: 4, slot: 102, mentions: [2], changes: [(2, 6, 7)], failed: false }
+        FakeTx { n: 5, slot: 102, mentions: [1], changes: [(1, 7, 8)], failed: false }
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(chain, [1, 2], 1)
+        let h = WalletHistory.new(who(0))
+        while h.to_order.is_empty() { assert h.step(HERE, HistoryOptions {})? }
+        // from here on it has no blocks, and the list of whole transactions says the places
+        FakeChain.set(Faults { no_blocks: true })
+        h.read(HERE, HistoryOptions { quick: true })?
+        assert h.progress().is_complete && h.unread().is_empty() && found(h) == "1 2 3 4 5 "
+    }
+}
+
 /// Reads the whole history one way or the other, and gives it as text without what differs between them:
 /// the order in which things were found.
 priv fn read_all(options: HistoryOptions) -> WalletHistory needs { http.Client, std.sys.Clock } fails { Error } {
@@ -607,8 +652,8 @@ test "quick history: it asks far less, and what the quick list lacks is read the
         let asked = FakeChain.count()
         assert same(slow, read_all(HistoryOptions { quick: true })?)
         let quickly = FakeChain.count() - asked
-        // one page, the two programs' accounts, a list for each account, and the wallet's own until it is empty
-        assert quickly == 1 + 2 + slow.progress().accounts + 1 && asked > quickly + 30
+        // one page, the two programs' accounts, and each account's list until it is empty
+        assert quickly == 1 + 2 + 2 * slow.progress().accounts && asked > quickly + 30
         // the time before servers recorded owners, and one that the list has but cannot be read there
         FakeChain.set(Faults { old_before: 120 })
         assert same(slow, read_all(HistoryOptions { quick: true })?)
@@ -631,13 +676,30 @@ test "quick history: pages get shorter until they fit, and a list without an end
     }
 }
 
+test "quick history: a server with shorter pages is asked for those, and one that refuses the question is read the other way" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        let rng = std.rand.seeded(4)
+        let (chain, open) = made_up(mut rng, 250)
+        FakeChain.start(chain, open, 1)
+        let slow = read_all(HistoryOptions {})?
+        let asked = FakeChain.count()
+        FakeChain.set(Faults { most_asked: .Some(100) })
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+        // three pages and one refusal, and then only lists
+        assert FakeChain.count() - asked < 4 + 2 + 3 * slow.progress().accounts + 1
+        // not even one: such as a server that has no list of the token accounts
+        FakeChain.set(Faults { most_asked: .Some(0) })
+        assert same(slow, read_all(HistoryOptions { quick: true })?)
+    }
+}
+
 test "quick history: a server without it says so at once, and the other way still works" {
     provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
         FakeChain.start(short_chain(), [1], 1)
         FakeChain.set(Faults { lacks: .Quick })
         let h = WalletHistory.new(who(0))
         let .Err(e) = try h.read(HERE, HistoryOptions { quick: true }) else { fail NotFound {} }
-        assert e.is_missing_method() && "$e".contains("getTransactionsForAddress. Only Helius") && !h.progress().is_complete
+        assert e.is_missing_method() && "$e".contains("getTransactionsForAddress. Not every provider has it") && !h.progress().is_complete
         h.read(HERE, HistoryOptions {})?
         assert found(h) == "1 2 3 " && h.progress().is_complete
     }
@@ -812,5 +874,162 @@ test "history: what a server says about one transaction does not stop the others
             assert h.progress().is_complete && h.unread().any { u => u is .Transaction { signature, .. } && signature == sig(1) }
             assert found(h) == "2 3 "
         }
+    }
+}
+
+// ---- fees of failed transactions ----
+
+/// What `failed_fees` should come to, from the pretend chain itself. A stranger pays where the wallet is not
+/// named.
+priv fn fees_of(chain: [FakeTx]) -> FailedFees {
+    let out = FailedFees {}
+    for t in chain {
+        if !t.failed { continue }
+        out.failed += 1
+        out.known += 1
+        if (t.mentions.any { a => a == 0 }) { out.lamports += FEE }
+    }
+    out
+}
+
+test "history: what failed transactions cost is known at once the quick way, and asked for the other way" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..5 {
+        let count = 20 + rng.below(60)
+        let (chain, open) = made_up(mut rng, count)
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+            FakeChain.start(chain, open, rng.next())
+            let slow = read_all(HistoryOptions {})?
+            let before = slow.failed_fees()
+            assert before.known == 0 && before.lamports == 0
+            let plain = slow.save()
+            let asked = FakeChain.count()
+            // with a server that is often busy, and one that stops for good in the middle
+            FakeChain.set(Faults { is_closed: true })
+            if before.failed > 0 { assert (try slow.read_failed_fees(HERE, HistoryOptions { most_tries: 1 })) is .Err(_) }
+            FakeChain.set(Faults {})
+            slow.read_failed_fees(HERE, HistoryOptions {})?
+            let want = fees_of(chain)
+            // some that failed name only accounts that the wallet does not have
+            assert slow.failed_fees().known == before.failed && slow.failed_fees().failed == before.failed
+            assert FakeChain.count() - asked == before.failed + (if before.failed > 0 { 1 } else { 0 })
+            assert slow.failed_fees().lamports == want.lamports
+            // nothing is asked twice, and the file has them
+            let after = FakeChain.count()
+            slow.read_failed_fees(HERE, HistoryOptions {})?
+            assert FakeChain.count() == after
+            let loaded = WalletHistory.load(slow.save())?
+            assert loaded.failed_fees() == slow.failed_fees() && loaded.save() == slow.save() && same(loaded, slow)
+            assert (slow.save() == plain) == (before.failed == 0)
+            // the quick way has them without asking, and its file is as it was until they are asked for
+            let fast = read_all(HistoryOptions { quick: true })?
+            assert fast.failed_fees() == slow.failed_fees()
+            assert WalletHistory.load(fast.save())?.failed_fees().known == 0
+            fast.read_failed_fees(HERE, HistoryOptions {})?
+            assert WalletHistory.load(fast.save())?.failed_fees() == slow.failed_fees()
+        }
+    }
+}
+
+test "history: a damaged fee in a file is refused" {
+    let h = WalletHistory.new(who(0))
+    let start = std.text.replace(h.save(), "end\n", "")
+    for (end, is_good) in [("failed", true), ("failed\t5000", true), ("failed\t", false), ("failed\t-1", false), ("failed\t18446744073709551616", false), ("failed\t1\t2", false), ("waiting\t5000", false)] {
+        let text = "${start}transaction\t${sig(1)}\t5\t-\t-\t$end\nend\n"
+        assert (try WalletHistory.load(text)) is .Ok(_) == is_good
+    }
+}
+
+/// A history that has read `count` transactions, all in one slot, each with something in it.
+priv fn one_slot(count: u64) -> WalletHistory {
+    let h = WalletHistory.new(who(1))
+    for i in 0..count {
+        let id: [u8; 64] = [0; 64]
+        id[0] = (i % 256).to_u8()
+        id[1] = (i / 256).to_u8()
+        let signature = solana.Signature { bytes: id }
+        h.entries.push(Entry { info: SignatureInfo { signature, slot: 5, block_time: .None, failed: false }, reading: .Read { at: i }, place: .None })
+        h.activities.push(solana.WalletActivity { signature, slot: 5, time: .None, sol_before: 1, sol_after: 2, network_fee: 0, trades: [], changes: [], decimals: [] })
+    }
+    h
+}
+
+/// The order by its meaning, slowly: each time the first one that nothing left must come before.
+priv fn order_slowly(group: [u64], pairs: [Pair]) -> (Vec<u64>, bool) {
+    let left = group.to_vec()
+    let out: Vec<u64> = []
+    let is_sure = true
+    while !left.is_empty() {
+        let free: Vec<u64> = []
+        for k in left { if !(pairs.any { x => x.second == k && left.any { y => y == x.first } }) { free.push(k) } }
+        if free.len() != 1 { is_sure = false }
+        let next = if free.is_empty() { left[0] } else { free[0] }
+        out.push(next)
+        let rest: Vec<u64> = []
+        for k in left { if k != next { rest.push(k) } }
+        left = rest
+    }
+    (out, is_sure)
+}
+
+test "history: the order in a slot follows every list, also when lists contradict each other" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let h = one_slot(12)
+    let sure: u64 = 0
+    let circles: u64 = 0
+    for _ in 0..500 {
+        let group: Vec<u64> = []
+        for k in 0..12u64 { if rng.below(3) > 0 { group.push(k) } }
+        if group.len() < 2 { continue }
+        // a true order, and lists that each have some of it
+        let order = group.clone()
+        for i in 0..order.len() {
+            let j = rng.below(order.len())
+            let x = order[i]
+            order[i] = order[j]
+            order[j] = x
+        }
+        let pairs: Vec<Pair> = []
+        for _ in 0..rng.below(4) {
+            let whole = rng.below(2) == 0
+            let last: Option<u64> = .None
+            for k in order {
+                if !whole && rng.below(2) == 0 { continue }
+                if last is .Some(x) { pairs.push(Pair { slot: 5, first: x, second: k }) }
+                last = .Some(k)
+            }
+        }
+        // some lie, repeat a pair, or put one before itself
+        if rng.below(2) == 0 {
+            circles += 1
+            for _ in 0..rng.below(5) { pairs.push(Pair { slot: 5, first: group[rng.below(group.len())], second: group[rng.below(group.len())] }) }
+        }
+        let got: Vec<u64> = []
+        let is_sure = sort_slot(h, group, pairs, mut got)
+        let (want, want_sure) = order_slowly(group, pairs)
+        assert got == want && is_sure == want_sure
+        if is_sure { sure += 1 }
+    }
+    assert sure > 50 && circles > 50
+}
+
+@timeout(ms: 5000)
+test "history: thousands of transactions in one slot are put in order at once" {
+    let h = one_slot(10_000)
+    for k in 0..10_000u64 { h.lists[0].order.push(k) }
+    let (order, unknown) = sorted(h)
+    assert unknown.is_empty() && order.len() == 10_000 && order[0] == 9_999 && order[9_999] == 0
+}
+
+test "history: the quick way also tells the fee of a failed transaction that was listed before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (chain, open) = made_up(mut rng, 60)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Remembers, AsksChain } {
+        FakeChain.start(chain, open, rng.next())
+        let h = WalletHistory.new(who(0))
+        for _ in 0..3 { let _ = h.step(HERE, HistoryOptions {})? }
+        h.read(HERE, HistoryOptions { quick: true })?
+        let all = read_all(HistoryOptions { quick: true })?
+        assert h.failed_fees() == all.failed_fees() && all.failed_fees().known > 0
     }
 }

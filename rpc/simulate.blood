@@ -66,12 +66,12 @@ priv fn as_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to
 
 /// A compute limit for `solana.instructions.compute_unit_limit`: a tenth more than was used, and 300
 /// for adding the instructions that set a limit and a price. `.None` if it would fail, because it
-/// may have stopped early.
+/// may have stopped early, and if the server did not say how much was used.
 ///
 /// How much a transaction uses can change with what it finds. A limit that is too low makes it fail
 /// and still costs the fee.
 pub fn Simulation.suggested_limit(s: Simulation) -> Option<u32> {
-    if s.error.is_some() { return .None }
+    if s.error.is_some() || s.units_used == 0 { return .None }
     let most = MAX_COMPUTE_UNITS.to_u64()
     if s.units_used >= most { return .Some(MAX_COMPUTE_UNITS) }
     .Some(std.num.min(s.units_used + s.units_used / 10 + 300, most).to_u32())

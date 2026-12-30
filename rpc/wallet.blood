@@ -147,9 +147,9 @@ priv fn Endpoint.next_mints(e: Endpoint, wanted: [solana.Pubkey], from: u64, tim
     let clock = timed && from == 0
     let most = if clock { MOST_ACCOUNTS - 1 } else { MOST_ACCOUNTS }
     let asked: Vec<solana.Pubkey> = wanted[from..std.num.min(from + most, wanted.len())].to_vec()
-    if !clock { return e.exactly(asked)? }
+    if !clock { return e.accounts(asked)? }
     asked.push(CLOCK)
-    let accounts = e.exactly(asked)?
+    let accounts = e.accounts(asked)?
     time = read_time(accounts.pop() ?? .None)
     accounts
 }
@@ -199,7 +199,7 @@ priv fn Endpoint.standard_accounts(e: Endpoint, wallet: solana.Pubkey, mints: [s
             known.push((decimals, extended))
             addresses.push(solana.find_associated_token(wallet, some[i], token_program(extended)).address)
         }
-        let accounts = e.exactly(addresses)?
+        let accounts = e.accounts(addresses)?
         for i in 0..some.len() {
             let .Some(a) = accounts[i] else { continue }
             let (decimals, extended) = known[i]
@@ -215,13 +215,6 @@ priv fn Endpoint.standard_accounts(e: Endpoint, wallet: solana.Pubkey, mints: [s
         from += some.len()
     }
     out
-}
-
-/// `Endpoint.accounts`, with as many answers as questions.
-priv fn Endpoint.exactly(e: Endpoint, addresses: [solana.Pubkey]) -> Vec<Option<Account>> needs { http.Client } fails { Error } {
-    let accounts = e.accounts(addresses)?
-    if accounts.len() != addresses.len() { fail Error.BadReply("${accounts.len()} accounts for ${addresses.len()} addresses") }
-    accounts
 }
 
 priv fn token_program(extended: bool) -> solana.Pubkey { if extended { solana.ids.TOKEN_2022 } else { solana.ids.TOKEN } }

@@ -57,10 +57,15 @@ test "simulate: a refusal and strange replies are errors" {
 }
 
 test "simulate: a suggested limit stays within what a transaction can have" {
-    for x in [(0u64, 300u32), (1_000, 1_400), (1_272_000, 1_399_500), (1_300_000, 1_400_000), (1_400_000, 1_400_000), (std.u64.MAX, 1_400_000)] {
+    for x in [(1u64, 301u32), (1_000, 1_400), (1_272_000, 1_399_500), (1_300_000, 1_400_000), (1_400_000, 1_400_000), (std.u64.MAX, 1_400_000)] {
         let (used, limit) = x
         assert Simulation { slot: 1, error: .None, logs: [], units_used: used }.suggested_limit() == .Some(limit)
     }
+}
+
+test "simulate: no limit is suggested if the server does not say what was used" {
+    let .Ok(s) = simulated(r#"{"result":{"context":{"slot":1},"value":{"err":null,"logs":[]}}}"#)? else { fail NotFound {} }
+    assert s.error.is_none() && s.units_used == 0 && s.suggested_limit().is_none()
 }
 
 priv fn fees_reply(fees: [u64]) -> str {

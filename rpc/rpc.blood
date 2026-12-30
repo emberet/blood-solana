@@ -57,7 +57,7 @@ priv fn missing_method(method: str) -> Error {
     let why = match method {
         "getTokenAccountsByOwner" => "Solana's own server software has none since Agave 5.0. Use a provider that still has it, such as Helius, or Endpoint.holdings_of for tokens you know"
         "getTransaction" | "getBlock" | "getSignaturesForAddress" | "getSignatureStatuses" => "Servers that keep no history leave it out. Use a provider that keeps it, such as Helius"
-        "getTransactionsForAddress" => "Only Helius has it. Leave out HistoryOptions.quick on other servers"
+        "getTransactionsForAddress" => "Not every provider has it. Leave out HistoryOptions.quick on this one"
         _ => "Use another server, such as a provider's"
     }
     Error.Refused { code: NO_METHOD, message: "this server does not have $method. $why" }
@@ -174,14 +174,29 @@ priv fn ask_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { htt
     ask_up_to(e, method, params, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
 }
 
+/// Whether a reply could not be unpacked, or still is packed.
+priv fn is_packed_wrong(answer: Result<http.ClientResponse, http.ClientError>) -> bool {
+    match answer {
+        .Ok(r) => (r.headers.get("Content-Encoding") ?? "identity").lower() != "identity"
+        .Err(.Response { kind: .Decode { .. }, .. }) => true
+        .Err(_) => false
+    }
+}
+
 priv fn ask_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> needs { http.Client } fails { Fault } {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":""#
     body.push(method)
     body.push(r#"","params":"#)
     body.push(params)
     body.push("}")
-    let reply = http.Client.execute(http.ClientRequest.post(e.url).with_json_body(body).with_max_response_bytes(most)) catch {
-        error => fail plain(Error.Http { error })
+    let request = http.ClientRequest.post(e.url).with_json_body(body).with_max_response_bytes(most)
+    // most servers send blocks and transactions at about a quarter of the size if they may
+    let answer = provide { http.Client.Decompress(most) } { try http.Client.execute(request.clone()) }
+    // what comes damaged or in a way that nobody asked for says nothing about the question
+    if is_packed_wrong(answer) { answer = try http.Client.execute(request) }
+    let reply = match move answer {
+        .Ok(r) => r
+        .Err(error) => fail plain(Error.Http { error })
     }
     let status = reply.status
     let wait_ns: Option<u64> = if reply.is_ok() { .None } else { wait_in(reply) }
@@ -415,16 +430,19 @@ priv fn read_account(body: [u8]) -> Option<Account> fails { Error, std.json.Bad 
     as_account(result_of(body)?.field("value")?)?
 }
 
-/// Up to 100 accounts in one request, in the order asked.
+/// Up to 100 accounts in one request, in the order asked, with an answer for each address. A server refuses
+/// more than 100.
 pub fn Endpoint.accounts(e: Endpoint, addresses: [solana.Pubkey]) -> Vec<Option<Account>> needs { http.Client } fails { Error } {
     let quoted: Vec<str> = []
     for a in addresses { quoted.push("\"$a\"") }
     let list = std.text.join(quoted, ",")
     let body = e.send("getMultipleAccounts", "[[$list],{\"encoding\":\"base64\",\"commitment\":\"${e.commitment.name()}\"}]")?
-    read_accounts(body) catch {
+    let accounts = read_accounts(body) catch {
         std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
         _ => ?
     }
+    if accounts.len() != addresses.len() { fail Error.BadReply("${accounts.len()} accounts for ${addresses.len()} addresses") }
+    accounts
 }
 
 priv fn read_accounts(body: [u8]) -> Vec<Option<Account>> fails { Error, std.json.Bad } {
@@ -490,10 +508,12 @@ priv fn read_signatures(body: [u8]) -> Vec<SignatureInfo> fails { Error, std.jso
 /// A transaction that has landed, of any version, or `.None` if the server does not have it.
 pub fn Endpoint.transaction(e: Endpoint, signature: solana.Signature) -> Option<LandedTransaction> needs { http.Client } fails { Error } {
     let body = e.send("getTransaction", "[\"$signature\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"${e.commitment.settled()}\"}]")?
-    read_transaction(body) catch {
+    let found = read_transaction(body) catch {
         std.json.Bad { at, expected, .. } => fail Error.BadReply("expected $expected at byte $at")
         _ => ?
     }
+    if found is .Some(t) && t.transaction.id() != .Some(signature) { fail Error.BadReply("another transaction than the one asked for") }
+    found
 }
 
 priv fn read_transaction(body: [u8]) -> Option<LandedTransaction> fails { Error, std.json.Bad } {

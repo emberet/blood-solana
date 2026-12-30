@@ -97,6 +97,25 @@ test "rpc: a version 1 transaction from mainnet" {
     }
 }
 
+test "rpc: another transaction than the one asked for is refused" {
+    provide { http.Client.Stub(.empty()) } {
+        asked(200, r#"{"jsonrpc":"2.0","result":{"slot":486277161,"blockTime":1798305416,"meta":{"err":null,"fee":5029,"logMessages":["Program W1LDCARDa67SPBG7TFpQivHnEZXRtxCFP13ysEd1bWR invoke [1]","Program W1LDCARDa67SPBG7TFpQivHnEZXRtxCFP13ysEd1bWR consumed 19 of 57 compute units"]},"transaction":["gQEAAQ8AAACcOED2s6j03u9JUUxG1dm2sl/Tkd5xzeSIiKpSGf78IAMFBwRDPKfxProG9I2UpU2OM8WN5qwyrnqKZo4eoGxuAl9Jlf/qf+Wne6xbXM61BN3Yj08C8nlnZD43OLdVVfwoZqNwdoO+Qi4fOWhqTOtb2f1hu/QwvVpQuiZLLGcx/ToQ1kRsVTjZmsPFN4ZWuNGFfd63yz+My0thhw4x87WQ1QcHbjfMgF4nOCLhdsQZaUJQLeTmYY2iQfvI56dGmuXzUh0AAAAAAAAAOQAAAAB9AAAEAigABAIoAAQCKAABAAAAAAAAAAAAQ2sjAQAAAAAoAPwcAAAAAJNEeL3JJpA/6AMAAOgDAAACAAAAAAAAAAAA0CGYAQAAAAAoAPwcAAAAALDsfUh9OqxA6AMAAOgDAAADAAAAAAAAAAAAzkVsAAAAAAAoAPwcAAAAADf1jGpimNc/TB0AAEYdAAAqVcjX8pf7WnXgfSQgPpAcIF8J7nkV0OrXObvLUHXhRf4GscPYnuJ33KoZVnagDQxBFRnzr8UMCMEMorseEuIK","base64"],"version":1},"id":1}"#)
+        let got = try Endpoint.new(MAINNET).transaction(solana.Signature { bytes: [9; 64] })
+        assert got is .Err(.BadReply(why)) && why.contains("another transaction")
+    }
+}
+
+test "rpc: fewer or more accounts than were asked for are refused" {
+    let addresses = [solana.ids.USDC, solana.ids.TOKEN]
+    for (list, count) in [("", 0u64), ("null", 1), ("null,null", 2), ("null,null,null", 3)] {
+        provide { http.Client.Stub(.empty()) } {
+            asked(200, "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":1},\"value\":[$list]},\"id\":1}")
+            let got = try Endpoint.new(MAINNET).accounts(addresses)
+            if count == 2 { assert got is .Ok(two) && two.len() == 2 } else { assert got is .Err(.BadReply(why)) && why == "$count accounts for 2 addresses" }
+        }
+    }
+}
+
 test "rpc: a refusal keeps the server's code and words" {
     provide { http.Client.Stub(.empty()) } {
         asked(200, r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid param: WrongSize"},"id":1}"#)
