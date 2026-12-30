@@ -527,6 +527,42 @@ test "clmm router: what does not fit together is left out" {
     assert none.trades().is_empty()
 }
 
+test "clmm router: a false list between two pools changes nothing" {
+    // the program skips what it does not need there. All is right but the mint, then all but the pool.
+    for (pool, mint) in [(POOL_2, OTHER), (STRANGER, MINT_C)] {
+        let r = clmm_routed(true)
+        let accounts = r.transaction.message.instructions[0].accounts.clone()
+        let more: Vec<u8> = accounts[..16].to_vec()
+        for a in [OTHER, pool, TRADER_C, POOL_2_B, POOL_2_C, mint, OTHER] { more.push(a) }
+        for a in accounts[16..] { more.push(a) }
+        r.transaction.message.instructions[0].accounts = more
+        assert r.trades() == clmm_routed(true).trades()
+    }
+}
+
+test "clmm router: a false list does not put a fee in another token" {
+    // A to B to C and back to B, with a false list in front of the second pool that names another mint than C
+    let r = clmm_routed(true)
+    let accounts = r.transaction.message.instructions[0].accounts.clone()
+    let more: Vec<u8> = accounts[..16].to_vec()
+    for a in [OTHER, POOL_2, TRADER_C, POOL_2_B, POOL_2_C, OTHER, OTHER] { more.push(a) }
+    for a in accounts[16..] { more.push(a) }
+    for a in [OTHER, POOL_2, TRADER_B, POOL_2_C, POOL_2_B, MINT_B, OTHER, OTHER] { more.push(a) }
+    r.transaction.message.instructions[0].accounts = more
+    r.inner.push(inner(2, TOKEN_1, [TRADER_C, POOL_2_C, TRADER], sends(7)))
+    r.inner.push(inner(2, TOKEN_1, [POOL_2_B, TRADER_B, POOL_2], sends(38)))
+    let _ = r.logs.pop()?
+    for _ in 0..2 {
+        r.logs.push("Program $TOKEN_LOG invoke [2]")
+        r.logs.push("Program $TOKEN_LOG success")
+    }
+    r.logs.push(clmm_event(addr(POOL_2), 7, 38, 1))
+    r.logs.push("Program $CLMM_LOG success")
+    let got = r.trades()
+    assert got.len() == 1 && got[0].token_out == addr(MINT_B) && got[0].amount_out == 38
+    assert got[0].fees.len() == 3 && got[0].fees[2] == TradeFee { kind: .Pool, mint: addr(MINT_C), amount: 1 }
+}
+
 test "clmm router: back to the first token, but not through it" {
     // A to B and back to A, in the same account
     let r = clmm_routed(true)

@@ -547,9 +547,14 @@ priv fn Receipt.clmm_route(r: Receipt, steps: [Step], at: u64, end: u64, records
     let source = account_at(step, 1)?
     // the token programs run right under the router. Deeper transfers are a token's own business.
     let moves: Vec<Move> = []
+    let signers: Vec<Option<u64>> = []
     for i in 1..inside.len() {
         if inside[i].depth != step.depth + 1 { continue }
-        if move_in(inside, i) is .Some(m) { moves.push(m) }
+        if move_in(inside, i) is .Some(m) {
+            // it is one place later if the mint is listed too
+            signers.push(account_at(inside[i], if m.mint.is_some() { 3 } else { 2 }))
+            moves.push(m)
+        }
     }
     if moves.is_empty() || moves.len() % 2 != 0 { return .None }
     let pools: Vec<Pubkey> = []
@@ -558,8 +563,13 @@ priv fn Receipt.clmm_route(r: Receipt, steps: [Step], at: u64, end: u64, records
     let from: u64 = 6
     for k in 0..moves.len() / 2 {
         let (went, came) = (moves[2 * k], moves[2 * k + 1])
+        let mint = mint_of_move(r, came)?
+        let signer = signers[2 * k + 1]?
         let p = from
-        while account_at(step, p + 3) != went.dest || account_at(step, p + 4) != came.source || account_at(step, p + 2) != came.dest {
+        // The program skips accounts it has no use for between two pools, so a caller can put a false list there.
+        // A pool signs for what it pays out, and with that and the mint a false list can only repeat the true one.
+        while account_at(step, p + 3) != went.dest || account_at(step, p + 4) != came.source || account_at(step, p + 2) != came.dest
+            || account_at(step, p + 1) != .Some(signer) || r.account(step, p + 5) != .Some(mint) {
             // the first pool is right after the six
             if k == 0 || p + 7 > step.accounts.len() { return .None }
             p += 1
@@ -568,7 +578,7 @@ priv fn Receipt.clmm_route(r: Receipt, steps: [Step], at: u64, end: u64, records
         // a route back to its first account must not pass through it on the way: see `comes_back_early`
         if k > 0 && holder == source && moves[moves.len() - 1].dest == .Some(source) { return .None }
         pools.push(r.account(step, p + 1)?)
-        mints.push(r.account(step, p + 5)?)
+        mints.push(mint)
         holder = came.dest?
         from = p + 7
     }
