@@ -686,7 +686,12 @@ priv fn Receipt.jupiter_trade(r: Receipt, steps: [Step], at: u64, end: u64, reco
     let dest = account_at(step, at_.dest)?
     if at_.other_dest is .Some(i) && r.account(step, i)? != ids.JUPITER { dest = account_at(step, i)? }
     let source = account_at(step, at_.source)?
-    let (paid, got) = both_sides(r, steps, at, end, source, dest)?
+    let (paid, got) = if sol_paid_to(steps, at, end, dest) is .Some(amount) {
+        // no token account got anything then, so `both_sides` cannot tell
+        (paid_from(r, steps[at..end], source, false)?, Leg { mint: ids.WRAPPED_SOL, amount })
+    } else {
+        both_sides(r, steps, at, end, source, dest)?
+    }
     if r.account(step, at_.mint_out)? != got.mint { return .None }
     if at_.mint_in is .Some(i) && r.account(step, i)? != paid.mint { return .None }
     // the first hop can only spend what the trader brought
@@ -698,6 +703,20 @@ priv fn Receipt.jupiter_trade(r: Receipt, steps: [Step], at: u64, end: u64, reco
     for f in stated { add_fee(mut fees, .Platform, f.mint, f.amount) }
     if at_.fee_at is .Some(i) { add_platform_fee(mut fees, step.data, i, hops, paid, got) }
     .Some(Found { venue: .Jupiter, pool: r.only_pool(steps, at, end, hops.len(), records), trader: r.account(step, at_.trader)?, paid, got, fees })
+}
+
+/// What a route paid out as plain SOL, from a wrapped SOL account of its own straight to where the output
+/// goes. `.None` if it did not, if that also got tokens, or if it did so more than once.
+priv fn sol_paid_to(steps: [Step], at: u64, end: u64, dest: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in at + 1..end {
+        let .Some(m) = move_in(steps, i) else { continue }
+        if m.dest == .Some(dest) { return .None }
+        if !m.is_sol || m.source.is_none() || steps[i].depth != steps[at].depth + 1 || account_at(steps[i], 1) != .Some(dest) { continue }
+        if found.is_some() { return .None }
+        found = .Some(m.amount?)
+    }
+    found
 }
 
 /// Whether a hop spends a token that an earlier hop had brought back.

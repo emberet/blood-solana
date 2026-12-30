@@ -99,6 +99,16 @@ test "trades: four real routes through CLMM's own router" {
     }
 }
 
+/// Jupiter can send the output as plain SOL straight to a wallet, so no token account gets anything.
+test "trades: a Jupiter route that pays out plain SOL" {
+    provide { std.sys.Host } {
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        let trader = "9Kwpr1QYD7KSh9zEE6zvM1qm84fQKmhdMdLVdG4y9Xbh"
+        let want: Vec<str> = ["4C14k6r4B9g9RzKagLGcGSuCV6VnhnjWtDn6FNX1WabEnZkaprRMsiF7EaYwr4pHMGb4ecciJp5XEXyw5rVSpbjG\t487675146\tJupiter\t-\t$trader\t$usdc\t498228128\t${solana.ids.WRAPPED_SOL}\t8282009412\t-"]
+        assert lines_of("jupiter_plain_sol")? == want
+    }
+}
+
 test "trades: what AMM v4 logs agrees with what its transfers moved" {
     provide { std.sys.Host } {
         let compared: u64 = 0

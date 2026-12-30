@@ -63,6 +63,7 @@ class Replay:
         self.lamports_before, self.lamports_after = dict(zip(keys, meta["preBalances"])), dict(zip(keys, meta["postBalances"]))
         self.fee = meta["fee"]
         self.moves, self.problems, self.missed = [], [], []
+        self.unwrapped = []  # step, who got it and how much, for wrapped SOL that left as plain SOL
         self.replay()
 
     def replay(self):
@@ -88,7 +89,7 @@ class Replay:
                     if self.mint.get(a[0]) == SOL: held[a[0]] = 0
                 elif k == 45:  # wrapped SOL straight to plain SOL
                     n = num(d, 2) if d[1] else held[a[0]]; held[a[0]] -= n; lamports[a[0]] -= n; lamports[a[1]] += n
-                    self.moves.append(Move(at, SOL, a[0], None, a[2], n, None))
+                    self.moves.append(Move(at, SOL, a[0], None, a[2], n, None)); self.unwrapped.append((at, a[1], n))
                 elif k == 17:  # wrapped SOL counts its own lamports again
                     now = lamports[a[0]] - deposit.get(a[0], self.lamports_before[a[0]])
                     if now > held[a[0]]: self.moves.append(Move(at, SOL, None, a[0], None, now - held[a[0]], None))
@@ -162,6 +163,8 @@ def check(r, trades):
             # all that left and all that came
             paid = [-net[token_in][k] if a != b else out[a][k] for k in mine[token_in]]
             if x not in paid: continue
+            # a route's own account can turn the output into plain SOL for whoever gets it
+            if b == SOL and any(at < s < r.under(at) and n == y and dest not in r.mint for s, dest, n in r.unwrapped): matched = at, "paid out as plain SOL by the token program"; break
             if b == SOL and not any(n > 0 for n in net[SOL].values()): matched = at, "sale for plain SOL"; direct_sales[trader] += y; break
             to = [k for k, n in (net if a != b else gross)[b].items() if n == y]
             if to: matched = at, "both sides"; how["paid out to the trader" if any(r.owner.get(k) == trader for k in to) else "paid out to another account"] += 1; break
