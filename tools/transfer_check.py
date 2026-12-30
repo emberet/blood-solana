@@ -7,7 +7,7 @@ For each token and each owner in a saved transaction, what came by transfers les
 what all accounts of that owner gained or lost, to the last unit. It reads the balances itself and nothing
 about instructions, so it cannot repeat a mistake in those. A transfer whose amount is not known is counted,
 and its two sides are not compared. Neither is a transaction from before 14 December 2021, when servers did
-not say yet who owns a token account.
+not say yet who owns a token account. Fees that a token kept come from its mint, which has no balance.
 
 SOL is not compared: programs can move it without an instruction that says so.
 """
@@ -53,7 +53,7 @@ def main(program, files):
                 if mint == SOL: seen["of SOL, not compared"] += 1; continue
                 if amount == "not known" or "not known" in notes or mint == "not known": seen["with something not known"] += 1; unsure |= {(a, mint), (b, mint)}; continue
                 n = units(amount, decimals.get(mint, 0)); arrived = re.search(r"([\d.]+(?: units)?) arrived", notes); seen["compared"] += 1
-                if a != "new tokens": ours[a, mint] -= n
+                if a not in ("new tokens", f"account {mint}"): ours[a, mint] -= n
                 if b != "burned": ours[b, mint] += units(arrived[1], decimals.get(mint, 0)) if arrived else n
             for (who, mint), n in change.items():
                 if mint == SOL or (who, mint) in unsure: continue

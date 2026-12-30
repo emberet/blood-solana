@@ -75,3 +75,14 @@ test "transfers: they add up to every balance in the saved trades, but for SOL t
         assert sol == 1383 && by_itself == 109 && unknown == 26
     }
 }
+
+test "transfers: the fees that a token kept are paid out, in a real transaction" {
+    // WithdrawWithheldTokensFromMint does not say how much. The receiver had 774156293617 and then 1370704548973.
+    provide { std.sys.Host } {
+        let r = read_receipt(std.bytes.of_str(std.sys.Fs.read_text("testdata/transfers.jsonl")?))?.get()?
+        let got = r.transfers().get()?
+        assert got.len() == 1 && !got[0].is_sol && got[0].from.is_none() && got[0].source == got[0].mint
+        assert "${got[0].mint.get()?}" == "2g23GpSneyx7Uqb25YKA6i66m8f1VDYwpGCVGXhdwK8h" && "${got[0].to.get()?}" == "5KXDF6QnqhBj72hDtJNkkpFaQVUfbFXNybMsp3DiK6tD"
+        assert got[0].amount == .Some(596_548_255_356) && got[0].arrived == got[0].amount
+    }
+}
