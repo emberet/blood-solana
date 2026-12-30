@@ -80,6 +80,8 @@ priv struct Step {
     /// What came to the account that this step moves tokens to, in the whole transaction. `.None` if it
     /// moves none, if that cannot be told, or if no token in the transaction can keep a part.
     arrivals: Option<Arrivals>
+    /// Whether `mint_of_move` is known to find nothing for this step, so that nobody needs to look again.
+    has_no_mint: bool
 }
 
 /// All that token instructions sent to one account in a transaction.
@@ -157,6 +159,7 @@ priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
         }
     }
     if next != r.inner.len() { return .None }
+    if out.len() > MANY_STEPS { mark_unknown_mints(r, mut out) }
     add_arrivals(r, mut out)
     .Some(out)
 }
@@ -226,7 +229,7 @@ priv fn logs_show_inner(logs: [str]) -> bool {
 /// its parts are added under it. Each part has two bytes, the number of accounts and the length of
 /// the data, and then the data. `.None` if a batch does not add up.
 priv fn add_step(mut out: Vec<Step>, depth: u64, program: Pubkey, accounts: [u8], data: [u8]) -> Option<()> {
-    out.push(Step { depth, program, accounts, data, in_batch: false, arrivals: .None })
+    out.push(Step { depth, program, accounts, data, in_batch: false, arrivals: .None, has_no_mint: false })
     let is_token = program == ids.TOKEN || program == ids.TOKEN_2022
     if !is_token || data.is_empty() || data[0] != 255 { return .Some(()) }
     let at: u64 = 1
@@ -237,7 +240,7 @@ priv fn add_step(mut out: Vec<Step>, depth: u64, program: Pubkey, accounts: [u8]
         let length = data[at + 1].to_u64()
         at += 2
         if length > data.len() - at || count > accounts.len() - from || out.len() >= MAX_PARTS { return .None }
-        out.push(Step { depth: depth + 1, program, accounts: accounts[from..from + count], data: data[at..at + length], in_batch: true, arrivals: .None })
+        out.push(Step { depth: depth + 1, program, accounts: accounts[from..from + count], data: data[at..at + length], in_batch: true, arrivals: .None, has_no_mint: false })
         at += length
         from += count
     }
@@ -291,6 +294,8 @@ priv struct Move {
     may_be_taxed: bool
     /// See `Step.arrivals`.
     arrivals: Option<Arrivals>
+    /// See `Step.has_no_mint`.
+    has_no_mint: bool
 }
 
 /// The move that step `i` made, if its program is one of the two token programs.
@@ -298,7 +303,7 @@ priv fn move_in(steps: [Step], i: u64) -> Option<Move> {
     let step = steps[i]
     let extended = step.program == ids.TOKEN_2022
     if !extended && step.program != ids.TOKEN { return .None }
-    let none = Move { source: .None, dest: .None, amount: .None, mint: .None, is_sol: false, may_be_taxed: extended, arrivals: step.arrivals }
+    let none = Move { source: .None, dest: .None, amount: .None, mint: .None, is_sol: false, may_be_taxed: extended, arrivals: step.arrivals, has_no_mint: step.has_no_mint }
     let first = account_at(step, 0)
     let second = account_at(step, 1)
     let r = std.bytes.Reader.new(step.data)
@@ -405,6 +410,7 @@ priv fn both_sides(r: Receipt, steps: [Step], at: u64, end: u64, source: u64, de
 
 /// The mint of what moved, as the instruction or the account at either end tells it.
 priv fn Receipt.mint_of_move(r: Receipt, m: Move) -> Option<Pubkey> {
+    if m.has_no_mint { return .None }
     if m.is_sol { return .Some(ids.WRAPPED_SOL) }
     if m.mint is .Some(i) { return r.key(i) }
     if m.source is .Some(i) && r.mint_of(i) is .Some(mint) { return .Some(mint) }
@@ -422,6 +428,19 @@ priv fn after_tax(m: Move, sent: u64) -> Option<u64> {
     let a = m.arrivals?
     if a.got == a.sent { return .Some(sent) }
     if a.times == 1 && a.got < a.sent { .Some(a.got) } else { .None }
+}
+
+/// From how many steps on `Step.has_no_mint` is filled in. Solana allows 64 in a transaction, and for so few
+/// it is faster to look when it is needed.
+priv const MANY_STEPS: u64 = 64
+
+/// Fills in `Step.has_no_mint`. Else every swap that such a move is part of would look through all balances for
+/// its mint in vain, and a receipt can have a thousand moves under hundreds of swaps.
+priv fn mark_unknown_mints(r: Receipt, mut steps: Vec<Step>) {
+    for i in 0..steps.len() {
+        let is_unknown = move_in(steps, i) is .Some(m) && r.mint_of_move(m).is_none()
+        steps[i].has_no_mint = is_unknown
+    }
 }
 
 /// Fills in `Step.arrivals`, for all steps at once: a transaction can move tokens a thousand times.

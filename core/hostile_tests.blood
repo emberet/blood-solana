@@ -32,6 +32,14 @@ test "hostile: a thousand taxed moves under hundreds of swaps are read in no tim
     assert r.activity(wallet, .None).trades.len() <= 251
 }
 
+@timeout(ms: 4000)
+test "hostile: moves of a token that no balance names are read in no time either" {
+    let r = busy_receipt(256, 770, 250)
+    for b in mut r.tokens_before { b.account = OTHER.to_u64() }
+    for b in mut r.tokens_after { b.account = OTHER.to_u64() }
+    for _ in 0..10 { assert r.trades().is_empty() }
+}
+
 /// `after_tax` as it was before, which walks every step for each question.
 priv fn after_tax_slowly(r: Receipt, all: [Step], account: u64, sent: u64) -> Option<u64> {
     let came: u64 = 0
