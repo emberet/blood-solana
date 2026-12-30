@@ -2,8 +2,9 @@
 namespace solana.rpc
 
 /// The names of these tokens, in the same order. `.None` for one that has no name, or none in the two places
-/// where wallets look: in the mint itself, for Token-2022, and with Metaplex. **Anyone can give a token any
-/// name**, so read the note at `solana.TokenName`.
+/// where wallets look: in the mint itself, for Token-2022, and with Metaplex. Some older tokens, such as bSOL,
+/// have none there, and apps know their names from lists of their own. **Anyone can give a token any name**, so
+/// read the note at `solana.TokenName`.
 ///
 /// It takes two requests for each 100 different tokens, and one if all of them hold their own name. A token
 /// that is given twice is asked for once.

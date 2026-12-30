@@ -1,5 +1,5 @@
 /// `testdata/names.jsonl` has 12 real mainnet mints and the accounts that Metaplex keeps for them, as two
-/// replies. `names_expected.tsv` is what a reader in Python made of them.
+/// replies. `names_expected.tsv` is what `tools/name_check.py` read in them, which shares no code with this.
 namespace solana.rpc
 
 priv fn name_data(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -53,6 +53,126 @@ test "names: an account of another program names nothing" {
             Turns.add("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":1},\"value\":[null]}}")
             assert Endpoint.new(MAINNET).token_names([solana.ids.SYSTEM])? == [.None] && all_asked().len() == 1
             assert Endpoint.new(MAINNET).token_names([])?.is_empty() && all_asked().len() == 1
+        }
+    }
+}
+
+/// A reply with these accounts: the owner and the bytes of each, or nothing for one that is not there.
+priv fn accounts_reply(all: [Option<(solana.Pubkey, Vec<u8>)>]) -> str {
+    let values: Vec<str> = []
+    for a in all {
+        if a is .Some((owner, data)) {
+            values.push("{\"data\":[\"${std.enc.base64_str(data, .Standard)}\",\"base64\"],\"executable\":false,\"lamports\":1,\"owner\":\"$owner\",\"rentEpoch\":0,\"space\":${data.len()}}")
+        } else { values.push("null") }
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":1},\"value\":[${std.text.join(values, ",")}]}}"
+}
+
+priv fn mint_no(n: u64) -> solana.Pubkey {
+    let bytes = [7u8; 32]
+    bytes[0] = (n % 256).to_u8()
+    bytes[1] = (n / 256).to_u8()
+    solana.Pubkey { bytes }
+}
+
+/// 82 bytes, with the one that says it is in use.
+priv fn plain_mint() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(82, 0)
+    out[45] = 1
+    out
+}
+
+/// A Token-2022 mint that names `place` as the account with its metadata.
+priv fn pointing_mint(place: solana.Pubkey) -> Vec<u8> {
+    let out = plain_mint()
+    while out.len() < 165 { out.push(0) }
+    out.push_bytes([1, 18, 0, 64, 0])
+    for _ in 0..32u64 { out.push(0) }
+    out.push_bytes(place.bytes)
+    out
+}
+
+/// What Metaplex keeps, with a name of any bytes.
+priv fn metaplex_account(mint: solana.Pubkey, name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [4]
+    for _ in 0..32u64 { out.push(9) }
+    out.push_bytes(mint.bytes)
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(name)
+    for _ in 0..8u64 { out.push(0) }
+    out
+}
+
+test "names: more than 100 tokens are asked for in parts, and each gets its own name" {
+    provide { std.sys.Host } {
+        // 250 different ones, backwards after that, so each is there twice
+        let mints: Vec<solana.Pubkey> = []
+        for i in 0..250u64 { mints.push(mint_no(i)) }
+        for i in 0..250u64 { mints.push(mint_no(249 - i)) }
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            for from in [0u64, 100, 200] {
+                let part = mints[from..std.num.min(from + 100, 250)]
+                let (first, second): (Vec<Option<(solana.Pubkey, Vec<u8>)>>, Vec<Option<(solana.Pubkey, Vec<u8>)>>) = ([], [])
+                for i in 0..part.len() {
+                    // every seventh is no mint, so the second question is shorter than the first
+                    if i % 7 == 0 {
+                        first.push(.None)
+                        continue
+                    }
+                    first.push(.Some((solana.ids.TOKEN, plain_mint())))
+                    second.push(.Some((solana.ids.METAPLEX_METADATA, metaplex_account(part[i], std.bytes.of_str("token ${from + i}")))))
+                }
+                Turns.add(accounts_reply(first))
+                Turns.add(accounts_reply(second))
+            }
+            let got = Endpoint.new(MAINNET).token_names(mints)?
+            assert got.len() == 500 && all_asked().len() == 6
+            for i in 0..500u64 {
+                let n = if i < 250 { i } else { 499 - i }
+                if n % 100 % 7 == 0 { assert got[i].is_none() } else { assert got[i] is .Some(t) && t.mint == mint_no(n) && t.name == "token $n" }
+            }
+        }
+    }
+}
+
+test "names: hostile accounts name nothing, and do not touch the others" {
+    provide { std.sys.Host } {
+        let mints: Vec<solana.Pubkey> = []
+        for i in 0..6u64 { mints.push(mint_no(i)) }
+        let long = metaplex_account(mints[1], std.bytes.of_str("long"))
+        for i in 65..69 { long[i] = 255 }
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            let plain: Vec<Option<(solana.Pubkey, Vec<u8>)>> = []
+            for _ in 0..6u64 { plain.push(.Some((solana.ids.TOKEN, plain_mint()))) }
+            Turns.add(accounts_reply(plain))
+            Turns.add(accounts_reply([
+                // of another token, too long, not UTF-8, and of another program
+                .Some((solana.ids.METAPLEX_METADATA, metaplex_account(mints[5], std.bytes.of_str("not mine"))))
+                .Some((solana.ids.METAPLEX_METADATA, long))
+                .Some((solana.ids.METAPLEX_METADATA, metaplex_account(mints[2], [65, 255, 66])))
+                .Some((solana.ids.TOKEN, metaplex_account(mints[3], std.bytes.of_str("no"))))
+                // zeros inside stay, and only those at the end go
+                .Some((solana.ids.METAPLEX_METADATA, metaplex_account(mints[4], [65, 0, 66, 0, 0])))
+                .Some((solana.ids.METAPLEX_METADATA, metaplex_account(mints[5], std.bytes.of_str("good"))))
+            ]))
+            let got = Endpoint.new(MAINNET).token_names(mints)?
+            for i in 0..4u64 { assert got[i].is_none() }
+            assert got[4] is .Some(zeros) && zeros.name == "A\0B"
+            assert got[5] is .Some(good) && good.name == "good"
+        }
+    }
+}
+
+test "names: a Token-2022 mint that names Metaplex's account is looked up there, and one that names another is not" {
+    provide { std.sys.Host } {
+        let (a, b) = (mint_no(1), mint_no(2))
+        let .Some(place) = solana.metaplex_address(a) else { assert false }
+        provide { http.Client.Stub(.empty()), TurnMemory, InTurn } {
+            Turns.add(accounts_reply([.Some((solana.ids.TOKEN_2022, pointing_mint(place))), .Some((solana.ids.TOKEN_2022, pointing_mint(place)))]))
+            Turns.add(accounts_reply([.Some((solana.ids.METAPLEX_METADATA, metaplex_account(a, std.bytes.of_str("here"))))]))
+            let got = Endpoint.new(MAINNET).token_names([a, b])?
+            assert got[0] is .Some(t) && t.name == "here"
+            assert got[1].is_none() && all_asked().len() == 2
         }
     }
 }
