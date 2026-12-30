@@ -77,6 +77,19 @@ priv struct Step {
     data: [u8]
     /// A part of a batch, which writes no line of its own in the logs.
     in_batch: bool
+    /// What came to the account that this step moves tokens to, in the whole transaction. `.None` if it
+    /// moves none, if that cannot be told, or if no token in the transaction can keep a part.
+    arrivals: Option<Arrivals>
+}
+
+/// All that token instructions sent to one account in a transaction.
+@derive(Copy)
+priv struct Arrivals {
+    sent: u64
+    /// How many moves that was.
+    times: u64
+    /// What the account got of it, as its balances tell.
+    got: u64
 }
 
 /// An instruction that a transaction asked for or that another one ran.
@@ -143,7 +156,9 @@ priv fn steps_of(r: Receipt) -> Option<Vec<Step>> {
             next += 1
         }
     }
-    if next == r.inner.len() { .Some(out) } else { .None }
+    if next != r.inner.len() { return .None }
+    add_arrivals(r, mut out)
+    .Some(out)
 }
 
 /// How deep each of `Receipt.inner` ran, from the lines that programs write when they start and end.
@@ -211,7 +226,7 @@ priv fn logs_show_inner(logs: [str]) -> bool {
 /// its parts are added under it. Each part has two bytes, the number of accounts and the length of
 /// the data, and then the data. `.None` if a batch does not add up.
 priv fn add_step(mut out: Vec<Step>, depth: u64, program: Pubkey, accounts: [u8], data: [u8]) -> Option<()> {
-    out.push(Step { depth, program, accounts, data, in_batch: false })
+    out.push(Step { depth, program, accounts, data, in_batch: false, arrivals: .None })
     let is_token = program == ids.TOKEN || program == ids.TOKEN_2022
     if !is_token || data.is_empty() || data[0] != 255 { return .Some(()) }
     let at: u64 = 1
@@ -222,7 +237,7 @@ priv fn add_step(mut out: Vec<Step>, depth: u64, program: Pubkey, accounts: [u8]
         let length = data[at + 1].to_u64()
         at += 2
         if length > data.len() - at || count > accounts.len() - from || out.len() >= MAX_PARTS { return .None }
-        out.push(Step { depth: depth + 1, program, accounts: accounts[from..from + count], data: data[at..at + length], in_batch: true })
+        out.push(Step { depth: depth + 1, program, accounts: accounts[from..from + count], data: data[at..at + length], in_batch: true, arrivals: .None })
         at += length
         from += count
     }
@@ -274,6 +289,8 @@ priv struct Move {
     is_sol: bool
     /// Whether the token itself may have kept part of it, without the instruction saying so.
     may_be_taxed: bool
+    /// See `Step.arrivals`.
+    arrivals: Option<Arrivals>
 }
 
 /// The move that step `i` made, if its program is one of the two token programs.
@@ -281,7 +298,7 @@ priv fn move_in(steps: [Step], i: u64) -> Option<Move> {
     let step = steps[i]
     let extended = step.program == ids.TOKEN_2022
     if !extended && step.program != ids.TOKEN { return .None }
-    let none = Move { source: .None, dest: .None, amount: .None, mint: .None, is_sol: false, may_be_taxed: extended }
+    let none = Move { source: .None, dest: .None, amount: .None, mint: .None, is_sol: false, may_be_taxed: extended, arrivals: step.arrivals }
     let first = account_at(step, 0)
     let second = account_at(step, 1)
     let r = std.bytes.Reader.new(step.data)
@@ -309,9 +326,6 @@ priv fn move_in(steps: [Step], i: u64) -> Option<Move> {
     }
 }
 
-/// `Receipt.after_tax` for other files.
-priv fn arrived(r: Receipt, all: [Step], account: u64, sent: u64) -> Option<u64> { r.after_tax(all, account, sent) }
-
 /// The lamports a step sent to this account, if it is a plain transfer to it.
 priv fn sol_sent_to(step: Step, account: u64) -> Option<u64> {
     if step.program != ids.SYSTEM || step.data.len() != 12 || account_at(step, 1) != .Some(account) { return .None }
@@ -333,9 +347,8 @@ priv fn sum(a: u64, b: u64) -> Option<u64> { if a > std.u64.MAX - b { .None } el
 priv struct Leg { mint: Pubkey, amount: u64, tax: u64 = 0 }
 
 /// What a token account paid during these steps, less what came back to it. With `round_trip`, what
-/// came to it is the other side of the trade, and is not taken off. `all` is every step of the
-/// transaction.
-priv fn paid_from(r: Receipt, all: [Step], steps: [Step], source: u64, round_trip: bool) -> Option<Leg> {
+/// came to it is the other side of the trade, and is not taken off.
+priv fn paid_from(r: Receipt, steps: [Step], source: u64, round_trip: bool) -> Option<Leg> {
     let out: u64 = 0
     let back: u64 = 0
     let tax: u64 = 0
@@ -348,7 +361,7 @@ priv fn paid_from(r: Receipt, all: [Step], steps: [Step], source: u64, round_tri
         if m.source == .Some(source) {
             out = sum(out, m.amount?)?
             if mint.is_none() { mint = r.mint_of_move(m) }
-            if r.tax_on(all, m) is .Some(kept) { tax = sum(tax, kept)? } else { is_tax_known = false }
+            if tax_on(m) is .Some(kept) { tax = sum(tax, kept)? } else { is_tax_known = false }
         } else if m.dest == .Some(source) && !round_trip {
             back = sum(back, m.amount?)?
         }
@@ -358,12 +371,12 @@ priv fn paid_from(r: Receipt, all: [Step], steps: [Step], source: u64, round_tri
 }
 
 /// What a token account got during these steps, after a fee that the token itself keeps, less what
-/// went out of it again unless this is a `round_trip`. `all` is every step of the transaction.
-priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bool) -> Option<Leg> {
+/// went out of it again unless this is a `round_trip`.
+priv fn got_in(r: Receipt, steps: [Step], dest: u64, round_trip: bool) -> Option<Leg> {
     let amount: u64 = 0
     let out: u64 = 0
     let tax: u64 = 0
-    let taxed = false
+    let taxed: Option<Move> = .None
     let mint = r.mint_of(dest)
     for i in 0..steps.len() {
         let .Some(m) = move_in(steps, i) else { continue }
@@ -371,11 +384,11 @@ priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bo
         if m.source == .Some(dest) && !round_trip { out = sum(out, m.amount?)? }
         if m.dest != .Some(dest) { continue }
         amount = sum(amount, m.amount?)?
-        if m.may_be_taxed { taxed = true }
         if mint.is_none() { mint = r.mint_of_move(m) }
+        if m.may_be_taxed { taxed = .Some(m) }
     }
-    if taxed {
-        let arrived = r.after_tax(all, dest, amount)?
+    if taxed is .Some(m) {
+        let arrived = after_tax(m, amount)?
         tax = amount - arrived
         amount = arrived
     }
@@ -385,9 +398,9 @@ priv fn got_in(r: Receipt, all: [Step], steps: [Step], dest: u64, round_trip: bo
 
 /// Both sides of a swap that ran from step `at` to `end`, between two token accounts. If they are
 /// one account, all that left it is one side and all that came is the other.
-priv fn both_sides(r: Receipt, all: [Step], at: u64, end: u64, source: u64, dest: u64) -> Option<(Leg, Leg)> {
+priv fn both_sides(r: Receipt, steps: [Step], at: u64, end: u64, source: u64, dest: u64) -> Option<(Leg, Leg)> {
     let round_trip = source == dest
-    .Some((paid_from(r, all, all[at..end], source, round_trip)?, got_in(r, all, all[at..end], dest, round_trip)?))
+    .Some((paid_from(r, steps[at..end], source, round_trip)?, got_in(r, steps[at..end], dest, round_trip)?))
 }
 
 /// The mint of what moved, as the instruction or the account at either end tells it.
@@ -405,36 +418,60 @@ priv fn mint_of_move(r: Receipt, m: Move) -> Option<Pubkey> { r.mint_of_move(m) 
 /// A Token-2022 token can keep a part of each transfer, and the instruction does not say so. The
 /// account's balance does: if it grew by less than what was sent, the token kept the rest. That
 /// names the amount only if a single transfer brought all of it, so anything else is `.None`.
-priv fn Receipt.after_tax(r: Receipt, all: [Step], account: u64, sent: u64) -> Option<u64> {
-    let came: u64 = 0
-    let left: u64 = 0
-    let times: u64 = 0
-    for i in 0..all.len() {
-        let .Some(m) = move_in(all, i) else { continue }
-        if m.dest == .Some(account) {
-            came = sum(came, m.amount?)?
-            times += 1
+priv fn after_tax(m: Move, sent: u64) -> Option<u64> {
+    let a = m.arrivals?
+    if a.got == a.sent { return .Some(sent) }
+    if a.times == 1 && a.got < a.sent { .Some(a.got) } else { .None }
+}
+
+/// Fills in `Step.arrivals`, for all steps at once: a transaction can move tokens a thousand times.
+priv fn add_arrivals(r: Receipt, mut steps: Vec<Step>) {
+    // only its tokens can keep a part, and most transactions have none
+    if !(steps.any { s => s.program == ids.TOKEN_2022 }) { return }
+    // what came to each account and left it, how often, and whether all of that can be told
+    let sums: Vec<(u64, u64, u64, bool)> = []
+    for _ in 0..256u64 { sums.push((0, 0, 0, true)) }
+    let dests: Vec<Option<u64>> = Vec.with_capacity(steps.len())
+    for i in 0..steps.len() {
+        let .Some(m) = move_in(steps, i) else {
+            dests.push(.None)
+            continue
         }
-        if m.source == .Some(account) { left = sum(left, m.amount?)? }
+        dests.push(m.dest)
+        if m.dest is .Some(to) {
+            let (came, left, times, is_known) = sums[to]
+            let all: Option<u64> = if m.amount is .Some(n) { sum(came, n) } else { .None }
+            sums[to] = (all ?? 0, left, times + 1, is_known && all.is_some())
+        }
+        if m.source is .Some(from) {
+            let (came, left, times, is_known) = sums[from]
+            let all: Option<u64> = if m.amount is .Some(n) { sum(left, n) } else { .None }
+            sums[from] = (came, all ?? 0, times, is_known && all.is_some())
+        }
     }
+    let found: Vec<Option<Arrivals>> = []
+    for k in 0..256u64 {
+        let (sent, left, times, is_known) = sums[k]
+        found.push(if times > 0 && is_known { arrivals_at(r, k, sent, left, times) } else { .None })
+    }
+    for i in 0..steps.len() {
+        if dests[i] is .Some(to) { steps[i].arrivals = found[to] }
+    }
+}
+
+priv fn arrivals_at(r: Receipt, account: u64, sent: u64, left: u64, times: u64) -> Option<Arrivals> {
     let end = sum(held(r.tokens_after, account), left)?
     let start = held(r.tokens_before, account)
-    if end < start { return .None }
-    let kept = end - start
-    if kept == came { return .Some(sent) }
-    if times == 1 && kept < came { .Some(kept) } else { .None }
+    if end < start { .None } else { .Some(Arrivals { sent, times, got: end - start }) }
 }
 
 /// What the token itself kept of a move. `.None` if the balances cannot tell.
-priv fn Receipt.tax_on(r: Receipt, all: [Step], m: Move) -> Option<u64> {
+priv fn tax_on(m: Move) -> Option<u64> {
     if !m.may_be_taxed || m.dest.is_none() { return .Some(0) }
     let sent = m.amount?
-    let arrived = r.after_tax(all, m.dest?, sent)?
+    let arrived = after_tax(m, sent)?
     if arrived > sent { .None } else { .Some(sent - arrived) }
 }
-
-/// `Receipt.tax_on` for other files.
-priv fn tax_of(r: Receipt, all: [Step], m: Move) -> Option<u64> { r.tax_on(all, m) }
 
 /// The records that each step logged, `Program data: ...`, in the order of `steps`. Empty for the
 /// steps after a cut in the logs, and `.None` if the logs belong to something else.

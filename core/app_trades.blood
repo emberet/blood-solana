@@ -155,12 +155,12 @@ priv fn wallet_flows(r: Receipt, steps: [Step], at: u64, end: u64, wallet: Pubke
         let mint = mint_of_move(r, m)?
         let amount = m.amount?
         if to_wallet {
-            let came = if m.may_be_taxed { arrived(r, steps, m.dest?, amount)? } else { amount }
+            let came = if m.may_be_taxed { after_tax(m, amount)? } else { amount }
             tax_in = sum(tax_in, amount.saturating_sub(came))?
             out.add(mint, came, true)
         } else {
             // the app's account can be one that is gone, and then only the sum of its fees is known
-            if tax_of(r, steps, m) is .Some(n) { tax_out = sum(tax_out, n)? }
+            if tax_on(m) is .Some(n) { tax_out = sum(tax_out, n)? }
             out.add(mint, amount, false)
         }
     }

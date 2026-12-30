@@ -423,3 +423,149 @@ test "pump: a record from before the fees is a TradeEvent but not a CurveTrade" 
     // cut in the middle of a field
     assert pump.CurveTrade.parse(whole[..whole.len() - 1]).is_none()
 }
+
+// ---- Raydium CLMM's own router ----
+
+const CLMM_LOG: str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+const TOKEN_LOG: str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+
+/// CLMM's record of a swap that put `paid` of token 0 into the pool, and the fee in it.
+priv fn clmm_event(pool: Pubkey, paid: u64, got: u64, fee: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_bytes(raydium.SWAP_EVENT_TAG)
+    for k in [pool, addr(TRADER), addr(TRADER_A), addr(TRADER_B)] { out.push_bytes(k.bytes) }
+    for n in [paid, 0, got, 0] { out.push_u64_le(n) }
+    out.push(1)
+    for _ in 0..36 { out.push(0) }
+    out.push_u64_le(fee)
+    out.push_u64_le(0)
+    "Program data: ${std.enc.base64_str(out, .Standard)}"
+}
+
+// more accounts, for the second pool
+const MINT_C: u8 = 15
+const TRADER_C: u8 = 16
+const POOL_2: u8 = 17
+const POOL_2_B: u8 = 18
+const POOL_2_C: u8 = 19
+
+/// 100 of A for 40 of B, and with `two` those for 7 of C. The first pool has three tick arrays.
+priv fn clmm_routed(two: bool) -> Receipt {
+    let accounts: Vec<u8> = [TRADER, TRADER_A, MINT_A, TOKEN_1, TOKEN_2, OTHER]
+    for a in [OTHER, POOL, TRADER_B, POOL_A, POOL_B, MINT_B, OTHER, OTHER, STRANGER, OTHER] { accounts.push(a) }
+    let under = [inner(2, TOKEN_1, [TRADER_A, POOL_A, TRADER], sends(100)), inner(2, TOKEN_1, [POOL_B, TRADER_B, POOL], sends(40))].to_vec()
+    let before = [holds(TRADER_A, MINT_A, 100), holds(TRADER_B, MINT_B, 3), holds(POOL_B, MINT_B, 900)].to_vec()
+    let after = [holds(POOL_A, MINT_A, 100), holds(TRADER_B, MINT_B, if two { 3 } else { 43 }), holds(POOL_B, MINT_B, 860)].to_vec()
+    if two {
+        for a in [OTHER, POOL_2, TRADER_C, POOL_2_B, POOL_2_C, MINT_C, OTHER, OTHER] { accounts.push(a) }
+        under.push(inner(2, TOKEN_1, [TRADER_B, POOL_2_B, TRADER], sends(40)))
+        under.push(inner(2, TOKEN_1, [POOL_2_C, TRADER_C, POOL_2], sends(7)))
+        before.push(holds(POOL_2_C, MINT_C, 7))
+        after.push(holds(POOL_2_B, MINT_B, 40))
+        after.push(holds(TRADER_C, MINT_C, 7))
+    }
+    let r = receipt(ran(CPMM, accounts, [69, 125, 115, 218, 245, 186, 242, 196, 100, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), under, before, after)
+    r.transaction.message.keys[9] = ids.RAYDIUM_CLMM
+    for i in 15..20 { r.transaction.message.keys.push(addr(i.to_u8())) }
+    let lines: Vec<str> = ["Program $CLMM_LOG invoke [1]"]
+    for i in 0..(if two { 2u64 } else { 1 }) {
+        for _ in 0..2 {
+            lines.push("Program $TOKEN_LOG invoke [2]")
+            lines.push("Program $TOKEN_LOG success")
+        }
+        lines.push(if i == 0 { clmm_event(addr(POOL), 100, 40, 2) } else { clmm_event(addr(POOL_2), 40, 7, 1) })
+    }
+    lines.push("Program $CLMM_LOG success")
+    r.logs = lines
+    r
+}
+
+test "clmm router: one pool is a trade like any other" {
+    let got = clmm_routed(false).trades()
+    assert got.len() == 1
+    let t = got[0]
+    assert t.venue == .RaydiumClmm && t.pool == .Some(addr(POOL)) && t.trader == addr(TRADER)
+    assert t.token_in == addr(MINT_A) && t.amount_in == 100 && t.token_out == addr(MINT_B) && t.amount_out == 40
+    assert t.fees == [TradeFee { kind: .Pool, mint: addr(MINT_A), amount: 2 }]
+}
+
+test "clmm router: two pools are one trade, and the token between them is not in it" {
+    let got = clmm_routed(true).trades()
+    assert got.len() == 1
+    let t = got[0]
+    assert t.pool.is_none() && t.token_in == addr(MINT_A) && t.amount_in == 100 && t.token_out == addr(MINT_C) && t.amount_out == 7
+    assert t.fees == [TradeFee { kind: .Pool, mint: addr(MINT_A), amount: 2 }, TradeFee { kind: .Pool, mint: addr(MINT_B), amount: 1 }]
+    // cut logs lose the fees and nothing else
+    let r = clmm_routed(true)
+    r.logs = []
+    assert r.trades().len() == 1 && r.trades()[0].amount_out == 7 && r.trades()[0].fees.is_empty()
+    // and so does a record of another pool
+    let other = clmm_routed(true)
+    other.logs[5] = clmm_event(addr(STRANGER), 100, 40, 2)
+    assert other.trades()[0].fees.is_empty()
+}
+
+test "clmm router: what does not fit together is left out" {
+    // it ends after the first transfer, or the second pool is not listed
+    let r = clmm_routed(true)
+    let _ = r.inner.pop()?
+    assert r.trades().is_empty()
+    for n in 0..24u64 {
+        let short = clmm_routed(true)
+        short.transaction.message.instructions[0].accounts.truncate(n)
+        assert short.trades().is_empty() || n >= 22
+    }
+    // another mint than the token that came, or another account than the one that was paid from
+    for (at, with) in [(2u64, MINT_B), (21, MINT_A), (1, OTHER), (9, OTHER), (18, OTHER), (19, OTHER)] {
+        let wrong = clmm_routed(true)
+        wrong.transaction.message.instructions[0].accounts[at] = with
+        assert wrong.trades().is_empty()
+    }
+    // no transfers at all
+    let none = clmm_routed(false)
+    none.inner = []
+    assert none.trades().is_empty()
+}
+
+test "clmm router: back to the first token, but not through it" {
+    // A to B and back to A, in the same account
+    let r = clmm_routed(true)
+    for (at, with) in [(18u64, TRADER_A), (21, MINT_A)] { r.transaction.message.instructions[0].accounts[at] = with }
+    r.inner[3].instruction.accounts[1] = TRADER_A
+    r.tokens_before[3].mint = addr(MINT_A)
+    r.tokens_after[4] = holds(TRADER_A, MINT_A, 7)
+    let got = r.trades()
+    assert got.len() == 1 && got[0].token_in == got[0].token_out && got[0].amount_in == 100 && got[0].amount_out == 7
+    // and once more around, which cannot be told apart
+    let twice = r.clone()
+    let accounts = twice.transaction.message.instructions[0].accounts.clone()
+    for a in accounts[6..] { twice.transaction.message.instructions[0].accounts.push(a) }
+    for x in r.inner { twice.inner.push(x.clone()) }
+    twice.logs = []
+    assert twice.trades().is_empty()
+}
+
+test "clmm router: any accounts and transfers are a trade or nothing, never a crash" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let r = clmm_routed(rng.below(2) == 0)
+        for _ in 0..1 + rng.below(4) {
+            match rng.below(4) {
+                0 => {
+                    let n = r.transaction.message.instructions[0].accounts.len()
+                    if n > 0 { r.transaction.message.instructions[0].accounts[rng.below(n)] = rng.below(22).to_u8() }
+                }
+                1 => r.transaction.message.instructions[0].accounts.truncate(rng.below(26))
+                2 => {
+                    let n = r.inner.len()
+                    if n > 0 { r.inner[rng.below(n)].instruction.accounts.truncate(rng.below(4)) }
+                }
+                _ => {
+                    let n = r.inner.len()
+                    if n > 0 { r.inner.push(r.inner[rng.below(n)].clone()) }
+                }
+            }
+        }
+        assert r.trades().len() <= 1
+    }
+}

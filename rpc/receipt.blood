@@ -8,6 +8,10 @@ priv const MAX_DATA_TEXT: u64 = 14_100
 /// The most instructions to read. Solana allows 64 in a transaction.
 priv const MAX_INNER: u64 = 256
 
+/// The most token balances to read in one list. Solana makes each list in one go over the transaction's
+/// accounts, and numbers them with one byte: `collect_balances` in Agave's svm/src/transaction_balances.rs.
+priv const MAX_BALANCES: u64 = 256
+
 /// Everything the chain recorded about a transaction that landed, or `.None` if the server does not
 /// have it. `solana.Receipt.trades` reads the trades from it.
 pub fn Endpoint.receipt(e: Endpoint, signature: solana.Signature) -> Option<solana.Receipt> needs { http.Client } fails { Error } {
@@ -155,6 +159,7 @@ priv fn as_balances(meta: std.json.Cursor, name: str) -> Vec<solana.TokenBalance
     let .Some(found) = present(meta, name)? else { return out }
     let list = found
     while list.next_elem()? is .Some(c) {
+        if out.len() == MAX_BALANCES { fail Error.BadReply("more token balances than a transaction has accounts") }
         let held = c.field("uiTokenAmount")?
         let amount = std.num.parse_u64(held.field("amount")?.as_str()?) catch { _ => fail Error.BadReply("a token amount is not a whole number") }
         let owner: Option<solana.Pubkey> = if present(c, "owner")? is .Some(o) { .Some(as_key(o)?) } else { .None }

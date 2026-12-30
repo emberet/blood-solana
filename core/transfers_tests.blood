@@ -1,0 +1,268 @@
+/// What `Receipt.transfers` makes of each instruction, one at a time. `rpc/transfers_tests.blood` has the real
+/// ones.
+namespace solana
+
+const MOVE_PAYER: u8 = 0
+const MOVE_OTHER: u8 = 1
+const MOVE_A: u8 = 2
+const MOVE_B: u8 = 3
+const MOVE_MINT: u8 = 4
+const MOVE_WSOL: u8 = 5
+const MOVE_SYSTEM: u8 = 6
+const MOVE_TOKEN: u8 = 7
+const MOVE_TOKEN_2022: u8 = 8
+
+priv fn mover(n: u8) -> Pubkey { addr(100 + n) }
+
+/// A transaction of these instructions. Its fee is 5, and accounts 2 and 3 can hold tokens of account 4.
+priv fn moving(move steps: Vec<CompiledInstruction>, before: [(u8, u64)], after: [(u8, u64)]) -> Receipt {
+    let r = plain_swap()
+    r.transaction.message.keys = [mover(0), mover(1), mover(2), mover(3), mover(4), ids.WRAPPED_SOL, ids.SYSTEM, ids.TOKEN, ids.TOKEN_2022].to_vec()
+    r.transaction.message.instructions = steps
+    r.inner = []
+    r.logs = ["Program log: something"].to_vec()
+    r.fee = 5
+    r.lamports_before = [1_005u64, 50, 20, 20, 1, 1, 1, 1, 1].to_vec()
+    r.lamports_after = [1_000u64, 50, 20, 20, 1, 1, 1, 1, 1].to_vec()
+    r.tokens_before = tokens_of(before)
+    r.tokens_after = tokens_of(after)
+    r
+}
+
+priv fn moves(r: Receipt) -> Vec<Transfer> { r.transfers() ?? [] }
+
+priv fn tokens_of(list: [(u8, u64)]) -> Vec<TokenBalance> {
+    let out: Vec<TokenBalance> = []
+    for (account, amount) in list {
+        out.push(TokenBalance { account: account.to_u64(), mint: mover(MOVE_MINT), owner: .Some(if account == MOVE_A { mover(MOVE_PAYER) } else { mover(MOVE_OTHER) }), amount, decimals: 6 })
+    }
+    out
+}
+
+/// A number as four bytes, and the numbers after it as eight each.
+priv fn sys(kind: u32, numbers: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(kind)
+    for n in numbers { out.push_u64_le(n) }
+    out
+}
+
+/// Number bytes, and then an amount.
+priv fn tok(kind: [u8], amount: u64) -> Vec<u8> {
+    let out = kind.to_vec()
+    out.push_u64_le(amount)
+    out
+}
+
+/// The only transfer of one instruction.
+priv fn only(program: u8, accounts: [u8], data: [u8]) -> Option<Transfer> {
+    let all = moving([ran(program, accounts, data)].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 90), (MOVE_B, 10)]).transfers()?
+    if all.len() == 1 { all.get_cloned(0) } else { .None }
+}
+
+test "transfers: every way the System program moves SOL" {
+    let seeded = sys(3, [])
+    for _ in 0..32 { seeded.push(9) }
+    seeded.push_u64_le(3)
+    for _ in 0..3 { seeded.push(120) }
+    seeded.push_u64_le(7)
+    seeded.push_u64_le(165)
+    let wide = sys(3, [])
+    for _ in 0..32 { wide.push(9) }
+    wide.push_u64_le(std.u64.MAX)
+    let from_seed = sys(11, [7, 3])
+    for _ in 0..35 { from_seed.push(1) }
+    let sent = Transfer {
+        mint: .Some(ids.WRAPPED_SOL), is_sol: true, from: .Some(mover(0)), to: .Some(mover(1))
+        source: .Some(mover(0)), dest: .Some(mover(1)), amount: .Some(7), arrived: .Some(7)
+    }
+    for data in [sys(0, [7, 165]), sys(2, [7]), sys(5, [7]), seeded] {
+        assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_OTHER], data) == .Some(sent.clone())
+    }
+    assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_MINT, MOVE_OTHER], from_seed) == .Some(sent.clone())
+    // this one names the new account first, and the one that pays may be missing if nothing is paid
+    assert only(MOVE_SYSTEM, [MOVE_OTHER, MOVE_PAYER], sys(13, [7, 165])) == .Some(sent.clone())
+    assert only(MOVE_SYSTEM, [MOVE_OTHER], sys(13, [0, 165])).is_none()
+    // nothing sent, no such account, cut data, and other instructions
+    assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_OTHER], sys(2, [0])).is_none()
+    assert only(MOVE_SYSTEM, [MOVE_PAYER], sys(2, [7])).is_none()
+    assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_OTHER], [2, 0, 0, 0, 7]).is_none()
+    assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_OTHER], wide).is_none()
+    for kind in [1u32, 4, 6, 7, 8, 9, 10, 12, 14] { assert only(MOVE_SYSTEM, [MOVE_PAYER, MOVE_OTHER], sys(kind, [7, 7])).is_none() }
+}
+
+test "transfers: tokens sent, made and burned" {
+    let sent = Transfer {
+        mint: .Some(mover(MOVE_MINT)), from: .Some(mover(0)), to: .Some(mover(1))
+        source: .Some(mover(MOVE_A)), dest: .Some(mover(MOVE_B)), amount: .Some(10), arrived: .Some(10)
+    }
+    for program in [MOVE_TOKEN, MOVE_TOKEN_2022] {
+        assert only(program, [MOVE_A, MOVE_B, MOVE_PAYER], tok([3], 10)) == .Some(sent.clone())
+        assert only(program, [MOVE_A, MOVE_MINT, MOVE_B, MOVE_PAYER], tok([12], 10)) == .Some(sent.clone())
+        for kind in [7u8, 14] { assert only(program, [MOVE_MINT, MOVE_B], tok([kind], 10)) == .Some(Transfer { from: .None, source: .None, ..sent.clone() }) }
+        for kind in [8u8, 15] { assert only(program, [MOVE_A, MOVE_MINT], tok([kind], 10)) == .Some(Transfer { to: .None, dest: .None, arrived: .None, ..sent.clone() }) }
+        assert only(program, [MOVE_A, MOVE_B, MOVE_PAYER], tok([3], 0)).is_none()
+        assert only(program, [MOVE_A, MOVE_B, MOVE_PAYER], [3, 1]).is_none()
+        assert only(program, [MOVE_A], tok([3], 10)).is_none()
+    }
+    // the burns of a mint that has a say in them are only in Token-2022
+    for kind in [1u8, 2] {
+        assert only(MOVE_TOKEN_2022, [MOVE_A, MOVE_MINT], tok([46, kind], 10)) == .Some(Transfer { to: .None, dest: .None, arrived: .None, ..sent.clone() })
+        assert only(MOVE_TOKEN, [MOVE_A, MOVE_MINT], tok([46, kind], 10)).is_none()
+    }
+    assert only(MOVE_TOKEN_2022, [MOVE_A, MOVE_MINT], tok([46, 0], 10)).is_none()
+}
+
+test "transfers: what a token kept is told if the balances can tell it" {
+    let checked = ran(MOVE_TOKEN_2022, [MOVE_A, MOVE_MINT, MOVE_B, MOVE_PAYER], tok([12], 10))
+    let one = moves(moving([checked.clone()].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 90), (MOVE_B, 9)]))
+    assert one.len() == 1 && one[0].amount == .Some(10) && one[0].arrived == .Some(9)
+    // of two, nobody can say which one lost how much, unless none was lost
+    let two = moves(moving([checked.clone(), checked.clone()].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 80), (MOVE_B, 18)]))
+    assert two.len() == 2 && two[0].arrived.is_none() && two[1].arrived.is_none() && two[1].amount == .Some(10)
+    let whole = moves(moving([checked.clone(), checked.clone()].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 80), (MOVE_B, 20)]))
+    assert whole[0].arrived == .Some(10) && whole[1].arrived == .Some(10)
+    // more came than was sent, or more was lost than that: something here is not read
+    for has in [11u64, 200] { assert moves(moving([checked.clone()].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 90), (MOVE_B, has)]))[0].arrived.is_none() }
+    assert moves(moving([checked.clone()].to_vec(), [(MOVE_A, 100), (MOVE_B, 50)], [(MOVE_A, 90), (MOVE_B, 9)]))[0].arrived.is_none()
+    // an instruction that hides its amount makes the rest uncertain
+    let hidden = ran(MOVE_TOKEN_2022, [MOVE_B, MOVE_MINT], [27, 5, 0])
+    assert moves(moving([checked.clone(), hidden].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 90), (MOVE_B, 9)]))[0].arrived.is_none()
+    // stated in the instruction itself
+    let stated = tok([26, 1], 10)
+    stated.push(6)
+    stated.push_u64_le(2)
+    assert (only(MOVE_TOKEN_2022, [MOVE_A, MOVE_MINT, MOVE_B], stated)) is .Some(x) && x.arrived == .Some(8)
+    // and what it kept in the end goes to someone
+    let r = moves(moving([ran(MOVE_TOKEN_2022, [MOVE_MINT, MOVE_B, MOVE_PAYER], [26, 2])].to_vec(), [(MOVE_B, 5)], [(MOVE_B, 12)]))
+    assert r.len() == 1 && r[0].source == .Some(mover(MOVE_MINT)) && r[0].from.is_none() && r[0].to == .Some(mover(1)) && r[0].arrived == .Some(7)
+}
+
+test "transfers: a batch counts as its parts" {
+    let parts: Vec<u8> = [255, 3, 9]
+    parts.push_bytes(tok([3], 6))
+    parts.push(3)
+    parts.push(9)
+    parts.push_bytes(tok([3], 4))
+    let got = moves(moving([ran(MOVE_TOKEN, [MOVE_A, MOVE_B, MOVE_PAYER, MOVE_A, MOVE_B, MOVE_PAYER], parts)].to_vec(), [(MOVE_A, 100)], [(MOVE_A, 90), (MOVE_B, 10)]))
+    assert got.len() == 2 && got[0].amount == .Some(6) && got[1].amount == .Some(4) && got[0].place == 1 && got[1].place == 2
+}
+
+test "transfers: an account is made, gets wrapped SOL and is closed" {
+    let owner: Vec<u8> = [18]
+    owner.push_bytes(mover(MOVE_PAYER).bytes)
+    let r = moving([
+        ran(MOVE_SYSTEM, [MOVE_PAYER, MOVE_A], sys(0, [30, 165]))
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_WSOL], owner)
+        ran(MOVE_SYSTEM, [MOVE_PAYER, MOVE_A], sys(2, [100]))
+        ran(MOVE_TOKEN, [MOVE_A], [17])
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_B, MOVE_PAYER], tok([3], 60))
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_PAYER, MOVE_PAYER], [9])
+    ].to_vec(), [], [])
+    r.lamports_before[2] = 0
+    r.lamports_after = [940u64, 50, 0, 80, 1, 1, 1, 1, 1].to_vec()
+    let got = moves(r)
+    assert got.len() == 4
+    assert got[0].is_sol && got[0].to == .Some(mover(MOVE_PAYER)) && got[1].to == .Some(mover(MOVE_PAYER)) && got[1].amount == .Some(100)
+    assert !got[2].is_sol && got[2].mint == .Some(ids.WRAPPED_SOL) && got[2].from == .Some(mover(MOVE_PAYER)) && got[2].amount == .Some(60)
+    assert got[3].closes && got[3].is_sol && got[3].amount == .Some(70) && got[3].to == .Some(mover(MOVE_PAYER)) && got[3].place == 5
+    // a program put more into it on its own, which only the wallet's balance shows
+    r.lamports_after[0] += 1
+    assert moves(r)[3].closes && moves(r)[3].amount.is_none()
+}
+
+test "transfers: SOL that leaves a token account without an amount" {
+    for (kind, program) in [(38u8, MOVE_TOKEN_2022), (45, MOVE_TOKEN)] {
+        let data: Vec<u8> = if kind == 45 { [45, 0] } else { [38] }
+        let r = moving([ran(program, [MOVE_A, MOVE_OTHER, MOVE_PAYER], data)].to_vec(), [(MOVE_A, 1)], [(MOVE_A, 1)])
+        r.lamports_after[2] = 8
+        let got = moves(r)
+        assert got.len() == 1 && got[0].is_sol && !got[0].closes && got[0].amount == .Some(12) && got[0].from == .Some(mover(0)) && got[0].to == .Some(mover(1))
+    }
+    assert (only(MOVE_TOKEN, [MOVE_A, MOVE_OTHER], tok([45, 1], 9))) is .Some(x) && x.amount == .Some(9)
+    assert only(MOVE_TOKEN, [MOVE_A, MOVE_OTHER], [45]).is_none()
+}
+
+test "transfers: a swap's own are marked, and a failed transaction has none" {
+    let r = plain_swap()
+    let got = moves(r)
+    assert got.len() == 2 && (got.all { x => x.trade == .Some(0) })
+    r.failed = true
+    assert moves(r).is_empty()
+}
+
+test "transfers: nothing made up can stop it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let count: u64 = 0
+    for _ in 0..200 {
+        let steps: Vec<CompiledInstruction> = []
+        for _ in 0..1 + rng.below(8) {
+            let program = MOVE_SYSTEM + (rng.below(3)).to_u8()
+            let accounts: Vec<u8> = []
+            for _ in 0..rng.below(5) { accounts.push((rng.below(9)).to_u8()) }
+            let kinds: [u8; 20] = [0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 16, 17, 18, 26, 38, 45, 46, 27]
+            let data: Vec<u8> = [kinds[rng.below(20)]]
+            if program == MOVE_SYSTEM { for _ in 0..3 { data.push(0) } } else if data[0] >= 26 { data.push((rng.below(4)).to_u8()) }
+            let small = rng.below(2) == 0
+            for _ in 0..rng.below(6) { data.push_u64_le(if small { rng.below(60) } else { rng.below(std.u64.MAX) }) }
+            steps.push(ran(program, accounts, data))
+        }
+        let big = rng.below(std.u64.MAX)
+        let r = moving(steps, [(MOVE_A, 100), (MOVE_B, big)], [(MOVE_A, big), (MOVE_B, rng.below(std.u64.MAX))])
+        for i in 0..9 { r.lamports_before[i] = rng.below(100) }
+        let got = moves(r)
+        for x in got {
+            count += 1
+            assert x.amount != .Some(0) && (x.source.is_some() || x.dest.is_some())
+            if x.arrived is .Some(n) && x.amount is .Some(all) { assert n <= all }
+        }
+        // short lists are what a careless server sends
+        r.lamports_after = []
+        r.lamports_before = [1u64].to_vec()
+        assert moves(r).len() >= got.len()
+    }
+    assert count > 50
+}
+
+test "transfers: SOL put into an account as it is made is its owner's" {
+    // how most apps wrap SOL: an account for one transaction, made with all of the SOL at once
+    let owner: Vec<u8> = [18]
+    owner.push_bytes(mover(MOVE_PAYER).bytes)
+    let steps: Vec<CompiledInstruction> = [
+        ran(MOVE_SYSTEM, [MOVE_PAYER, MOVE_A], sys(0, [100, 165]))
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_WSOL], owner)
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_PAYER, MOVE_PAYER], [9])
+    ].to_vec()
+    let r = moving(steps, [], [])
+    r.lamports_before[2] = 0
+    r.lamports_after[2] = 0
+    let got = moves(r)
+    assert got.len() == 2 && got[0].source == .Some(mover(MOVE_PAYER)) && got[0].dest == .Some(mover(MOVE_A))
+    // or it looks as if the wallet had paid a stranger
+    assert got[0].from == .Some(mover(MOVE_PAYER)) && got[0].to == .Some(mover(MOVE_PAYER)) && got[1].to == .Some(mover(MOVE_PAYER))
+    // the same address used twice belongs to each owner in turn
+    let other: Vec<u8> = [18]
+    other.push_bytes(mover(MOVE_OTHER).bytes)
+    r.transaction.message.instructions.push(ran(MOVE_SYSTEM, [MOVE_PAYER, MOVE_A], sys(0, [100, 165])))
+    r.transaction.message.instructions.push(ran(MOVE_TOKEN, [MOVE_A, MOVE_WSOL], other))
+    let both = moves(r)
+    assert both.len() == 3 && both[0].to == .Some(mover(MOVE_PAYER)) && both[2].to == .Some(mover(MOVE_OTHER))
+}
+
+test "transfers: Token-2022's own wrapped SOL keeps no fee" {
+    let native = Pubkey.parse("9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP")?
+    let r = moving([
+        ran(MOVE_TOKEN_2022, [MOVE_A, MOVE_MINT, MOVE_B, MOVE_PAYER], tok([12], 10))
+        ran(MOVE_TOKEN_2022, [MOVE_B, MOVE_OTHER, MOVE_OTHER], [9])
+    ].to_vec(), [(MOVE_A, 100), (MOVE_B, 0)], [(MOVE_A, 90)])
+    r.transaction.message.keys[4] = native
+    for t in mut r.tokens_before { t.mint = native }
+    for t in mut r.tokens_after { t.mint = native }
+    r.lamports_before[2] = 120
+    r.lamports_after = [1_000u64, 80, 110, 0, 1, 1, 1, 1, 1].to_vec()
+    assert "${WRAPPED_SOL_2022}" == "${native}"
+    let got = moves(r)
+    // closing pays out what is in it, with the tokens still there
+    assert got.len() == 2 && got[0].amount == .Some(10) && got[0].arrived == .Some(10)
+    assert got[1].closes && got[1].amount == .Some(30)
+}

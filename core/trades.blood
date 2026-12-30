@@ -87,8 +87,9 @@ pub struct Trade {
 /// happened.
 ///
 /// A route counts once, from its first token to its last. That holds for Jupiter and for
-/// PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`, and what a route did inside a pool is not listed again. Other
-/// apps' routes are listed as the separate trades they make.
+/// PumpSwap's `multi_hop_swap`, Raydium CLMM's `swap_router_base_in` and Orca's `two_hop_swap`, and what a
+/// route did inside a pool is not listed again. Other apps' routes are listed as the separate trades they
+/// make.
 ///
 /// An empty list can also mean that the trades cannot be read: `Receipt.can_read_trades` tells.
 pub fn Receipt.trades(r: Receipt) -> Vec<Trade> {
@@ -141,6 +142,13 @@ priv fn trades_at(r: Receipt, steps: [Step]) -> Option<Vec<Placed>> {
         at += 1
     }
     .Some(out)
+}
+
+/// The steps that each of `Receipt.trades` ran, as the first and the one after the last.
+priv fn trade_ranges(r: Receipt, steps: [Step]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in trades_at(r, steps) ?? [] { out.push((p.at, end_of(steps, p.at))) }
+    out
 }
 
 /// What each step logged. Empty if the logs could not be matched to the steps.
@@ -322,9 +330,9 @@ priv fn Receipt.curve_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Opt
     let is_sol = curve.trade.quote_mint.is_none()
     let quote_account = account_at(step, at_.quote_account)?
     let (paid, got) = if at_.is_buy {
-        (if is_sol { curve.quote } else { paid_from(r, steps, inside, quote_account, false)? }, got_in(r, steps, inside, base_account, false)?)
+        (if is_sol { curve.quote } else { paid_from(r, inside, quote_account, false)? }, got_in(r, inside, base_account, false)?)
     } else {
-        (paid_from(r, steps, inside, base_account, false)?, if is_sol { curve.quote } else { got_in(r, steps, inside, quote_account, false)? })
+        (paid_from(r, inside, base_account, false)?, if is_sol { curve.quote } else { got_in(r, inside, quote_account, false)? })
     }
     r.checked(.PumpFun, step, at_, event.user, paid, got, curve.fees)
 }
@@ -440,8 +448,8 @@ priv fn Receipt.pump_route(r: Receipt, steps: [Step], at: u64, end: u64) -> Opti
     let last = count - 1
     let first_sol: Option<Leg> = if hops[0].is_buy { hops[0].sol } else { .None }
     let last_sol: Option<Leg> = if hops[last].is_buy { .None } else { hops[last].sol }
-    let paid = if first_sol is .Some(leg) { leg } else { paid_from(r, steps, inside, account_at(step, 1)?, false)? }
-    let got = if last_sol is .Some(leg) { leg } else { got_in(r, steps, inside, account_at(step, 2)?, false)? }
+    let paid = if first_sol is .Some(leg) { leg } else { paid_from(r, inside, account_at(step, 1)?, false)? }
+    let got = if last_sol is .Some(leg) { leg } else { got_in(r, inside, account_at(step, 2)?, false)? }
     // the ends of the route, as its hops list them
     let (from, to) = if hops[0].is_buy { (17u64, 16 + 5 * last) } else { (16u64, 16 + 5 * last + 1) }
     if r.account(step, from) != .Some(paid.mint) || r.account(step, to) != .Some(got.mint) { return .None }
@@ -472,6 +480,8 @@ priv fn Receipt.amm_trade(r: Receipt, steps: [Step], at: u64, end: u64) -> Optio
 const CPMM_SWAPS: [[u8; 8]; 2] = [[143, 190, 90, 218, 196, 30, 51, 222], [55, 217, 98, 86, 163, 74, 180, 173]]
 const CLMM_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200]
 const CLMM_SWAP_2: [u8; 8] = [43, 4, 237, 11, 26, 201, 30, 98]
+/// `swap_router_base_in`, which goes through several pools in one instruction.
+priv const CLMM_ROUTE: [u8; 8] = [69, 125, 115, 218, 245, 186, 242, 196]
 
 priv fn Receipt.cpmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
     let step = steps[at]
@@ -496,6 +506,7 @@ priv fn Receipt.cpmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records
 
 priv fn Receipt.clmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
     let step = steps[at]
+    if is_call(step.data, CLMM_ROUTE) { return r.clmm_route(steps, at, end, records) }
     let newer = is_call(step.data, CLMM_SWAP_2)
     if !newer && !is_call(step.data, CLMM_SWAP) { return .None }
     let (paid, got) = both_sides(r, steps, at, end, account_at(step, 3)?, account_at(step, 4)?)?
@@ -507,11 +518,7 @@ priv fn Receipt.clmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records
         for data in records.logged[at] {
             let .Some(e) = raydium.ClmmSwap.parse(data) else { continue }
             if e.pool != pool { continue }
-            if raydium.ClmmTradeFee.parse(data) is .Some(f) {
-                let (pool_in, pool_out) = if e.zero_for_one { (f.fee_0, f.fee_1) } else { (f.fee_1, f.fee_0) }
-                add_fee(mut fees, .Pool, paid.mint, pool_in)
-                add_fee(mut fees, .Pool, got.mint, pool_out)
-            }
+            add_clmm_fees(mut fees, data, e, paid.mint, got.mint)
             let (fee_in, fee_out) = if e.zero_for_one { (e.transfer_fee_0, e.transfer_fee_1) } else { (e.transfer_fee_1, e.transfer_fee_0) }
             add_fee(mut fees, .Token, paid.mint, fee_in)
             add_fee(mut fees, .Token, got.mint, fee_out)
@@ -519,6 +526,72 @@ priv fn Receipt.clmm_trade(r: Receipt, steps: [Step], at: u64, end: u64, records
         }
     }
     .Some(Found { venue: .RaydiumClmm, pool: .Some(pool), trader: r.account(step, 0)?, paid, got, fees })
+}
+
+/// The pool fees of one CLMM swap, from its record.
+priv fn add_clmm_fees(mut fees: Vec<TradeFee>, data: [u8], e: raydium.ClmmSwap, mint_in: Pubkey, mint_out: Pubkey) {
+    let .Some(f) = raydium.ClmmTradeFee.parse(data) else { return }
+    let (pool_in, pool_out) = if e.zero_for_one { (f.fee_0, f.fee_1) } else { (f.fee_1, f.fee_0) }
+    add_fee(mut fees, .Pool, mint_in, pool_in)
+    add_fee(mut fees, .Pool, mint_out, pool_out)
+}
+
+/// CLMM's own router, which counts once. After six accounts it lists for each pool its settings, the pool,
+/// the trader's account for what comes out, the pool's account for each side, the mint of what comes out,
+/// and the price record. As many tick arrays as the swap needs follow, so where the next pool starts is
+/// known only from the transfers: each swap has one into its pool and then one out of it. The order is in
+/// `programs/amm/src/instructions/swap_router_base_in.rs` of github.com/raydium-io/raydium-clmm at commit 7eb1844.
+priv fn Receipt.clmm_route(r: Receipt, steps: [Step], at: u64, end: u64, records: Records) -> Option<Found> {
+    let step = steps[at]
+    let inside = steps[at..end]
+    let source = account_at(step, 1)?
+    // the token programs run right under the router. Deeper transfers are a token's own business.
+    let moves: Vec<Move> = []
+    for i in 1..inside.len() {
+        if inside[i].depth != step.depth + 1 { continue }
+        if move_in(inside, i) is .Some(m) { moves.push(m) }
+    }
+    if moves.is_empty() || moves.len() % 2 != 0 { return .None }
+    let pools: Vec<Pubkey> = []
+    let mints: Vec<Pubkey> = [r.account(step, 2)?]
+    let holder = source
+    let from: u64 = 6
+    for k in 0..moves.len() / 2 {
+        let (went, came) = (moves[2 * k], moves[2 * k + 1])
+        let p = from
+        while account_at(step, p + 3) != went.dest || account_at(step, p + 4) != came.source || account_at(step, p + 2) != came.dest {
+            // the first pool is right after the six
+            if k == 0 || p + 7 > step.accounts.len() { return .None }
+            p += 1
+        }
+        if went.source != .Some(holder) || went.dest.is_none() || came.source.is_none() { return .None }
+        // a route back to its first account must not pass through it on the way: see `comes_back_early`
+        if k > 0 && holder == source && moves[moves.len() - 1].dest == .Some(source) { return .None }
+        pools.push(r.account(step, p + 1)?)
+        mints.push(r.account(step, p + 5)?)
+        holder = came.dest?
+        from = p + 7
+    }
+    let (paid, got) = both_sides(r, steps, at, end, source, holder)?
+    if paid.mint != mints[0] || got.mint != mints[mints.len() - 1] { return .None }
+    let fees: Vec<TradeFee> = []
+    let hops: Vec<(raydium.ClmmSwap, u64)> = []
+    if at < records.logged.len() {
+        for i in 0..records.logged[at].len() {
+            if raydium.ClmmSwap.parse(records.logged[at][i]) is .Some(e) { hops.push((e, i)) }
+        }
+    }
+    // the records must be of these pools, or the fees stay unknown
+    let is_known = hops.len() == pools.len()
+    for i in 0..hops.len() { if is_known && hops[i].0.pool != pools[i] { is_known = false } }
+    if is_known {
+        for i in 0..hops.len() { add_clmm_fees(mut fees, records.logged[at][hops[i].1], hops[i].0, mints[i], mints[i + 1]) }
+        let (first, last) = (hops[0].0, hops[hops.len() - 1].0)
+        add_fee(mut fees, .Token, paid.mint, if first.zero_for_one { first.transfer_fee_0 } else { first.transfer_fee_1 })
+        add_fee(mut fees, .Token, got.mint, if last.zero_for_one { last.transfer_fee_1 } else { last.transfer_fee_0 })
+    }
+    let pool: Option<Pubkey> = if pools.len() == 1 { .Some(pools[0]) } else { .None }
+    .Some(Found { venue: .RaydiumClmm, pool, trader: r.account(step, 0)?, paid, got, fees })
 }
 
 const LAUNCH_BUYS: [[u8; 8]; 2] = [[250, 234, 13, 123, 213, 156, 19, 236], [24, 211, 116, 40, 105, 3, 153, 56]]

@@ -285,6 +285,9 @@ priv fn read_account_info(data: [u8], move r: proto.Reader) -> AccountUpdate fai
 /// The most instructions to read of a transaction. Solana allows 64.
 priv const MOST_INNER: u64 = 256
 
+/// The most token balances to read in one list: one for each account, which a byte numbers.
+priv const MOST_BALANCES: u64 = 256
+
 priv fn read_transaction(data: [u8], move r: proto.Reader) -> (solana.Receipt, u64) fails { proto.Error, BadMessage } {
     let slot: u64 = 0
     let index: u64 = 0
@@ -392,7 +395,13 @@ priv fn read_message(data: [u8], move r: proto.Reader) -> solana.Message fails {
             _ => ()
         }
     }
-    if is_first_version { m.version = .V1 }
+    if is_first_version {
+        m.version = .V1
+        // this version counts these in one byte
+        if m.keys.len() > 255 || m.instructions.len() > 255 || (m.instructions.any { ix => ix.accounts.len() > 255 }) {
+            fail bad("a version 1 transaction with more than its counts can say")
+        }
+    }
     m
 }
 
@@ -403,13 +412,20 @@ priv fn read_lookup(data: [u8], move r: proto.Reader) -> solana.AddressLookup fa
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 => table = .Some(as_key(r.bytes_view(data, f)?)?)
-            2 => writable = r.bytes(data, f)?
-            3 => readonly = r.bytes(data, f)?
+            2 => writable = as_part(r.bytes_view(data, f)?)?
+            3 => readonly = as_part(r.bytes_view(data, f)?)?
             _ => ()
         }
     }
     let .Some(t) = table else { fail bad("a lookup table without an address") }
     solana.AddressLookup { table: t, writable, readonly }
+}
+
+/// The accounts or the data of an instruction. A transaction states their length in 16 bits, so
+/// `Transaction.to_bytes` could not write a longer one.
+priv fn as_part(bytes: [u8]) -> Vec<u8> fails { BadMessage } {
+    if bytes.len() > 0xffff { fail bad("a part of an instruction that is longer than a transaction can hold") }
+    bytes.to_vec()
 }
 
 /// An instruction, and how deep it ran if that is there. The two kinds have the same first fields.
@@ -419,8 +435,8 @@ priv fn read_instruction(data: [u8], move r: proto.Reader) -> (solana.CompiledIn
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 => out.program_index = as_byte(r.uint32(data, f)?)?
-            2 => out.accounts = r.bytes(data, f)?
-            3 => out.data = r.bytes(data, f)?
+            2 => out.accounts = as_part(r.bytes_view(data, f)?)?
+            3 => out.data = as_part(r.bytes_view(data, f)?)?
             4 => depth = .Some(r.uint32(data, f)?.to_u64())
             _ => ()
         }
@@ -465,10 +481,12 @@ priv fn read_meta(data: [u8], move r: proto.Reader) -> solana.Receipt fails { pr
             6 => m.logs.push(r.string(data, f)?)
             7 => {
                 let part = r.child(data, f)?
+                if m.tokens_before.len() == MOST_BALANCES { fail bad("more token balances than a transaction has accounts") }
                 m.tokens_before.push(read_balance(data, part)?)
             }
             8 => {
                 let part = r.child(data, f)?
+                if m.tokens_after.len() == MOST_BALANCES { fail bad("more token balances than a transaction has accounts") }
                 m.tokens_after.push(read_balance(data, part)?)
             }
             12 => m.loaded_writable.push(as_key(r.bytes_view(data, f)?)?)

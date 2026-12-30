@@ -1,0 +1,377 @@
+/// Who sent what to whom: the transfers that the instructions of a transaction state.
+///
+/// The layouts are from `system-interface/src/instruction.rs` in github.com/anza-xyz/solana-sdk at commit
+/// 938fca9, and `interface/src/instruction.rs` in github.com/solana-program/token at a33cf71 and in
+/// github.com/solana-program/token-2022 at 2305000, with its `extension` folder.
+namespace solana
+
+/// SOL or tokens that one instruction moved, made or burned.
+@derive(Eq)
+pub struct Transfer {
+    /// `ids.WRAPPED_SOL` for SOL, wrapped or not. `.None` if the server does not say which token it is.
+    pub mint: Option<Pubkey> = .None
+    /// Whether it is SOL itself and not a token, so also when it goes into an account for wrapped SOL.
+    pub is_sol: bool = false
+    /// The wallet it left: the token account's owner at that time, or for SOL the address itself. It is
+    /// `.None` for new tokens, and if the server does not say who owns the token account. SOL for an account
+    /// that is just being made goes to the one who owns it once it is a token account.
+    pub from: Option<Pubkey> = .None
+    pub to: Option<Pubkey> = .None
+    /// The accounts themselves. No `source` means new tokens, and no `dest` burned ones. The fees that a
+    /// token kept from transfers come from its mint when they are paid out.
+    pub source: Option<Pubkey> = .None
+    pub dest: Option<Pubkey> = .None
+    /// What left `source`. A few instructions do not say how much, and then it is worked out from the
+    /// balances, or `.None` if they cannot tell.
+    pub amount: Option<u64> = .None
+    /// What came to `dest`: less than `amount` if the token itself keeps a fee. `.None` if the balances
+    /// cannot tell how much it kept, and for burned tokens.
+    pub arrived: Option<u64> = .None
+    /// Whether it is all the SOL of a token account that was closed. Its `amount` is what the instructions
+    /// before it had left there.
+    pub closes: bool = false
+    /// Which of `Receipt.instructions` it was.
+    pub place: u64 = 0
+    /// Which of `Receipt.trades` it was part of. `.None` if it was in none that this library can read,
+    /// which does not prove that it was in no trade.
+    pub trade: Option<u64> = .None
+}
+
+/// The mint of wrapped SOL in Token-2022, which has its own: `interface/src/native_mint.rs`. Like the other
+/// one, its tokens are the account's SOL and need not be gone when the account is closed.
+/// `9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP`
+priv const WRAPPED_SOL_2022: Pubkey = Pubkey { bytes: [
+    131, 13, 252, 159, 222, 95, 230, 184, 170, 124, 4, 164, 118, 233, 30, 138,
+    198, 187, 38, 74, 173, 144, 250, 25, 201, 223, 73, 216, 92, 62, 91, 94,
+] }
+
+priv fn is_wrapped(mint: Option<Pubkey>) -> bool { mint == .Some(ids.WRAPPED_SOL) || mint == .Some(WRAPPED_SOL_2022) }
+
+/// What is known about an account while the instructions run.
+@derive(Copy)
+priv struct Purse {
+    is_token: bool = false
+    mint: Option<Pubkey> = .None
+    owner: Option<Pubkey> = .None
+    /// By what was stated so far. `.None` if that does not add up.
+    tokens: Option<u64> = .None
+    lamports: Option<u64> = .None
+    /// Whether an instruction changed the tokens in a way that is not read here.
+    is_unsure: bool = false
+    /// How many transfers are still open: with a fee that is not stated, or an amount that is not.
+    open_fees: u64 = 0
+    open_tokens: u64 = 0
+    open_lamports: u64 = 0
+}
+
+/// Something about one transfer that a balance can tell later.
+@derive(Copy)
+priv struct Open { of: u64, account: u64, what: What }
+
+@derive(Copy, Eq)
+priv enum What {
+    Fee
+    TokensIn
+    LamportsOut
+    /// What wrapped SOL came to when its account was closed. A program can have put more into it on its
+    /// own, so this only stands if the balance of `account`, which it went to, fits as well.
+    Unwrapped
+    Done
+}
+
+priv struct MoveBook { purses: Vec<Purse>, out: Vec<Transfer>, open: Vec<Open> }
+
+/// The transfers in the order they ran, of SOL and of tokens, with new and burned tokens. It leaves out
+/// transfers of nothing, and has none for a transaction that failed. `.None` means that they cannot be
+/// told, for the same reasons as in `Receipt.instructions`.
+///
+/// A swap has at least two of these, and `Transfer.trade` tells which. Wrapping SOL is a transfer from a
+/// wallet to itself.
+///
+/// **It is not all that moved.** Programs can take SOL from their own accounts without a transfer, as
+/// pump.fun does when it pays for coins, and the stake and vote programs. The network fee, rewards, and
+/// Token-2022's confidential transfers are not here either. For what a wallet gained or lost in total, see
+/// `Receipt.activity`.
+pub fn Receipt.transfers(r: Receipt) -> Option<Vec<Transfer>> {
+    if r.failed { return .Some([]) }
+    let steps = steps_of(r)?
+    let b = MoveBook { purses: purses_of(r), out: [], open: [] }
+    for i in 0..steps.len() {
+        let from = b.out.len()
+        if steps[i].program == ids.SYSTEM { r.system_step(mut b, steps[i]) }
+        if steps[i].program == ids.TOKEN || steps[i].program == ids.TOKEN_2022 { r.token_step(mut b, steps[i]) }
+        for k in from..b.out.len() { b.out[k].place = i }
+    }
+    // the last balances settle what is open
+    for i in 0..b.purses.len() {
+        if b.purses[i].open_fees + b.purses[i].open_tokens > 0 { settle_tokens(mut b, i, held(r.tokens_after, i)) }
+        if b.purses[i].open_lamports > 0 && i < r.lamports_after.len() { settle_lamports(mut b, i, r.lamports_after[i]) }
+    }
+    for o in b.open {
+        if o.what != .Unwrapped || o.of >= b.out.len() { continue }
+        if o.account >= r.lamports_after.len() || b.purses[o.account].lamports != .Some(r.lamports_after[o.account]) {
+            b.out[o.of].amount = .None
+            b.out[o.of].arrived = .None
+        }
+    }
+    let k: u64 = 0
+    let ranges = trade_ranges(r, steps)
+    for n in 0..ranges.len() {
+        while k < b.out.len() && b.out[k].place < ranges[n].0 { k += 1 }
+        while k < b.out.len() && b.out[k].place < ranges[n].1 {
+            b.out[k].trade = .Some(n)
+            k += 1
+        }
+    }
+    // some only turned out to be nothing just now
+    b.out.retain { x => x.amount != .Some(0) }
+    .Some(b.out)
+}
+
+/// What each account had when the transaction started, after the fee was taken.
+priv fn purses_of(r: Receipt) -> Vec<Purse> {
+    let out: Vec<Purse> = []
+    for i in 0..256u64 {
+        let p = Purse {}
+        if i < r.lamports_before.len() { p.lamports = if i == 0 { minus(r.lamports_before[0], r.fee) } else { .Some(r.lamports_before[i]) } }
+        out.push(p)
+    }
+    // an account that is only there afterwards was made on the way
+    for t in r.tokens_after { if t.account < 256 { out[t.account] = Purse { is_token: true, mint: .Some(t.mint), owner: t.owner, tokens: .Some(0), ..out[t.account] } } }
+    for t in r.tokens_before { if t.account < 256 { out[t.account] = Purse { is_token: true, mint: .Some(t.mint), owner: t.owner, tokens: .Some(t.amount), ..out[t.account] } } }
+    out
+}
+
+priv fn Receipt.wallet_of(r: Receipt, b: MoveBook, i: u64) -> Option<Pubkey> { if b.purses[i].is_token { b.purses[i].owner } else { r.key(i) } }
+
+priv fn minus(a: u64, b: u64) -> Option<u64> { if b > a { .None } else { .Some(a - b) } }
+
+// ---- SOL ----
+
+priv fn Receipt.system_step(r: Receipt, mut b: MoveBook, step: Step) {
+    let .Some((source, dest, lamports)) = sol_moved(step) else { return }
+    r.move_sol(mut b, source, dest, .Some(lamports), false)
+}
+
+/// The accounts and the lamports of one of the System program's instructions that move SOL.
+priv fn sol_moved(step: Step) -> Option<(u64, u64, u64)> {
+    let r = std.bytes.Reader.new(step.data)
+    let (source, dest): (u64, u64) = match r.u32_le()? {
+        // CreateAccount, Transfer, WithdrawNonceAccount
+        0 | 2 | 5 => (0, 1)
+        // CreateAccountWithSeed: a base address and a text come first
+        3 => {
+            r.skip(32)?
+            let length = r.u64_le()?
+            if length > r.remaining() { return .None }
+            r.skip(length)?
+            (0, 1)
+        }
+        // TransferWithSeed
+        11 => (0, 2)
+        // CreateAccountAllowPrefund has the new account first
+        13 => (1, 0)
+        _ => return .None
+    }
+    let lamports = r.u64_le()?
+    .Some((account_at(step, source)?, account_at(step, dest)?, lamports))
+}
+
+/// Lists a transfer of SOL. Without `lamports`, the balance of `source` tells it in the end.
+priv fn Receipt.move_sol(r: Receipt, mut b: MoveBook, source: u64, dest: u64, lamports: Option<u64>, closes: bool) {
+    if lamports == .Some(0) { return }
+    let k = b.out.len()
+    b.out.push(Transfer {
+        mint: .Some(ids.WRAPPED_SOL), is_sol: true, from: r.wallet_of(b, source), to: r.wallet_of(b, dest)
+        source: r.key(source), dest: r.key(dest), amount: lamports, arrived: lamports, closes
+    })
+    if source == dest { return }
+    shift_lamports(mut b, source, dest, lamports)
+    if lamports.is_none() && !closes {
+        b.open.push(Open { of: k, account: source, what: .LamportsOut })
+        b.purses[source].open_lamports += 1
+    }
+}
+
+/// Moves lamports between two accounts in the book. Without a number, `dest` is not known from here on.
+priv fn shift_lamports(mut b: MoveBook, source: u64, dest: u64, lamports: Option<u64>) {
+    if source == dest { return }
+    let .Some(n) = lamports else {
+        b.purses[dest].lamports = .None
+        return
+    }
+    b.purses[source].lamports = if b.purses[source].lamports is .Some(had) { minus(had, n) } else { .None }
+    b.purses[dest].lamports = if b.purses[dest].lamports is .Some(had) { sum(had, n) } else { .None }
+}
+
+// ---- tokens ----
+
+priv fn Receipt.token_step(r: Receipt, mut b: MoveBook, step: Step) {
+    if step.data.is_empty() { return }
+    let extended = step.program == ids.TOKEN_2022
+    let first = account_at(step, 0) ?? return
+    match step.data[0] {
+        // InitializeAccount, with the owner as an account or in the data
+        1 => {
+            let owner: Option<Pubkey> = if account_at(step, 2) is .Some(i) { r.key(i) } else { .None }
+            r.opened(mut b, first, r.account_key(step, 1), owner)
+        }
+        16 | 18 => {
+            let owner: Option<Pubkey> = if step.data.len() >= 33 { Pubkey.from_slice(step.data[1..33]) } else { .None }
+            r.opened(mut b, first, r.account_key(step, 1), owner)
+        }
+        // SetAuthority, of the kind that gives a token account to another owner
+        6 => if step.data.len() >= 35 && step.data[1] == 2 && step.data[2] == 1 { b.purses[first].owner = Pubkey.from_slice(step.data[3..35]) }
+        // CloseAccount
+        9 => {
+            let dest = account_at(step, 1) ?? return
+            // tokens must be gone by then, except wrapped SOL
+            if b.purses[first].open_fees + b.purses[first].open_tokens > 0 { settle_tokens(mut b, first, 0) }
+            let all: Option<u64> = if b.purses[first].open_lamports == 0 { b.purses[first].lamports } else { .None }
+            if is_wrapped(b.purses[first].mint) && (all ?? 0) > 0 { b.open.push(Open { of: b.out.len(), account: dest, what: .Unwrapped }) }
+            r.move_sol(mut b, first, dest, all, true)
+            forget_open(mut b, first)
+            b.purses[first] = Purse { lamports: .Some(0) }
+        }
+        // WithdrawExcessLamports
+        38 => if account_at(step, 1) is .Some(dest) { r.move_sol(mut b, first, dest, .None, false) }
+        // UnwrapLamports, with or without an amount
+        45 => {
+            let dest = account_at(step, 1) ?? return
+            if step.data.len() >= 10 && step.data[1] == 1 {
+                r.move_sol(mut b, first, dest, .Some(std.bytes.load_u64_le(step.data, 2)), false)
+            } else if step.data.len() >= 2 && step.data[1] == 0 {
+                r.move_sol(mut b, first, dest, .None, false)
+            }
+        }
+        // the confidential extensions
+        27 | 37 | 42 if extended => unsure(mut b, step)
+        46 if extended && step.data.len() >= 2 && step.data[1] == 3 => unsure(mut b, step)
+        // WithdrawWithheldTokensFromMint and FromAccounts
+        26 if extended && step.data.len() >= 2 && (step.data[1] == 2 || step.data[1] == 3) => {
+            let dest = account_at(step, 1) ?? return
+            b.open.push(Open { of: b.out.len(), account: dest, what: .TokensIn })
+            b.purses[dest].open_tokens += 1
+            b.out.push(Transfer { mint: r.key(first), source: r.key(first), dest: r.key(dest), to: r.wallet_of(b, dest) })
+        }
+        _ => r.plain_move(mut b, step, extended)
+    }
+}
+
+priv fn Receipt.account_key(r: Receipt, step: Step, i: u64) -> Option<Pubkey> { r.key(account_at(step, i)?) }
+
+/// A token account begins, with nothing in it. The SOL that it was made with is its owner's from then on.
+priv fn Receipt.opened(r: Receipt, mut b: MoveBook, account: u64, mint: Option<Pubkey>, owner: Option<Pubkey>) {
+    b.purses[account] = Purse { is_token: true, mint, owner, tokens: .Some(0), ..b.purses[account] }
+    let key = r.key(account)
+    let k = b.out.len()
+    while k > 0 {
+        k -= 1
+        // before this it was another account at the same address
+        if b.out[k].closes && b.out[k].source == key { return }
+        if b.out[k].is_sol && b.out[k].dest == key { b.out[k].to = owner }
+    }
+}
+
+priv fn unsure(mut b: MoveBook, step: Step) { for a in step.accounts { b.purses[a.to_u64()].is_unsure = true } }
+
+/// Transfers, new tokens and burned ones.
+priv fn Receipt.plain_move(r: Receipt, mut b: MoveBook, step: Step, extended: bool) {
+    // the places of the accounts, the amount in the data, and the fee if it is stated
+    let kind = step.data[0]
+    let sub: u8 = if step.data.len() > 1 { step.data[1] } else { 255 }
+    let (source, dest, mint, at): (Option<u64>, Option<u64>, Option<u64>, u64) = match kind {
+        3 => (.Some(0), .Some(1), .None, 1)
+        12 => (.Some(0), .Some(2), .Some(1), 1)
+        7 | 14 => (.None, .Some(1), .Some(0), 1)
+        8 | 15 => (.Some(0), .None, .Some(1), 1)
+        26 if extended && sub == 1 => (.Some(0), .Some(2), .Some(1), 2)
+        // Burn and BurnChecked of a mint that has a say in it
+        46 if extended && (sub == 1 || sub == 2) => (.Some(0), .None, .Some(1), 2)
+        _ => return
+    }
+    if step.data.len() < at + 8 { return }
+    let amount = std.bytes.load_u64_le(step.data, at)
+    if amount == 0 { return }
+    let from: Option<u64> = if source is .Some(i) { .Some(account_at(step, i) ?? return) } else { .None }
+    let to: Option<u64> = if dest is .Some(i) { .Some(account_at(step, i) ?? return) } else { .None }
+    let token: Option<Pubkey> = if mint is .Some(i) { r.account_key(step, i) } else { .None }
+    if from is .Some(i) && token.is_none() { token = b.purses[i].mint }
+    if to is .Some(i) && token.is_none() { token = b.purses[i].mint }
+    let t = Transfer { mint: token, amount: .Some(amount) }
+    if from is .Some(i) {
+        t.source = r.key(i)
+        t.from = r.token_owner(b, i)
+    }
+    if to is .Some(i) {
+        t.dest = r.key(i)
+        t.to = r.token_owner(b, i)
+        t.arrived = .Some(amount)
+    }
+    let k = b.out.len()
+    // a token cannot keep anything of a transfer from an account to itself
+    if from != to {
+        if kind == 26 && step.data.len() >= 19 { t.arrived = minus(amount, std.bytes.load_u64_le(step.data, 11)) }
+        // only with the mint at hand can a token keep a fee, and this one does not say it
+        let is_open = extended && kind == 12 && !is_wrapped(token)
+        if is_open { t.arrived = .None }
+        if from is .Some(i) { b.purses[i].tokens = if b.purses[i].tokens is .Some(had) { minus(had, amount) } else { .None } }
+        if to is .Some(i) {
+            b.purses[i].tokens = if b.purses[i].tokens is .Some(had) { sum(had, t.arrived ?? amount) } else { .None }
+            if is_open {
+                b.open.push(Open { of: k, account: i, what: .Fee })
+                b.purses[i].open_fees += 1
+            }
+        }
+        // the lamports go with wrapped SOL
+        if is_wrapped(token) && from is .Some(i) && to is .Some(j) { shift_lamports(mut b, i, j, .Some(amount)) }
+    }
+    b.out.push(t)
+}
+
+/// The owner of an account that a token program used, so it is a token account in any case.
+priv fn Receipt.token_owner(r: Receipt, b: MoveBook, i: u64) -> Option<Pubkey> { b.purses[i].owner }
+
+/// Works out what is open about an account's tokens, now that `has` is known to be in it.
+priv fn settle_tokens(mut b: MoveBook, account: u64, has: u64) {
+    let p = b.purses[account]
+    let is_known = !p.is_unsure && !is_wrapped(p.mint)
+    if is_known && p.tokens is .Some(stated) {
+        for i in 0..b.open.len() {
+            let o = b.open[i]
+            if o.account != account { continue }
+            if o.what == .Fee && p.open_tokens == 0 && has <= stated {
+                let sent = b.out[o.of].amount ?? 0
+                // nothing was kept of any, or there is only one that can have lost it
+                if has == stated || (p.open_fees == 1 && stated - has <= sent) { b.out[o.of].arrived = .Some(sent - (stated - has)) }
+            }
+            if o.what == .TokensIn && p.open_tokens == 1 && p.open_fees == 0 && has >= stated {
+                b.out[o.of].amount = .Some(has - stated)
+                b.out[o.of].arrived = .Some(has - stated)
+            }
+        }
+    }
+    for i in 0..b.open.len() { if b.open[i].account == account && b.open[i].what is .Fee | .TokensIn { b.open[i].what = .Done } }
+    b.purses[account].open_fees = 0
+    b.purses[account].open_tokens = 0
+}
+
+/// The same for lamports, of which only what left can be open.
+priv fn settle_lamports(mut b: MoveBook, account: u64, has: u64) {
+    let p = b.purses[account]
+    if p.open_lamports == 1 && p.lamports is .Some(stated) && has <= stated {
+        for o in b.open {
+            if o.account == account && o.what == .LamportsOut {
+                b.out[o.of].amount = .Some(stated - has)
+                b.out[o.of].arrived = .Some(stated - has)
+            }
+        }
+    }
+    forget_open(mut b, account)
+}
+
+/// What is open about an account's lamports stays so.
+priv fn forget_open(mut b: MoveBook, account: u64) {
+    for i in 0..b.open.len() { if b.open[i].account == account && b.open[i].what == .LamportsOut { b.open[i].what = .Done } }
+    b.purses[account].open_lamports = 0
+}

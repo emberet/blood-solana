@@ -488,3 +488,16 @@ test "history: a transaction of a later version is asked for once" {
         }
     }
 }
+
+test "receipt: a list of token balances is one for each account at most" {
+    let one = "{\"accountIndex\":1,\"mint\":\"${solana.ids.USDC}\",\"uiTokenAmount\":{\"amount\":\"7\",\"decimals\":6}}"
+    for name in ["preTokenBalances", "postTokenBalances"] {
+        for count in [256u64, 257] {
+            let many: Vec<str> = []
+            for _ in 0..count { many.push(one.clone()) }
+            let text = provide { std.sys.Host } { changed("\"$name\":", "\"$name\":[${std.text.join(many, ",")}],\"notUsed\":")? }
+            let read = try read_receipt(std.bytes.of_str(text))
+            if count == 256 { assert read is .Ok(.Some(_)) } else { assert read is .Err(_) }
+        }
+    }
+}

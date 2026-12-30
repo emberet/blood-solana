@@ -135,3 +135,76 @@ test "yellowstone: damaged messages never crash the reader" (seed: u64) {
         let _ = try read_update(data, 10_000)
     }
 }
+
+/// The results of a transaction with `count` token balances, before (field 7) or after it (field 8).
+priv fn results_with(count: u64, field: proto.FieldNumber) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for i in 0..count {
+        let balance = w.begin_message(field)
+        w.present_uint64(1, i % 256)
+        w.present_bytes(2, std.bytes.of_str("${solana.ids.USDC}"))
+        let held = w.begin_message(3)
+        w.present_uint64(2, 6)
+        w.present_bytes(3, std.bytes.of_str("7"))
+        w.end_message(3, held)
+        w.end_message(field, balance)
+    }
+    w.finish()
+}
+
+test "yellowstone: a list of token balances is one for each account at most" {
+    for field in [proto.FieldNumber(7), proto.FieldNumber(8)] {
+        let full = results_with(256, field)
+        let r = read_meta(full, proto.Reader.new(full, proto.Options {})?)?
+        assert r.tokens_before.len() + r.tokens_after.len() == 256
+        let over = results_with(257, field)
+        let read: Option<solana.Receipt> = try read_meta(over, proto.Reader.new(over, proto.Options {})?)
+        assert read is .None
+    }
+}
+
+test "yellowstone: an instruction or a lookup longer than a transaction can hold is refused" {
+    for size in [65_535u64, 65_536] {
+        let long: Vec<u8> = []
+        for _ in 0..size { long.push(0) }
+        for field in [proto.FieldNumber(2), proto.FieldNumber(3)] {
+            let w = proto.Writer.new()
+            w.present_bytes(1, who(1).bytes)
+            w.present_bytes(field, long)
+            let lookup = w.finish()
+            let table: Option<solana.AddressLookup> = try read_lookup(lookup, proto.Reader.new(lookup, proto.Options {})?)
+            assert table.is_some() == (size == 65_535)
+            let v = proto.Writer.new()
+            v.present_bytes(field, long)
+            let data = v.finish()
+            let read: Option<(solana.CompiledInstruction, Option<u64>)> = try read_instruction(data, proto.Reader.new(data, proto.Options {})?)
+            assert read.is_some() == (size == 65_535)
+        }
+    }
+}
+
+/// A version 1 message with this many addresses and instructions, whose first has this many accounts.
+priv fn first_version(keys: u64, instructions: u64, accounts: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for _ in 0..keys { w.present_bytes(2, who(1).bytes) }
+    w.present_bytes(3, who(2).bytes)
+    for i in 0..instructions {
+        let part = w.begin_message(4)
+        let list: Vec<u8> = []
+        if i == 0 { for _ in 0..accounts { list.push(0) } }
+        w.present_bytes(2, list)
+        w.end_message(4, part)
+    }
+    let settings = w.begin_message(7)
+    w.end_message(7, settings)
+    w.finish()
+}
+
+test "yellowstone: every transaction that is read can be written again" {
+    for (keys, instructions, accounts) in [(255u64, 255u64, 255u64), (256, 1, 1), (1, 256, 1), (1, 1, 256)] {
+        let data = first_version(keys, instructions, accounts)
+        let read: Option<solana.Message> = try read_message(data, proto.Reader.new(data, proto.Options {})?)
+        assert read.is_some() == (accounts == 255)
+        if read is .Some(m) { assert solana.Transaction { signatures: [], message: m }.to_bytes().len() > 255 * 32 }
+    }
+}
