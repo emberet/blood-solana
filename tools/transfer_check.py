@@ -57,7 +57,7 @@ def main(program, files):
                 if b != "burned": ours[b, mint] += units(arrived[1], decimals.get(mint, 0)) if arrived else n
             for (who, mint), n in change.items():
                 if mint == SOL or (who, mint) in unsure: continue
-                seen["owners' balances"] += 1
+                if n: seen["owners' balances that changed"] += 1
                 if ours[who, mint] != n: bad += 1; print(f"{signature}: {who} got {n} of {mint}, and the transfers say {ours[who, mint]}")
             for (who, mint), n in ours.items():
                 if n and (who, mint) not in change and (who, mint) not in unsure: bad += 1; print(f"{signature}: the transfers give {who} {n} of {mint}, which has no such balance")
