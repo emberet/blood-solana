@@ -2,6 +2,18 @@
 
 The newest version comes first. Older checks still hold for what did not change since.
 
+## For 0.6.0, on TODO(builder): the date
+
+TODO(builder): fill in every number marked TODO from a run on mainnet, or take the line out. Nothing marked TODO was done yet.
+
+- **Nothing changed by accident:** 68,000 damaged copies of the 381 saved transactions give the same trades, fees and activity as with 0.5.1, for up to four wallets each.
+- **Transfers:** in 365 saved transactions, what came and left by transfers is exactly what each owner's balance changed by, for 2,206 balances (`tools/transfer_check.py`). On new mainnet transactions: TODO transactions, TODO balances.
+- **Raydium CLMM's router:** only made-up transactions, with one to three pools, a token that keeps a fee, and a way back to the first token. `tools/trade_check.py` agrees with each. On mainnet: TODO signatures of `swap_router_base_in`.
+- **Names:** 12 saved mints. On mainnet: TODO mints, compared with TODO second source.
+- **Quick history:** pretend servers with pages of 100, ones that refuse, and ones that lack things. With Helius: TODO. **Not tried:** Triton, QuickNode, Alchemy and Shyft.
+- **Failed fees:** pretend servers. A real wallet: TODO failed transactions, TODO lamports, with `tools/profit_check.py --chain`.
+- **Amounts:** the files in `report/sample` and those of 400 made-up histories are the same, byte for byte, as before the four copies of that code became one.
+
 ## For 0.5.1, on 30 December 2026
 
 On Solana's public server only. No provider's server was used, paid or free.

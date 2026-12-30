@@ -23,7 +23,7 @@ namespace report
 /// How many requests to make between two saves.
 priv const SAVE_EVERY: u64 = 200
 
-priv const USAGE: str = "usage: report WALLET FOLDER [--average] [--quick] [--offline]\n  --average  use the average cost and not first in first out\n  --quick    fetch many transactions at a time, on Helius's servers only\n  --offline  only write the files again, from the progress.txt of a finished run"
+priv const USAGE: str = "usage: report WALLET FOLDER [--average] [--quick] [--offline]\n  --average  use the average cost and not first in first out\n  --quick    fetch many transactions at a time, on servers that can, such as Helius's\n  --offline  only write the files again, from the progress.txt of a finished run"
 
 /// Something to tell the person who ran this.
 priv struct Problem { text: str }

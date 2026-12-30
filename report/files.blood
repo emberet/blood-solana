@@ -29,16 +29,7 @@ priv fn known_from(all: [solana.WalletActivity]) -> Known {
 }
 
 /// `1.500000` for 1,500,000 and 6 decimals.
-pub fn amount(units: u64, decimals: Option<u8>) -> str {
-    let digits = "$units"
-    let after = (decimals ?? return "$units units").to_u64()
-    if after == 0 { return digits }
-    let out = ""
-    for _ in digits.len()..after + 1 { out.push("0") }
-    out.push(digits)
-    let point = out.len() - after
-    "${out[..point]}.${out[point..]}"
-}
+pub fn amount(units: u64, decimals: Option<u8>) -> str { if decimals is .Some(d) { solana.units_text_full(units, d) } else { "$units units" } }
 
 priv fn Known.amount(k: Known, units: u64, mint: solana.Pubkey) -> str { amount(units, k.decimals.lookup(mint)) }
 

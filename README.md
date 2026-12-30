@@ -1,6 +1,6 @@
 # Solana for Blood
 
-A library for [Blood](https://blood-lang.org) programs that read Solana and prepare transactions for a wallet to sign: trades from 13 exchanges in one form, a wallet's holdings, history and profit, live streams, and legacy, v0 and v1 transactions.
+A library for [Blood](https://blood-lang.org) programs that read Solana and prepare transactions for a wallet to sign: trades from 13 exchanges in one form, who sent what to whom, a wallet's holdings, history and profit, live streams, and legacy, v0 and v1 transactions.
 
 > **Experimental and unaudited.** Blood is early pre-alpha, its ownership checker has known gaps, and its TLS is unaudited. Don't let money depend on this library alone. It never holds a private key, signs or sends a transaction. See [SECURITY.md](SECURITY.md).
 
@@ -14,7 +14,7 @@ A library for [Blood](https://blood-lang.org) programs that read Solana and prep
 
 ## Install
 
-It needs **Blood 0.0.26**. Newer ones may need changes here first: Blood breaks things between versions.
+It needs **Blood 0.0.27**, and does not build with 0.0.26. Newer ones may need changes here first: Blood breaks things between versions.
 
 **The quick way is the starter**, a small project with everything in place. It prints what a wallet holds and its last trades:
 
@@ -42,9 +42,9 @@ deps: [
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
-    Grant { via: ["http", "schedule"], caps: [.Clock] }
-    Grant { via: ["http", "tls"], caps: [.Fs] }
-    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+    Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
 ]
 ```
 
@@ -88,7 +88,7 @@ Each one is a small whole program. Run them from a clone of this repository, suc
 
 | | |
 |---|---|
-| **Read** | [`first`](examples/first.blood), [`token`](examples/token.blood), [`wallet`](examples/wallet.blood), [`known`](examples/known.blood), [`trades`](examples/trades.blood), [`block`](examples/block.blood), [`inspect`](examples/inspect.blood) |
+| **Read** | [`first`](examples/first.blood), [`token`](examples/token.blood), [`wallet`](examples/wallet.blood), [`known`](examples/known.blood), [`trades`](examples/trades.blood), [`transfers`](examples/transfers.blood), [`block`](examples/block.blood), [`inspect`](examples/inspect.blood) |
 | **History** | [`history`](examples/history.blood) first, and then [`profit`](examples/profit.blood) on the progress file that it saved, not on the CSV |
 | **Live** | [`watch`](examples/watch.blood), [`follow`](examples/follow.blood), [`coins`](examples/coins.blood), [`yellowstone`](examples/yellowstone.blood) |
 | **Prepare** | [`simulate`](examples/simulate.blood) |
@@ -118,7 +118,7 @@ fn show_trades(server: solana.rpc.Endpoint, signature: solana.Signature) needs {
 }
 ```
 
-- **A route counts once**, from its first token to its last, for Jupiter, PumpSwap's `multi_hop_swap` and Orca's `two_hop_swap`. Other apps' routes are listed as the separate trades they make.
+- **A route counts once**, from its first token to its last, for Jupiter, PumpSwap's `multi_hop_swap`, Orca's `two_hop_swap` and Raydium CLMM's `swap_router_base_in`. Other apps' routes are listed as the separate trades they make.
 - **Amounts are what the trader paid and got**, all fees included. They come from the token transfers that ran, not from what a venue says.
 - **A trade that cannot be read for sure is left out.** So an empty list can also mean a kind of trade this library does not know.
 - **Fees are what the venue states, and what a token kept for itself.** Some Token-2022 tokens keep a part of every transfer. That part is listed as `.Token`, for the trader's two tokens, if the balances can tell how much it was.
@@ -144,6 +144,58 @@ fn show_block(server: solana.rpc.Endpoint, slot: u64) needs { http.Client, std.s
 ```
 
 It is one request with a reply of 4 to 8 MiB, and some providers count it as several. A slot without a block is an answer and not an error.
+
+### See who sent what to whom
+
+`Receipt.transfers` gives every transfer of SOL and tokens in a transaction, in the order they ran, with the wallets on both sides and not only their token accounts. New and burned tokens are in it too.
+
+```blood
+fn show_transfers(server: solana.rpc.Endpoint, signature: solana.Signature) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    let .Some(receipt) = server.receipt(signature)? else { return }
+    let .Some(transfers) = receipt.transfers() else { return }
+    for t in transfers {
+        if t.from is .Some(from) && t.to is .Some(to) && t.mint is .Some(mint) && t.arrived is .Some(units) {
+            std.sys.Stdio.write_out("$from sent $to $units of $mint\n")?
+        }
+    }
+}
+```
+
+[`examples/transfers.blood`](examples/transfers.blood) prints the last ones of a wallet, with the time, the amount as text and the token's name:
+
+```sh
+blood run examples.transfers.main -- WALLET
+```
+
+- **`.None` is not the same as an empty list.** It means that the transfers cannot be told, for example in old transactions whose logs were cut.
+- **`amount` left and `arrived` came.** They differ if the token keeps a fee from transfers. Either is `.None` if the balances cannot tell it.
+- **It is not all that moved.** A program can take SOL from its own accounts without a transfer, as pump.fun does when it pays a seller. Network fees, rewards and confidential transfers are not in it. What a wallet gained or lost in total is in `Receipt.activity`.
+- **`trade` tells which trade a transfer was part of.** `.None` does not prove that it was in none, because it can be a trade that this library does not read.
+- **A payment is only final once the chain says so**, which `Endpoint` asks for by default. Compare the mint, not the name.
+
+### Show amounts and names
+
+`solana.units_text` writes an amount for people, exactly, and `solana.parse_units` reads what a person wrote. It never rounds: it refuses signs, spaces, `1,000`, `1e6` and more digits than the token has. `units_text_full` keeps the zeros at the end, so that a table lines up.
+
+```blood
+fn read_amount(typed: str) -> Option<str> {
+    // USDC has 6 decimals: `1.50` is 1,500,000 units
+    let .Some(units) = solana.parse_units(typed, 6) else { return .None }
+    .Some("$units units, or ${solana.units_text(units, 6)} USDC")
+}
+```
+
+`Endpoint.token_names` gives what tokens call themselves, from the mint itself for Token-2022 and from Metaplex for the others:
+
+```blood
+fn show_names(server: solana.rpc.Endpoint, mints: [solana.Pubkey]) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    for found in server.token_names(mints)? {
+        if found is .Some(t) { std.sys.Stdio.write_out("${t.mint} calls itself ${t.name}\n")? }
+    }
+}
+```
+
+**Anyone can give a token any name**, also that of a famous one, so tell tokens apart by the mint. The text is a stranger's: before you print it or put it on a page, take out what your terminal or browser would obey. It takes two requests for each 100 different tokens. A token without a name in those two places is `.None`.
 
 ### List a wallet
 
@@ -197,11 +249,41 @@ blood run examples.history.main -- WALLET trades.csv progress.txt
 ```
 
 - **It takes time.** Each transaction is one request, and Solana's free server answers about one a second. It waits as long as the server asks when there are too many. A used-up quota or a refused key stops it at once, and it stays unfinished. A provider's server is faster: put its address in `SOLANA_RPC_URL`.
-- **It is quicker on Helius:** with `HistoryOptions { quick: true }`, or `--quick` for the example, it first gets up to 1,000 transactions at a time with Helius's own `getTransactionsForAddress`. That costs [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress). Then it lists everything as it does without this and reads what is missing, such as token accounts before December 2022, so the result is the same. A wallet with many token accounts gains less, because each still takes a request: one with 394 transactions and about 300 accounts took two minutes. Other servers do not have it.
+- **It is quicker with many providers:** see [below](#quick-history).
 - **It needs `getTokenAccountsByOwner`**, as [above](#list-a-wallet). On a server without it, it fails at once and never counts as complete.
 - **`unread` tells what is missing:** transactions that the server does not have, stretches where a token account changed in between, and exchanges by means that this library does not read.
 - **Trades that an app makes from its own account** count as the wallet's if one instruction shows what the wallet gave and got. Otherwise they are in `unread`.
 - **Before 14 December 2021** Solana's server does not say whose a token account was. Trades from then are listed, and `unread` names them, because what else moved is not known. Tokens that came or left without a trade are not seen at all. A wallet with more than about 30,000 token accounts gives an error.
+
+#### Quick history
+
+With `HistoryOptions { quick: true }`, or `--quick` for the example and the report, it first gets many whole transactions at a time with `getTransactionsForAddress`. Then it lists everything as it does without this and reads what is missing, so the result is the same. This is what the providers document, read on 30 December 2026:
+
+| Server | Whole transactions at a time | Tried with this library |
+|---|---|---|
+| Helius | 1,000, for [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress) | Yes, with 0.5.0 |
+| QuickNode | 1,000 | No |
+| Triton | 100 | No |
+| Alchemy | 100. It does not say whether it finds the wallet's token accounts | No |
+| [Shyft](https://docs.shyft.to/solana/get-transactions-for-address) | 100, and only about the last two epochs | No |
+| Solana's own server | It does not have it, and gives an error | |
+
+- **You do not have to say which it is.** It starts with 100 at a time, asks for more only while the server gives more, and goes back to 100 if that is refused. What a server leaves out is read one by one.
+- A wallet with many token accounts gains less, because each still takes a request: one with 394 transactions and about 300 accounts took two minutes.
+
+#### What failed transactions cost
+
+A failed transaction changes nothing and still costs its fee. `failed_fees` adds up what the wallet paid for those. A quick history knows most of them at once. Otherwise `read_failed_fees` asks for them, one request each:
+
+```blood
+fn show_failed(mut h: solana.rpc.WalletHistory, server: solana.rpc.Endpoint) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    h.read_failed_fees(server, solana.rpc.HistoryOptions {})?
+    let f = h.failed_fees()
+    std.sys.Stdio.write_out("${f.failed} failed, and ${f.known} of them cost ${solana.units_text(f.lamports, 9)} SOL\n")?
+}
+```
+
+If `known` is less than `failed`, the sum can be too low. It is in no profit and not in the report. A history that was saved after this does not open in 0.5.1.
 
 ### Work out profit
 
@@ -223,7 +305,7 @@ fn show_profit(h: solana.rpc.WalletHistory) needs { std.sys.Stdio } fails { std.
 - **SOL is the money.** Trades for USDC and USDT are kept apart, unless you give their price in SOL with `prices`.
 - **Nothing is guessed.** Tokens that came or left without a trade, or were paid for with another token, are flagged, and are in no profit.
 - **Money beside trades is not in the profit.** Apps often take a part, and tips and deposits leave too. `solana.money_beside_trades` lists all SOL, USDC and USDT that moved outside trades, with totals. The chain does not say what a payment was for, so they are not called fees and not taken off. **A wallet can have a profit here and hold less than before**, so show both.
-- The network's fees are a total of their own, without those of failed transactions. This is arithmetic, not tax advice.
+- The network's fees are a total of their own, without those of [failed transactions](#what-failed-transactions-cost). This is arithmetic, not tax advice.
 
 ### Prepare a transaction
 
@@ -347,7 +429,7 @@ fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) 
 
 ```blood
 Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Grant { via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Grant { source: .Blood, via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 ### Token-2022
@@ -366,9 +448,9 @@ fn arrives(server: solana.rpc.Endpoint, mint: solana.Pubkey, amount: u64) -> Opt
 
 ### Read from the network
 
-Calls need `http.Client`. Provide `solana.rpc.Host` in `main`, and `http.Client.Stub` in tests: [`rpc/rpc_tests.blood`](rpc/rpc_tests.blood) shows how.
+Calls need `http.Client`, which is also what `solana.rpc.Asks` stands for. Provide `solana.rpc.Host` in `main`, and `http.Client.Stub` in tests: [`rpc/rpc_tests.blood`](rpc/rpc_tests.blood) shows how.
 
-`solana.rpc.Host` prefers IPv4, and streams need it. Blood 0.0.26 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
+`solana.rpc.Host` prefers IPv4, and streams need it. Blood 0.0.27 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
 
 **Answers are final by default.** `Endpoint` asks for `.Finalized`, which cannot be undone. On mainnet that came 0.04 seconds after `.Confirmed` (the middle of 211 slots on 29 December 2026). For `.Confirmed`, write `Endpoint { commitment: .Confirmed, ..Endpoint.new(url) }`.
 
@@ -386,7 +468,7 @@ blood run report.main -- WALLET FOLDER
 - **It runs on your computer** and sends the wallet's address to one server: Solana's own, or the one in `SOLANA_RPC_URL`. It never asks for a private key or recovery words.
 - A spreadsheet can round long numbers when it shows them. Fees of failed transactions are not counted. **This is arithmetic, not tax advice.**
 
-[`report/sample/`](report/sample/) has the files for a made-up wallet. `--average` uses the average cost and not first in, first out, and `--quick` is for [Helius](#read-a-wallets-history).
+[`report/sample/`](report/sample/) has the files for a made-up wallet. `--average` uses the average cost and not first in, first out, and `--quick` is for [providers that can](#quick-history).
 
 ## Limits
 
@@ -395,7 +477,7 @@ blood run report.main -- WALLET FOLDER
 - **Trades on other venues** are not read, except inside a Jupiter route. An empty list can mean a kind of trade that this library does not know.
 - **A history is only as whole as the server's.** Many servers keep no old transactions.
 - **What tokens looked like in the past** is not known: a mint keeps only its last two factors for shown amounts.
-- **Fees of failed transactions** are in no history, profit or report.
+- **Fees of failed transactions** are in no profit or report. [`failed_fees`](#what-failed-transactions-cost) has them.
 - **Token-2022's confidential transfers and interest** are not read.
 - **Yellowstone's blocks, entries and filters by cuckoo hash** are not there. It was never run against a provider's mainnet server.
 - **Another project also calls its package `solana`.** One program cannot use both.

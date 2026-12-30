@@ -6,22 +6,12 @@
 /// one, put its address in SOLANA_RPC_URL.
 namespace examples.watch
 
-/// `units` of something with this many decimals, such as `1.500000000` for 1,500,000,000 and 9.
-priv fn amount(units: u64, decimals: u64) -> str {
-    let one: u64 = 1
-    for _ in 0..decimals { one *= 10 }
-    let part = "${units % one}"
-    let zeros = ""
-    for _ in part.len()..decimals { zeros.push("0") }
-    "${units / one}.$zeros$part"
-}
-
 /// Some coins are priced in another token. pump.fun reports 0 lamports for those trades, and
 /// `TradeEvent` does not have the other amount.
 pub fn trade_line(slot: u64, t: solana.pump.TradeEvent) -> str {
     let side = if t.is_buy { "buy " } else { "sell" }
-    let price = if t.lamports == 0 { "no SOL" } else { "${amount(t.lamports, 9)} SOL" }
-    "$slot $side ${amount(t.tokens, 6)} of ${t.mint} for $price by ${t.user}\n"
+    let price = if t.lamports == 0 { "no SOL" } else { "${solana.units_text_full(t.lamports, 9)} SOL" }
+    "$slot $side ${solana.units_text_full(t.tokens, 6)} of ${t.mint} for $price by ${t.user}\n"
 }
 
 test "watch: a trade is one line, and a price that is not in SOL is not shown as 0" {

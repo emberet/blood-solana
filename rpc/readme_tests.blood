@@ -106,6 +106,34 @@ fn v1_message(server: solana.rpc.Endpoint, payer: solana.Pubkey, work: [solana.I
     .Some(solana.Message.build_v1(payer, work, server.latest_blockhash()?.hash, config)?)
 }
 
+fn show_transfers(server: solana.rpc.Endpoint, signature: solana.Signature) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    let .Some(receipt) = server.receipt(signature)? else { return }
+    let .Some(transfers) = receipt.transfers() else { return }
+    for t in transfers {
+        if t.from is .Some(from) && t.to is .Some(to) && t.mint is .Some(mint) && t.arrived is .Some(units) {
+            std.sys.Stdio.write_out("$from sent $to $units of $mint\n")?
+        }
+    }
+}
+
+fn read_amount(typed: str) -> Option<str> {
+    // USDC has 6 decimals: `1.50` is 1,500,000 units
+    let .Some(units) = solana.parse_units(typed, 6) else { return .None }
+    .Some("$units units, or ${solana.units_text(units, 6)} USDC")
+}
+
+fn show_names(server: solana.rpc.Endpoint, mints: [solana.Pubkey]) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    for found in server.token_names(mints)? {
+        if found is .Some(t) { std.sys.Stdio.write_out("${t.mint} calls itself ${t.name}\n")? }
+    }
+}
+
+fn show_failed(mut h: solana.rpc.WalletHistory, server: solana.rpc.Endpoint) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
+    h.read_failed_fees(server, solana.rpc.HistoryOptions {})?
+    let f = h.failed_fees()
+    std.sys.Stdio.write_out("${f.failed} failed, and ${f.known} of them cost ${solana.units_text(f.lamports, 9)} SOL\n")?
+}
+
 test "readme: the examples in the README are these ones" {
     provide { std.sys.Host } {
         let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
@@ -118,7 +146,7 @@ test "readme: the examples in the README are these ones" {
             assert code.contains(part[..end])
             count += 1
         }
-        assert count == 11
+        assert count == 15
     }
 }
 

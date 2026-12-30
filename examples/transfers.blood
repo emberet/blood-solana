@@ -1,0 +1,206 @@
+/// Prints who sent what to whom in a wallet's last transactions, one transfer a line. It only reads.
+///
+///     blood run examples.transfers.main -- WALLET [COUNT]
+///
+/// COUNT is how many transactions to look at: 10 if it is left out, and at most 1,000. Each takes a request,
+/// and the names of the tokens one or two more. To use a provider, put its address in SOLANA_RPC_URL. It is not
+/// printed, because it can hold a key.
+///
+/// It looks only at transactions that name the wallet itself. One that sends tokens to it often names just
+/// the token account: `examples/history.blood` finds those too.
+///
+/// With `--saved`, it reads server replies from files instead, one on each line, prints all their transfers,
+/// and uses no network, so it has no names:
+///
+///     blood run examples.transfers.main -- --saved testdata/trades/*.jsonl
+///
+/// The parts of a line have tabs between: time in UTC, from, to, amount, name, mint, notes, signature. The
+/// name is what the token calls itself, and **anyone can give a token any name**. Go by the mint.
+namespace examples.transfers
+
+/// A transaction and when it was.
+priv struct Landed { time: Option<i64>, signature: str, receipt: solana.Receipt }
+
+/// A stranger's words, with a `?` for what a terminal could take for a command or show in a place where it
+/// is not: control characters, and marks that turn the direction of text.
+pub fn plain(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        if b < 32 || b == 127 {
+            out.push(63)
+            i += 1
+        } else if b == 0xc2 && next < 0xa0 {
+            // U+0080 to U+009F
+            out.push(63)
+            i += 2
+        } else if b == 0xe2 && (next == 0x80 || next == 0x81) {
+            // U+2000 to U+207F: spaces without a width, and the marks for direction
+            out.push(63)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.bytes.to_str(out) ?? "?"
+}
+
+/// How many decimals a token has, as the balances of the same transaction say.
+priv fn decimals_of(r: solana.Receipt, mint: solana.Pubkey) -> Option<u8> {
+    if mint == solana.ids.WRAPPED_SOL { return .Some(9) }
+    for b in r.tokens_before { if b.mint == mint { return .Some(b.decimals) } }
+    for b in r.tokens_after { if b.mint == mint { return .Some(b.decimals) } }
+    .None
+}
+
+priv fn amount_text(units: u64, decimals: Option<u8>) -> str { if decimals is .Some(d) { solana.units_text(units, d) } else { "$units units" } }
+
+/// The wallet on one side, or the account if nobody says whose it is.
+priv fn side(owner: Option<solana.Pubkey>, account: Option<solana.Pubkey>, nobody: str) -> str {
+    if owner is .Some(k) { return "$k" }
+    if account is .Some(k) { "account $k" } else { nobody.clone() }
+}
+
+/// One line for a transfer.
+pub fn line(t: solana.Transfer, time: Option<i64>, signature: str, decimals: Option<u8>, name: Option<solana.TokenName>) -> str {
+    let amount = if t.amount is .Some(n) { amount_text(n, decimals) } else { "not known" }
+    let called = if t.mint == .Some(solana.ids.WRAPPED_SOL) { if t.is_sol { "SOL" } else { "wrapped SOL" } } else if name is .Some(n) { "${plain(n.symbol)} (${plain(n.name)})" } else { "-" }
+    let notes: Vec<str> = []
+    if t.trade is .Some(n) { notes.push("in trade ${n + 1}") }
+    if t.closes { notes.push("a token account was closed") }
+    // a token can keep a fee from what is sent
+    if t.dest.is_some() && t.arrived != t.amount { notes.push(if t.arrived is .Some(n) { "${amount_text(n, decimals)} arrived" } else { "how much arrived is not known" }) }
+    let mint = if t.mint is .Some(m) { "$m" } else { "not known" }
+    let when = if time is .Some(s) { examples.history.time_text(s) } else { "-" }
+    let from = side(t.from, t.source, "new tokens")
+    let to = side(t.to, t.dest, "burned")
+    "$when\t$from\t$to\t$amount\t$called\t$mint\t${if notes.is_empty() { "-" } else { std.text.join(notes, ", ") }}\t$signature\n"
+}
+
+test "transfers: a line has the amount as text, and says what the token kept" {
+    let t = solana.Transfer { mint: .Some(solana.ids.USDC), from: .Some(solana.ids.TOKEN), to: .Some(solana.ids.SYSTEM), source: .Some(solana.ids.TOKEN), dest: .Some(solana.ids.SYSTEM), amount: .Some(1_500_000), arrived: .Some(1_500_000) }
+    let name = solana.TokenName { mint: solana.ids.USDC, name: "USD\tCoin\u{1b}[2J", symbol: "USDC", uri: "" }
+    assert line(t, .Some(0), "S", .Some(6), .Some(name)) == "1970-01-01 00:00:00\t${solana.ids.TOKEN}\t${solana.ids.SYSTEM}\t1.5\tUSDC (USD?Coin?[2J)\t${solana.ids.USDC}\t-\tS\n"
+    let taxed = solana.Transfer { arrived: .Some(1_485_000), trade: .Some(0), ..t.clone() }
+    assert line(taxed, .None, "S", .None, .None).ends_with("\t1500000 units\t-\t${solana.ids.USDC}\tin trade 1, 1485000 units arrived\tS\n")
+    let burned = solana.Transfer { from: .None, to: .None, dest: .None, arrived: .None, ..t.clone() }
+    assert line(burned, .None, "S", .Some(6), .None) == "-\taccount ${solana.ids.TOKEN}\tburned\t1.5\t-\t${solana.ids.USDC}\t-\tS\n"
+    let sol = solana.Transfer { mint: .Some(solana.ids.WRAPPED_SOL), is_sol: true, closes: true, amount: .Some(2_039_280), arrived: .Some(2_039_280), ..t }
+    assert line(sol, .None, "S", .Some(9), .None).contains("\t0.00203928\tSOL\t${solana.ids.WRAPPED_SOL}\ta token account was closed\t")
+}
+
+test "transfers: a name cannot send commands to a terminal, and other writing stays" {
+    assert plain("a\nb\u{9b}c\u{202e}d\u{7f}") == "a?b?c?d?" && plain("ドル é 🐕") == "ドル é 🐕" && plain("") == ""
+}
+
+/// Something to tell the person who ran this.
+priv struct Problem { text: str }
+
+/// Whether a transfer is worth a line: with a wallet, only what it sent or got.
+priv fn counts(t: solana.Transfer, wallet: Option<solana.Pubkey>) -> bool { wallet.is_none() || t.from == wallet || t.to == wallet }
+
+/// Prints the lines, and says which transactions have transfers that cannot be told.
+priv fn show(all: [Landed], wallet: Option<solana.Pubkey>, names: Map<solana.Pubkey, solana.TokenName>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for x in all {
+        let .Some(moves) = x.receipt.transfers() else {
+            std.sys.Stdio.eprintln("${x.signature}: the server does not say enough to tell its transfers")
+            continue
+        }
+        for t in moves {
+            if !counts(t, wallet) { continue }
+            let decimals: Option<u8> = if t.mint is .Some(m) { decimals_of(x.receipt, m) } else { .None }
+            let name: Option<solana.TokenName> = if t.mint is .Some(m) { names.get_cloned(m) } else { .None }
+            std.sys.Stdio.write_out(line(t, x.time, x.signature, decimals, name))?
+        }
+    }
+}
+
+priv fn saved(path: str) -> Vec<Landed> needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "$path: cannot read this file" } }
+    let out: Vec<Landed> = []
+    for reply in std.text.split_views(text, "\n") {
+        if reply.is_empty() { continue }
+        let bytes = std.bytes.of_str(reply)
+        let found = solana.rpc.read_receipt(bytes) catch { e => fail Problem { text: "$path: $e" } }
+        let .Some(receipt) = found else { continue }
+        let time = std.json.Cursor.new(bytes).field("result")?.opt_i64("blockTime")? catch { _ => .None }
+        out.push(Landed { time, signature: signature_of(receipt), receipt })
+    }
+    out
+}
+
+priv fn signature_of(r: solana.Receipt) -> str { if r.transaction.id() is .Some(s) { "$s" } else { "-" } }
+
+/// The wallet's last transactions, oldest first.
+priv fn landed(server: solana.rpc.Endpoint, wallet: solana.Pubkey, count: u64) -> Vec<Landed> needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error } {
+    let out: Vec<Landed> = []
+    let list = server.signatures_for(wallet, count)?
+    list.reverse()
+    for x in list {
+        // it moved nothing but its fee
+        if x.failed { continue }
+        if server.receipt(x.signature)? is .Some(receipt) { out.push(Landed { time: x.block_time, signature: "${x.signature}", receipt }) } else { std.sys.Stdio.eprintln("${x.signature}: the server does not have it") }
+    }
+    out
+}
+
+/// What the tokens in these transfers call themselves. Without an answer there are none, because the rest is
+/// right all the same.
+priv fn names_in(server: solana.rpc.Endpoint, all: [Landed], wallet: solana.Pubkey) -> Map<solana.Pubkey, solana.TokenName> needs { http.Client, std.sys.Stdio } {
+    let mints: Vec<solana.Pubkey> = []
+    let seen: Set<solana.Pubkey> = .new()
+    for x in all {
+        for t in x.receipt.transfers() ?? [] {
+            if counts(t, .Some(wallet)) && t.mint is .Some(m) && m != solana.ids.WRAPPED_SOL && seen.insert(m) { mints.push(m) }
+        }
+    }
+    let out: Map<solana.Pubkey, solana.TokenName> = .new()
+    if mints.is_empty() { return out }
+    match try server.token_names(mints) {
+        .Ok(found) => for n in move found { if n is .Some(name) { out.insert(name.mint, name) } }
+        .Err(e) => std.sys.Stdio.eprintln("without the names of the tokens: $e")
+    }
+    out
+}
+
+priv const USAGE: str = "usage: transfers WALLET [COUNT] or transfers --saved FILE..."
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 || (args[0] == "--saved" && args.len() < 2) || (args[0] != "--saved" && args.len() > 2) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        provide { solana.rpc.Host } {
+            if args[0] == "--saved" {
+                for i in 1..args.len() { show(saved(args[i])?, .None, .new())? }
+                return 0
+            }
+            let wallet = solana.Pubkey.parse(args[0]) catch { _ => fail Problem { text: "${args[0]}: not an address" } }
+            let count: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 10 }
+            if count == 0 || count > 1_000 { fail Problem { text: "COUNT is a number from 1 to 1000" } }
+            let server = solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET)
+            let all = landed(server, wallet, count)?
+            show(all, .Some(wallet), names_in(server, all, wallet))?
+        }
+        0
+    } catch {
+        Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("cannot write: ${std.sys.IoError { path, kind }}")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        }
+    }
+}

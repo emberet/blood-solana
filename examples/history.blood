@@ -9,7 +9,7 @@
 /// Amounts are the exact ones. Some tokens, such as those of shares, ask wallets to show them multiplied by a
 /// factor, which is not done here: the wallet report has both.
 ///
-/// With `--quick` it gets many transactions at a time, which only Helius's servers can do.
+/// With `--quick` it gets many transactions at a time, which not every server can do.
 ///
 /// It uses Solana's public server, which answers a few requests a second, and each transaction takes
 /// one. To use a provider, put its address in SOLANA_RPC_URL. It is not printed or saved, because it
@@ -22,7 +22,7 @@ priv const SAVE_EVERY: u64 = 200
 /// An amount with its decimals, such as `1.500000` for 1,500,000 and 6. Without them, the plain number
 /// of smallest units and what it is.
 pub fn amount_text(units: u64, decimals: Option<u8>) -> str {
-    if decimals is .Some(d) { examples.wallet.amount(units, d) } else { "$units units" }
+    if decimals is .Some(d) { solana.units_text_full(units, d) } else { "$units units" }
 }
 
 /// `2026-12-28 01:20:33` in UTC. Nothing for a time before 1970, which no transaction has.
@@ -101,7 +101,7 @@ pub fn verdict(h: solana.rpc.WalletHistory) -> str {
     let missing: Vec<str> = []
     let count = h.unread().len()
     if count > 0 { missing.push("$count things could not be read") }
-    if h.starts_with_sol() is .Some(s) { missing.push("the wallet already had ${examples.wallet.amount(s.lamports, 9)} SOL before the oldest transaction found, ${s.signature}, so this server may not have the older ones") }
+    if h.starts_with_sol() is .Some(s) { missing.push("the wallet already had ${solana.units_text_full(s.lamports, 9)} SOL before the oldest transaction found, ${s.signature}, so this server may not have the older ones") }
     if missing.is_empty() { "finished: everything that the server listed was read" } else { "SOMETHING IS MISSING: ${std.text.join(missing, ", and ")}" }
 }
 
