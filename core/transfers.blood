@@ -27,7 +27,7 @@ pub struct Transfer {
     /// What came to `dest`: less than `amount` if the token itself keeps a fee. `.None` if the balances
     /// cannot tell how much it kept, and for burned tokens.
     pub arrived: Option<u64> = .None
-    /// Whether it is all the SOL of a token account that was closed. Its `amount` is what the instructions
+    /// Whether it is all the SOL of a token account, or of a mint, that was closed. Its `amount` is what the instructions
     /// before it had left there.
     pub closes: bool = false
     /// Which of `Receipt.instructions` it was.
@@ -73,9 +73,9 @@ priv enum What {
     Fee
     TokensIn
     LamportsOut
-    /// What wrapped SOL came to when its account was closed. A program can have put more into it on its
-    /// own, so this only stands if the balance of `account`, which it went to, fits as well.
-    Unwrapped
+    /// SOL that left a token account with nobody stating how much. A program can have put more into the
+    /// account on its own, so this only stands if the balance of `account`, which it went to, fits as well.
+    Unstated
     Done
 }
 
@@ -107,12 +107,17 @@ pub fn Receipt.transfers(r: Receipt) -> Option<Vec<Transfer>> {
         if b.purses[i].open_fees + b.purses[i].open_tokens > 0 { settle_tokens(mut b, i, held(r.tokens_after, i)) }
         if b.purses[i].open_lamports > 0 && i < r.lamports_after.len() { settle_lamports(mut b, i, r.lamports_after[i]) }
     }
+    let fits: Vec<Option<bool>> = []
+    for _ in 0..256u64 { fits.push(.None) }
+    let wrong: Vec<u64> = []
     for o in b.open {
-        if o.what != .Unwrapped || o.of >= b.out.len() { continue }
-        if o.account >= r.lamports_after.len() || b.purses[o.account].lamports != .Some(r.lamports_after[o.account]) {
-            b.out[o.of].amount = .None
-            b.out[o.of].arrived = .None
-        }
+        if o.what != .Unstated { continue }
+        if fits[o.account].is_none() { fits[o.account] = .Some(r.lamports_fit(b.out, o.account)) }
+        if fits[o.account] != .Some(true) { wrong.push(o.of) }
+    }
+    for i in wrong {
+        b.out[i].amount = .None
+        b.out[i].arrived = .None
     }
     let k: u64 = 0
     let ranges = trade_ranges(r, steps)
@@ -177,6 +182,21 @@ priv fn sol_moved(step: Step) -> Option<(u64, u64, u64)> {
     .Some((account_at(step, source)?, account_at(step, dest)?, lamports))
 }
 
+/// Whether these transfers explain all that an account's lamports changed by.
+priv fn Receipt.lamports_fit(r: Receipt, all: [Transfer], account: u64) -> bool {
+    if account >= r.lamports_before.len() || account >= r.lamports_after.len() { return false }
+    let key = r.key(account)
+    let came: Option<u64> = .Some(r.lamports_before[account])
+    let left: Option<u64> = if account == 0 { sum(r.lamports_after[0], r.fee) } else { .Some(r.lamports_after[account]) }
+    for t in all {
+        // the lamports go with wrapped SOL
+        if (!t.is_sol && !is_wrapped(t.mint)) || t.source == t.dest { continue }
+        if t.dest == key { came = if came is .Some(n) && t.arrived is .Some(more) { sum(n, more) } else { .None } }
+        if t.source == key { left = if left is .Some(n) && t.amount is .Some(more) { sum(n, more) } else { .None } }
+    }
+    came.is_some() && came == left
+}
+
 /// Lists a transfer of SOL. Without `lamports`, the balance of `source` tells it in the end.
 priv fn Receipt.move_sol(r: Receipt, mut b: MoveBook, source: u64, dest: u64, lamports: Option<u64>, closes: bool) {
     if lamports == .Some(0) { return }
@@ -189,6 +209,7 @@ priv fn Receipt.move_sol(r: Receipt, mut b: MoveBook, source: u64, dest: u64, la
     shift_lamports(mut b, source, dest, lamports)
     if lamports.is_none() && !closes {
         b.open.push(Open { of: k, account: source, what: .LamportsOut })
+        b.open.push(Open { of: k, account: dest, what: .Unstated })
         b.purses[source].open_lamports += 1
     }
 }
@@ -228,7 +249,17 @@ priv fn Receipt.token_step(r: Receipt, mut b: MoveBook, step: Step) {
             // tokens must be gone by then, except wrapped SOL
             if b.purses[first].open_fees + b.purses[first].open_tokens > 0 { settle_tokens(mut b, first, 0) }
             let all: Option<u64> = if b.purses[first].open_lamports == 0 { b.purses[first].lamports } else { .None }
-            if is_wrapped(b.purses[first].mint) && (all ?? 0) > 0 { b.open.push(Open { of: b.out.len(), account: dest, what: .Unwrapped }) }
+            // there is always some in it, so a program paid for this one on its own
+            if all == .Some(0) && b.purses[first].is_token { all = .None }
+            // what came into it like that goes on to `dest`, whose balance has to fit then
+            let is_open = is_wrapped(b.purses[first].mint)
+            for i in 0..b.open.len() {
+                if b.open[i].what == .Unstated && b.open[i].account == first {
+                    b.open[i].account = dest
+                    is_open = true
+                }
+            }
+            if is_open && (all ?? 0) > 0 { b.open.push(Open { of: b.out.len(), account: dest, what: .Unstated }) }
             r.move_sol(mut b, first, dest, all, true)
             forget_open(mut b, first)
             b.purses[first] = Purse { lamports: .Some(0) }

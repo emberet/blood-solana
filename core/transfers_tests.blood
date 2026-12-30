@@ -176,8 +176,12 @@ test "transfers: SOL that leaves a token account without an amount" {
         let data: Vec<u8> = if kind == 45 { [45, 0] } else { [38] }
         let r = moving([ran(program, [MOVE_A, MOVE_OTHER, MOVE_PAYER], data)].to_vec(), [(MOVE_A, 1)], [(MOVE_A, 1)])
         r.lamports_after[2] = 8
+        r.lamports_after[1] = 62
         let got = moves(r)
         assert got.len() == 1 && got[0].is_sol && !got[0].closes && got[0].amount == .Some(12) && got[0].from == .Some(mover(0)) && got[0].to == .Some(mover(1))
+        // a program put 3 more into it on its own, so 15 left it, and only the balance of the other one shows it
+        r.lamports_after[1] = 65
+        assert moves(r).len() == 1 && moves(r)[0].amount.is_none() && moves(r)[0].arrived.is_none()
     }
     assert (only(MOVE_TOKEN, [MOVE_A, MOVE_OTHER], tok([45, 1], 9))) is .Some(x) && x.amount == .Some(9)
     assert only(MOVE_TOKEN, [MOVE_A, MOVE_OTHER], [45]).is_none()
@@ -265,4 +269,27 @@ test "transfers: Token-2022's own wrapped SOL keeps no fee" {
     // closing pays out what is in it, with the tokens still there
     assert got.len() == 2 && got[0].amount == .Some(10) && got[0].arrived == .Some(10)
     assert got[1].closes && got[1].amount == .Some(30)
+}
+
+test "transfers: wrapped SOL that goes through two closed accounts needs a balance that fits" {
+    let r = moving([
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_B, MOVE_PAYER], [9])
+        ran(MOVE_TOKEN, [MOVE_B, MOVE_OTHER, MOVE_OTHER], [9])
+    ].to_vec(), [(MOVE_A, 0), (MOVE_B, 0)], [])
+    for t in mut r.tokens_before { if t.account == MOVE_A.to_u64() { t.mint = ids.WRAPPED_SOL } }
+    r.lamports_after = [1_000u64, 90, 0, 0, 1, 1, 1, 1, 1].to_vec()
+    let got = moves(r)
+    assert got.len() == 2 && got[0].amount == .Some(20) && got[1].amount == .Some(40)
+    // 7 more were in the first one than anybody stated
+    r.lamports_after[1] = 97
+    let odd = moves(r)
+    assert odd.len() == 2 && odd[0].amount.is_none() && odd[1].amount.is_none() && odd[1].closes
+}
+
+test "transfers: a closed account always had some SOL, even if no instruction says how much" {
+    let r = moving([ran(MOVE_TOKEN, [MOVE_A, MOVE_OTHER, MOVE_PAYER], [9])].to_vec(), [(MOVE_A, 0)], [])
+    r.lamports_before[2] = 0
+    r.lamports_after[2] = 0
+    let got = moves(r)
+    assert got.len() == 1 && got[0].closes && got[0].amount.is_none() && got[0].from == .Some(mover(MOVE_PAYER)) && got[0].to == .Some(mover(MOVE_OTHER))
 }
