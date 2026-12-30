@@ -319,7 +319,7 @@ priv fn read_transaction(data: [u8], move r: proto.Reader) -> (solana.Receipt, u
         }
     }
     let (.Some(t), .Some(m)) = (transaction, meta) else { fail bad("a transaction without its message or its results") }
-    if t.id() != signature { fail bad("a transaction whose signature is another one") }
+    if signature.is_none() || t.id() != signature { fail bad("a transaction whose signature is another one") }
     (solana.Receipt { transaction: t, slot, ..m }, index)
 }
 

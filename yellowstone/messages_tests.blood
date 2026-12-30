@@ -123,6 +123,27 @@ test "yellowstone: a transaction whose signature is another one is refused" {
     assert (try read_update(w.finish(), 10_000)) is .Err(_)
 }
 
+test "yellowstone: a transaction without any signature is refused" {
+    for count in [0u64, 1] {
+        let id: [u8; 64] = [7; 64]
+        let w = proto.Writer.new()
+        let update = w.begin_message(4)
+        let info = w.begin_message(1)
+        if count == 1 { w.present_bytes(1, id) }
+        let signed = w.begin_message(3)
+        if count == 1 { w.present_bytes(1, id) }
+        let message = w.begin_message(2)
+        w.present_bytes(2, who(1).bytes)
+        w.end_message(2, message)
+        w.end_message(3, signed)
+        let meta = w.begin_message(4)
+        w.end_message(4, meta)
+        w.end_message(1, info)
+        w.end_message(4, update)
+        assert (try read_update(w.finish(), 10_000)) is .Ok(_) == (count == 1)
+    }
+}
+
 test "yellowstone: damaged messages never crash the reader" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let whole = account_message(who(3).bytes, "a1")
@@ -133,6 +154,102 @@ test "yellowstone: damaged messages never crash the reader" (seed: u64) {
         if rng.below(2) == 0 { for i in 0..data.len() { if data[i] == 18 { data[i] = 34 } } }
         if rng.below(3) == 0 { data.truncate(rng.below(data.len())) }
         let _ = try read_update(data, 10_000)
+    }
+}
+
+/// A `SubscribeUpdate` of a transaction with a value in every field that the reader knows: a CPMM swap, with its two transfers.
+priv fn transaction_message(version: u64) -> Vec<u8> {
+    let id: [u8; 64] = [7; 64]
+    let w = proto.Writer.new()
+    w.present_string(1, "t0")
+    let update = w.begin_message(4)
+    let info = w.begin_message(1)
+    w.present_bytes(1, id)
+    let signed = w.begin_message(3)
+    w.present_bytes(1, id)
+    let message = w.begin_message(2)
+    let header = w.begin_message(1)
+    w.uint64(1, 1)
+    w.end_message(1, header)
+    for i in 0..9u8 { w.present_bytes(2, who(i).bytes) }
+    for k in [solana.ids.RAYDIUM_CPMM, solana.ids.TOKEN, solana.ids.TOKEN_2022] { w.present_bytes(2, k.bytes) }
+    w.present_bytes(3, who(99).bytes)
+    let swap = w.begin_message(4)
+    w.uint64(1, 9)
+    w.present_bytes(2, [0, 20, 21, 1, 4, 5, 6, 7, 10, 10, 2, 3, 8])
+    w.present_bytes(3, [143, 190, 90, 218, 196, 30, 51, 222, 100, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+    w.end_message(4, swap)
+    if version == 0 {
+        w.present_uint64(5, 1)
+        let lookup = w.begin_message(6)
+        w.present_bytes(1, who(50).bytes)
+        w.present_bytes(2, [1, 2])
+        w.present_bytes(3, [3])
+        w.end_message(6, lookup)
+    } else {
+        let settings = w.begin_message(7)
+        for i in 1u32..5 { w.uint64(proto.FieldNumber(i), 40_000) }
+        w.end_message(7, settings)
+    }
+    w.end_message(2, message)
+    w.end_message(3, signed)
+    let meta = w.begin_message(4)
+    w.uint64(2, 5_000)
+    w.packed_uint64(3, [900, 800, 700])
+    w.packed_uint64(4, [100, 800, 700])
+    let group = w.begin_message(5)
+    for (accounts, program, amount) in [([4u8, 6, 0], 11u64, 100u8), ([7, 5, 1], 10, 40)] {
+        let part = w.begin_message(2)
+        w.uint64(1, program)
+        w.present_bytes(2, accounts)
+        w.present_bytes(3, [3, amount, 0, 0, 0, 0, 0, 0, 0])
+        w.uint64(4, 2)
+        w.end_message(2, part)
+    }
+    w.end_message(5, group)
+    w.present_string(6, "Program ${solana.ids.RAYDIUM_CPMM} invoke [1]")
+    for (field, account, mint, amount) in [(7u32, 4u64, 2u8, "100"), (7, 7, 3, "900"), (8, 6, 2, "97"), (8, 5, 3, "40"), (8, 7, 3, "860")] {
+        let balance = w.begin_message(proto.FieldNumber(field))
+        w.uint64(1, account)
+        w.present_string(2, "${who(mint)}")
+        let held = w.begin_message(3)
+        w.present_uint64(2, 6)
+        w.present_string(3, amount)
+        w.end_message(3, held)
+        w.present_string(4, "${who(0)}")
+        w.end_message(proto.FieldNumber(field), balance)
+    }
+    w.present_bytes(12, who(20).bytes)
+    w.present_bytes(13, who(21).bytes)
+    w.end_message(4, meta)
+    w.end_message(1, info)
+    w.uint64(2, 77)
+    w.end_message(4, update)
+    w.finish()
+}
+
+test "yellowstone: whatever is read of a damaged transaction can be written and asked about" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for version in [0u64, 1] {
+        let whole = transaction_message(version)
+        let .Transaction { receipt, .. } = read_update(whole, 100_000)? else { fail NotFound {} }
+        // the token kept 3 of the 100
+        let trades = receipt.trades()
+        assert trades.len() == 1 && trades[0].amount_in == 100 && trades[0].amount_out == 40 && trades[0].fees.len() == 1
+        let read: u64 = 0
+        for _ in 0..3_000 {
+            let data = whole.clone()
+            for _ in 0..rng.below(3) + 1 { data[rng.below(data.len())] = if rng.below(2) == 0 { rng.below(256).to_u8() } else { [0u8, 1, 127, 128, 255][rng.below(5)] } }
+            if (try read_update(data, 100_000)) is .Ok(.Transaction { receipt: r, .. }) {
+                read += 1
+                assert r.transaction.to_bytes().len() > 32
+                let _ = r.trades()
+                let _ = r.transfers()
+                let _ = r.instructions()
+                let _ = r.activity(who(0), .None).other_moves()
+            }
+        }
+        assert read > 300
     }
 }
 
