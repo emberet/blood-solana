@@ -30,6 +30,8 @@ priv fn watch(mut s: solana.rpc.Stream, trades: u64, seconds: u64) -> u64 needs 
     let known: Set<solana.Signature> = .new()
     while seen < trades && s.next(until)? is .Some(event) {
         let .Logs(logs) = event.what else { continue }
+        // a repeat comes soon, so older ones can be forgotten
+        if known.len() >= 100_000 { known = .new() }
         if !known.insert(logs.signature) { continue }
         for t in logs.pump_trades() {
             if seen == trades { break }

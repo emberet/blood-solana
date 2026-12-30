@@ -107,18 +107,10 @@ pub fn Receipt.transfers(r: Receipt) -> Option<Vec<Transfer>> {
         if b.purses[i].open_fees + b.purses[i].open_tokens > 0 { settle_tokens(mut b, i, held(r.tokens_after, i)) }
         if b.purses[i].open_lamports > 0 && i < r.lamports_after.len() { settle_lamports(mut b, i, r.lamports_after[i]) }
     }
-    let fits: Vec<Option<bool>> = []
-    for _ in 0..256u64 { fits.push(.None) }
-    let wrong: Vec<u64> = []
-    for o in b.open {
-        if o.what != .Unstated { continue }
-        if fits[o.account].is_none() { fits[o.account] = .Some(r.lamports_fit(b.out, o.account)) }
-        if fits[o.account] != .Some(true) { wrong.push(o.of) }
-    }
-    for i in wrong {
-        b.out[i].amount = .None
-        b.out[i].arrived = .None
-    }
+    // An amount that falls can be what another one was worked out from, so look again until all that is left
+    // fits. That is a few rounds in any real transaction, and after them nothing of it is believed.
+    let round: u64 = 0
+    while r.drop_misfits(mut b, round == MOST_ROUNDS) { round += 1 }
     let k: u64 = 0
     let ranges = trade_ranges(r, steps)
     for n in 0..ranges.len() {
@@ -180,6 +172,26 @@ priv fn sol_moved(step: Step) -> Option<(u64, u64, u64)> {
     }
     let lamports = r.u64_le()?
     .Some((account_at(step, source)?, account_at(step, dest)?, lamports))
+}
+
+priv const MOST_ROUNDS: u64 = 8
+
+/// Takes back the amounts that nobody stated and that a balance contradicts, or with `all` every one of them.
+/// Whether there was any.
+priv fn Receipt.drop_misfits(r: Receipt, mut b: MoveBook, all: bool) -> bool {
+    let fits: Vec<Option<bool>> = []
+    for _ in 0..256u64 { fits.push(.None) }
+    let wrong: Vec<u64> = []
+    for o in b.open {
+        if o.what != .Unstated || b.out[o.of].amount.is_none() { continue }
+        if !all && fits[o.account].is_none() { fits[o.account] = .Some(r.lamports_fit(b.out, o.account)) }
+        if all || fits[o.account] != .Some(true) { wrong.push(o.of) }
+    }
+    for i in wrong {
+        b.out[i].amount = .None
+        b.out[i].arrived = .None
+    }
+    !wrong.is_empty()
 }
 
 /// Whether these transfers explain all that an account's lamports changed by.

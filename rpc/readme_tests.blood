@@ -110,6 +110,7 @@ fn show_transfers(server: solana.rpc.Endpoint, signature: solana.Signature) need
     let .Some(receipt) = server.receipt(signature)? else { return }
     let .Some(transfers) = receipt.transfers() else { return }
     for t in transfers {
+        // new and burned tokens have one side only, and are left out here
         if t.from is .Some(from) && t.to is .Some(to) && t.mint is .Some(mint) && t.arrived is .Some(units) {
             std.sys.Stdio.write_out("$from sent $to $units of $mint\n")?
         }

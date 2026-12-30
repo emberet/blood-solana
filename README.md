@@ -154,6 +154,7 @@ fn show_transfers(server: solana.rpc.Endpoint, signature: solana.Signature) need
     let .Some(receipt) = server.receipt(signature)? else { return }
     let .Some(transfers) = receipt.transfers() else { return }
     for t in transfers {
+        // new and burned tokens have one side only, and are left out here
         if t.from is .Some(from) && t.to is .Some(to) && t.mint is .Some(mint) && t.arrived is .Some(units) {
             std.sys.Stdio.write_out("$from sent $to $units of $mint\n")?
         }
@@ -169,6 +170,7 @@ blood run examples.transfers.main -- WALLET
 
 - **`.None` is not the same as an empty list.** It means that the transfers cannot be told, for example in old transactions whose logs were cut.
 - **`amount` left and `arrived` came.** They differ if the token keeps a fee from transfers. Either is `.None` if the balances cannot tell it.
+- **What a closed account had is what the instructions had left there.** If a program put SOL of its own into the account just before, `amount` is too low by that. For wrapped SOL it is checked against the balance of the receiver, and `.None` if it does not fit.
 - **It is not all that moved.** A program can take SOL from its own accounts without a transfer, as pump.fun does when it pays a seller. Network fees, rewards and confidential transfers are not in it. What a wallet gained or lost in total is in `Receipt.activity`.
 - **An account can be given to another owner**, with all that is in it. That is no transfer and is not listed. `to` is the owner at the time of the transfer.
 - **`trade` tells which trade a transfer was part of.** `.None` does not prove that it was in none, because it can be a trade that this library does not read.

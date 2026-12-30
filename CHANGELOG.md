@@ -34,7 +34,7 @@ This version tells where money went, and closes more ways to lose a part of a hi
 - **Provide `Host` once, around everything.** A stream that is opened inside one `provide` and read inside another worked with 0.5.1. Now it compiles and fails when it runs, because Blood ties a safe connection to its `provide`.
 - **Some calls fail where they gave a wrong answer before**, with `Error.BadReply`: see the second fix above.
 - `Receipt.trades` gives more trades: those of CLMM's router, and Jupiter's that pay out plain SOL. **Read an old wallet again from the start** to have them in its history, and also if your server lists fewer than 1,000 transactions at a time: `refresh` only looks for newer ones.
-- Reading a history takes one more request for each token account that has news, and one for the wallet itself, so it takes longer.
+- Reading a history takes one more request for each token account that has news, so it takes longer.
 - A history on which `read_failed_fees` was called does not open in 0.5.1. All others do, and those of 0.4.0 and later open here.
 - No public type, function or field of 0.5.1 was removed or changed, apart from what the bundles above ask for.
 

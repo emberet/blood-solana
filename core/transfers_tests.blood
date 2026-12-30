@@ -293,3 +293,20 @@ test "transfers: a closed account always had some SOL, even if no instruction sa
     let got = moves(r)
     assert got.len() == 1 && got[0].closes && got[0].amount.is_none() && got[0].from == .Some(mover(MOVE_PAYER)) && got[0].to == .Some(mover(MOVE_OTHER))
 }
+
+test "transfers: an amount that was worked out from a wrong one does not prove it" {
+    // A program put 3 more into the wrapped SOL of account 2, so its closing brought 23 and not 20. All but 5 of
+    // account 3 then went on without a number.
+    let r = moving([
+        ran(MOVE_TOKEN, [MOVE_A, MOVE_B, MOVE_PAYER], [9])
+        ran(MOVE_TOKEN_2022, [MOVE_B, MOVE_OTHER, MOVE_OTHER], [38])
+    ].to_vec(), [(MOVE_A, 0), (MOVE_B, 0)], [(MOVE_B, 0)])
+    for t in mut r.tokens_before { if t.account == MOVE_A.to_u64() { t.mint = ids.WRAPPED_SOL } }
+    r.lamports_after = [1_000u64, 88, 0, 5, 1, 1, 1, 1, 1].to_vec()
+    let got = moves(r)
+    assert got.len() == 2 && got[0].amount.is_none() && got[1].amount.is_none()
+    // without those 3, both are certain
+    r.lamports_after[1] = 85
+    let sure = moves(r)
+    assert sure.len() == 2 && sure[0].amount == .Some(20) && sure[1].amount == .Some(35)
+}

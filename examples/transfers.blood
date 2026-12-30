@@ -21,6 +21,25 @@ namespace examples.transfers
 /// A transaction and when it was.
 priv struct Landed { time: Option<i64>, signature: str, receipt: solana.Receipt }
 
+priv fn byte_at(bytes: [u8], i: u64) -> u8 { if i < bytes.len() { bytes[i] } else { 0 } }
+
+/// How many bytes of a character that must not be printed start here, or 0.
+priv fn hidden_at(bytes: [u8], i: u64) -> u64 {
+    let (a, b, c) = (byte_at(bytes, i), byte_at(bytes, i + 1), byte_at(bytes, i + 2))
+    // control characters, up to U+009F, and the hyphen that hides
+    if a < 32 || a == 127 { return 1 }
+    if a == 0xc2 && (b < 0xa0 || b == 0xad) { return 2 }
+    // U+061C, which turns the direction of text
+    if a == 0xd8 && b == 0x9c { return 2 }
+    // U+200B to U+200F, U+2028 to U+202E and U+2060 to U+206F: no width, new lines, and directions
+    if a == 0xe2 && b == 0x80 && ((c >= 0x8b && c <= 0x8f) || (c >= 0xa8 && c <= 0xae)) { return 3 }
+    if a == 0xe2 && b == 0x81 && c >= 0xa0 && c <= 0xaf { return 3 }
+    // U+FEFF, and the tags from U+E0000 on, which nothing shows
+    if a == 0xef && b == 0xbb && c == 0xbf { return 3 }
+    if a == 0xf3 && b == 0xa0 { return 4 }
+    0
+}
+
 /// A stranger's words, with a `?` for what a terminal could take for a command or show in a place where it
 /// is not: control characters, and marks that turn the direction of text.
 pub fn plain(text: str) -> str {
@@ -29,18 +48,10 @@ pub fn plain(text: str) -> str {
     let i: u64 = 0
     while i < bytes.len() {
         let b = bytes[i]
-        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
-        if b < 32 || b == 127 {
+        let hidden = hidden_at(bytes, i)
+        if hidden > 0 {
             out.push(63)
-            i += 1
-        } else if b == 0xc2 && next < 0xa0 {
-            // U+0080 to U+009F
-            out.push(63)
-            i += 2
-        } else if b == 0xe2 && (next == 0x80 || next == 0x81) {
-            // U+2000 to U+207F: spaces without a width, and the marks for direction
-            out.push(63)
-            i += 3
+            i += hidden
         } else {
             out.push(b)
             i += 1
@@ -203,4 +214,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             1
         }
     }
+}
+
+test "transfers: only what hides or commands is taken out of a name" {
+    assert plain("a\u{61c}b\u{feff}c\u{e0041}d\u{202e}e\u{200b}f\u{85}g\u{ad}h") == "a?b?c?d?e?f?g?h"
+    assert plain("Ansem’s Cat – 猫 … é 😀") == "Ansem’s Cat – 猫 … é 😀"
 }
