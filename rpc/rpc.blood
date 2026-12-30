@@ -174,14 +174,19 @@ priv fn ask_server(e: Endpoint, method: str, params: str) -> Vec<u8> needs { htt
     ask_up_to(e, method, params, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
 }
 
-/// Whether a reply could not be unpacked, or still is packed.
+/// Whether to ask again without compression: the reply could not be unpacked, or still is packed, and what it
+/// said matters. A server that has too much to do is not asked twice.
 priv fn is_packed_wrong(answer: Result<http.ClientResponse, http.ClientError>) -> bool {
     match answer {
-        .Ok(r) => (r.headers.get("Content-Encoding") ?? "identity").lower() != "identity"
-        .Err(.Response { kind: .Decode { .. }, .. }) => true
+        .Ok(r) => !says_enough(r.status) && (r.headers.get("Content-Encoding") ?? "identity").lower() != "identity"
+        .Err(.Response { status, kind: .Decode { .. }, .. }) => !says_enough(status)
         .Err(_) => false
     }
 }
+
+/// Whether the HTTP status and the headers alone tell what to do, as in `trouble_of`: too many requests, or
+/// a server that does not work now.
+priv fn says_enough(status: u16) -> bool { status == 408 || status == 413 || status == 429 || status > 500 }
 
 priv fn ask_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> needs { http.Client } fails { Fault } {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":""#
@@ -190,12 +195,14 @@ priv fn ask_up_to(e: Endpoint, method: str, params: str, most: u64) -> Vec<u8> n
     body.push(params)
     body.push("}")
     let request = http.ClientRequest.post(e.url).with_json_body(body).with_max_response_bytes(most)
-    // most servers send blocks and transactions at about a quarter of the size if they may
+    // Solana's public server sent a block at 32% of its size on 30 December 2026, as gzip
     let answer = provide { http.Client.Decompress(most) } { try http.Client.execute(request.clone()) }
     // what comes damaged or in a way that nobody asked for says nothing about the question
     if is_packed_wrong(answer) { answer = try http.Client.execute(request) }
     let reply = match move answer {
         .Ok(r) => r
+        // a failure whose text is damaged or too long is still that failure, and can say how long to wait
+        .Err(.Response { method, url, status, headers, .. }) if status >= 300 => http.ClientResponse { status, headers, method, url }
         .Err(error) => fail plain(Error.Http { error })
     }
     let status = reply.status

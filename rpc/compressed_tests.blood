@@ -68,3 +68,35 @@ test "compressed replies: one that is too long unpacked is too long, and is not 
         assert ask_up_to(HERE, "getSlot", "[]", 100_002)?.len() == 100_002
     }
 }
+
+/// What comes of a reply with this status that cannot be unpacked, asked to wait 7 seconds, and how often it was asked for.
+priv fn damaged(status: u16, coding: str, move body: Vec<u8>, most: u64) -> (Fault, u64) fails { http.InvalidHeader, NotFound } {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        if !coding.is_empty() { headers.set("Content-Encoding", coding)? }
+        headers.set("Retry-After", "7")?
+        http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(.Post), matcher: .Any, reply: .Ok { status, headers, body } })
+        let .Err(f) = try ask_up_to(HERE, "getSlot", "[]", most) else { fail NotFound {} }
+        (f, http.ClientStubCtrl.request_count())
+    }
+}
+
+test "compressed replies: a server that is too busy is not asked twice, and its wait is kept" {
+    // the text matters for 400 and 500, because its code can be about this one question
+    for x in [(429u16, 1u64, Trouble.TooMany), (413, 1, .TooMany), (408, 1, .Busy), (502, 1, .Busy), (503, 1, .Busy), (400, 2, .Shut), (500, 2, .Busy)] {
+        let (status, times, trouble) = x
+        for coding in ["gzip", "zstd", "deflate", "br", "gzip, gzip"] {
+            let (f, asked) = damaged(status, coding, [0u8, 1, 2].to_vec(), 1_000)?
+            assert asked == times && trouble_of(f) == trouble && f.status == .Some(status) && f.wait_ns == .Some(7_000_000_000)
+        }
+    }
+}
+
+test "compressed replies: a failure with too long a text is that failure, and its wait is kept" {
+    let long = std.bytes.of_str(std.text.repeat("a", 100_000))
+    let packed = std.compress.gzip.compress(long.view_of())
+    for (coding, body) in [("", long), ("gzip", packed)] {
+        let (f, asked) = damaged(429, coding, move body.clone(), 10_000)?
+        assert asked == 1 && trouble_of(f) == .TooMany && f.wait_ns == .Some(7_000_000_000) && !is_too_long(f.error)
+    }
+}
