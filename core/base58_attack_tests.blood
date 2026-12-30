@@ -1,0 +1,60 @@
+/// Where the general decoder could go wrong: at the edges of its groups of five characters and of its 32-bit
+/// digits, and in what it says about bad text.
+namespace solana.base58
+
+/// Whether the new decoder and the old one say the same, down to the kind and place of the error.
+priv fn agree(text: str) -> bool {
+    match try decode_slowly(text) {
+        .Ok(want) => (try decode_within(text, 5_000)) is .Ok(got) && got == want
+        .Err(want) => (try decode_within(text, 5_000)) is .Err(e) && e == want
+    }
+}
+
+priv fn repeated(part: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(part) }
+    out
+}
+
+test "base58: the edges of groups and of 32-bit digits decode as before" {
+    for ones in [0u64, 1, 4, 5, 6, 32, 33] {
+        for n in 0..23u64 {
+            // the lowest and highest numbers of each length, and the lowest with one more
+            for text in [repeated("z", n), "2${repeated("1", n)}", "2${repeated("1", n)}2", repeated("1", n)] { assert agree("${repeated("1", ones)}$text") }
+        }
+    }
+    for length in 1..70u64 {
+        for (first, rest) in [(1u8, 0u8), (0, 255), (255, 255), (1, 255), (128, 0), (0, 0)] {
+            let bytes: Vec<u8> = [first]
+            for _ in 1..length { bytes.push(rest) }
+            let text = encode(bytes)?
+            assert agree(text) && decode_within(text, 5_000)? == bytes
+            // and one less than the round number above
+            bytes[length - 1] = bytes[length - 1] ^ 1
+            assert decode_within(encode(bytes)?, 5_000)? == bytes
+        }
+    }
+}
+
+test "base58: bad text gets the same error at the same place" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bad = ["0", "O", "I", "l", " ", "\n", "é", "１", "😀", "\u{0}", "+", "~"]
+    for _ in 0..2_000 {
+        let text = repeated("1", rng.below(8))
+        let n = rng.below(40)
+        let holes = 1 + rng.below(3)
+        for i in 0..n {
+            if rng.below(n) < holes { text.push(bad[rng.below(bad.len())]) } else { text.push_byte(ALPHABET[rng.below(58)]) }
+        }
+        assert agree(text)
+    }
+    for b in bad { for before in 0..12u64 { assert agree("${repeated("z", before)}$b") && agree("${repeated("1", before)}$b${repeated("z", 7)}") } }
+}
+
+test "base58: the limit counts every character, and comes before what is wrong in them" {
+    for n in [0u64, 1, 4, 5, 6, 100] {
+        assert (try decode_within(repeated("z", n), n)) is .Ok(_) && (try decode_within(repeated("1", n), n)) is .Ok(_)
+        assert (try decode_within(repeated("z", n + 1), n)) is .Err(.TooLong) && (try decode_within(repeated("0", n + 1), n)) is .Err(.TooLong)
+    }
+    assert (try decode(repeated("1", MAX_TEXT))) is .Ok(_) && (try decode(repeated("1", MAX_TEXT + 1))) is .Err(.TooLong)
+}

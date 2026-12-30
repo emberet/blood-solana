@@ -1,0 +1,52 @@
+/// Amounts for people, such as `1.5`, and the whole numbers of smallest units that everything here uses.
+namespace solana
+
+/// An amount in whole tokens, exact and without needless zeros: `1.5` for 1,500,000 and 6 decimals. For SOL
+/// the decimals are 9.
+///
+/// Some Token-2022 tokens have a factor for what wallets show. `MintRules.show` applies it, and this does not.
+pub fn units_text(units: u64, decimals: u8) -> str { with_point("$units", decimals) }
+
+/// The same with every decimal the token has, so that amounts line up in a table: `1.500000` for 1,500,000 and
+/// 6 decimals.
+pub fn units_text_full(units: u64, decimals: u8) -> str {
+    let digits = "$units"
+    let after = decimals.to_u64()
+    if after == 0 { return digits }
+    let all = ""
+    for _ in digits.len()..after + 1 { all.push("0") }
+    all.push(digits)
+    let point = all.len() - after
+    "${all[..point]}.${all[point..]}"
+}
+
+/// The smallest units in an amount that a person wrote: 1,500,000 for `1.5` and 6 decimals.
+///
+/// It takes digits and at most one point with digits on both sides, and nothing else: no sign, spaces, `1e6`
+/// or `1,000`. `.None` for that, and for more digits after the point than the token has, because it never
+/// rounds, and for more than fits.
+pub fn parse_units(text: str, decimals: u8) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let total: u64 = 0
+    let point: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == 46 {
+            if i == 0 || i + 1 == bytes.len() || point.is_some() { return .None }
+            point = .Some(i)
+            continue
+        }
+        if bytes[i] < 48 || bytes[i] > 57 { return .None }
+        total = tenfold(total, bytes[i].to_u64() - 48)?
+    }
+    if bytes.is_empty() { return .None }
+    let after = if point is .Some(p) { bytes.len() - p - 1 } else { 0 }
+    if after > decimals.to_u64() { return .None }
+    for _ in after..decimals.to_u64() { total = tenfold(total, 0)? }
+    .Some(total)
+}
+
+/// Another digit at the end. `.None` if it does not fit.
+priv fn tenfold(n: u64, digit: u64) -> Option<u64> {
+    if n > std.u64.MAX / 10 { return .None }
+    sum(n * 10, digit)
+}

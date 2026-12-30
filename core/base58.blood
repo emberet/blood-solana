@@ -3,6 +3,7 @@
 /// Not constant-time. Use it on public values only.
 namespace solana.base58
 
+/// The 58 characters, by value.
 const ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 /// Longest input `encode` and `decode` accept. The work grows with the square of the length, so
@@ -82,29 +83,43 @@ pub fn decode_within(text: str, max_text: u64) -> Vec<u8> fails { Error } {
     let zeros: u64 = 0
     while zeros < text.len() && text.byte(zeros) == '1' { zeros += 1 }
 
-    // base-256 digits, least significant first
-    let low: Vec<u8> = Vec.with_capacity(text.len() * 733 / 1000 + 1)
-    for i in zeros..text.len() {
-        let d = digit(text.byte(i))
-        if d == 255 { fail .BadCharacter(i) }
-        let carry: u32 = d.to_u32()
-        for b in mut low {
-            carry += b.to_u32() * 58
-            b = (carry & 255).to_u8()
-            carry = carry >> 8
+    // Base-2^32 digits, least significant first. Five characters at a time, because 58^5 fits 32 bits and
+    // so a digit times it, with what is carried, fits 64.
+    let low: Vec<u32> = Vec.with_capacity(text.len() * 733 / 4_000 + 2)
+    let i = zeros
+    while i < text.len() {
+        let end = std.num.min(i + 5, text.len())
+        let chunk: u64 = 0
+        let scale: u64 = 1
+        while i < end {
+            let d = digit(text.byte(i))
+            if d == 255 { fail .BadCharacter(i) }
+            chunk = chunk * 58 + d.to_u64()
+            scale = scale * 58
+            i += 1
         }
-        while carry > 0 {
-            low.push((carry & 255).to_u8())
-            carry = carry >> 8
+        for w in mut low {
+            chunk += w.to_u64() * scale
+            w = (chunk & 0xffff_ffff).to_u32()
+            chunk = chunk >> 32
         }
+        if chunk > 0 { low.push(chunk.to_u32()) }
     }
 
-    let out: Vec<u8> = Vec.with_capacity(zeros + low.len())
+    let out: Vec<u8> = Vec.with_capacity(zeros + low.len() * 4)
     for _ in 0..zeros { out.push(0) }
     let k: u64 = low.len()
+    let started = false
     while k > 0 {
         k -= 1
-        out.push(low[k])
+        let w = low[k]
+        for shift in [24u32, 16, 8, 0] {
+            let byte = ((w >> shift) & 255).to_u8()
+            if started || byte != 0 {
+                started = true
+                out.push(byte)
+            }
+        }
     }
     out
 }

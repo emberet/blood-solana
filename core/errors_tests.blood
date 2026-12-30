@@ -1,0 +1,12 @@
+namespace solana
+
+test "errors: each says what is wrong in words" {
+    let address = try solana.Pubkey.parse("So1111111111111111111111111111111111111111O")
+    let text = match address { .Ok(_) => "", .Err(e) => "$e" }
+    assert text == "character 43 is not base58"
+    let broken = try solana.Transaction.parse([1, 2, 3])
+    let why = match broken { .Ok(_) => "", .Err(e) => "$e" }
+    assert why == "the transaction ends too early"
+    assert "${PdaError.OnCurve}" == "the seeds give an address that could have a private key"
+    assert "${BuildError.TooLarge { bytes: 1300 }}" == "the transaction would be 1300 bytes, which is too large"
+}

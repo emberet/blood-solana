@@ -1,0 +1,47 @@
+namespace solana.base58
+
+/// The decoder as it was, one character and one byte at a time.
+priv fn decode_slowly(text: str) -> Vec<u8> fails { Error } {
+    let zeros: u64 = 0
+    while zeros < text.len() && text.byte(zeros) == '1' { zeros += 1 }
+    let low: Vec<u8> = []
+    for i in zeros..text.len() {
+        let d = digit(text.byte(i))
+        if d == 255 { fail .BadCharacter(i) }
+        let carry: u32 = d.to_u32()
+        for b in mut low {
+            carry += b.to_u32() * 58
+            b = (carry & 255).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            low.push((carry & 255).to_u8())
+            carry = carry >> 8
+        }
+    }
+    let out: Vec<u8> = []
+    for _ in 0..zeros { out.push(0) }
+    let k: u64 = low.len()
+    while k > 0 {
+        k -= 1
+        out.push(low[k])
+    }
+    out
+}
+
+test "base58: long texts decode as the slow way does" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for n in 0u64..400 {
+        let text = ""
+        for _ in 0..rng.below(4) { text.push("1") }
+        for _ in 0..n { text.push_byte(ALPHABET[rng.below(58)]) }
+        if n > 0 && rng.below(5) == 0 { text.push("0") }
+        match try decode_slowly(text) {
+            .Ok(want) => assert decode_within(text, 2_000)? == want
+            .Err(want) => {
+                let got = try decode_within(text, 2_000)
+                assert got is .Err(e) && e == want
+            }
+        }
+    }
+}

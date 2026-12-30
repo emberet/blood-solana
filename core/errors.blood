@@ -1,0 +1,52 @@
+/// The library's errors as sentences for a person to read.
+namespace solana
+
+impl std.Show for solana.base58.Error {
+    fn show(x: solana.base58.Error, mut s: str) {
+        match x {
+            .BadCharacter { at } => s.push("character ${at + 1} is not base58")
+            .WrongLength => s.push("base58 text of the wrong length")
+            .TooLong => s.push("too long for base58")
+        }
+    }
+}
+
+impl std.Show for ParseError {
+    fn show(x: ParseError, mut s: str) {
+        match x {
+            .Truncated => s.push("the transaction ends too early")
+            .BadLength => s.push("a length in the transaction is damaged")
+            .UnsupportedVersion { version } => s.push("version $version of transactions is not supported")
+            .NoSignatures => s.push("the transaction has no signatures")
+            .SignatureCount => s.push("the transaction has another number of signatures than it says")
+            .BadProgramIndex => s.push("an instruction names a program that the transaction does not have")
+            .BadConfig => s.push("the transaction has a setting that is not known")
+            .TrailingBytes => s.push("there are bytes after the end of the transaction")
+        }
+    }
+}
+
+impl std.Show for PdaError {
+    fn show(x: PdaError, mut s: str) {
+        match x {
+            .TooManySeeds => s.push("more than 16 seeds, with the bump")
+            .SeedTooLong => s.push("a seed is over 32 bytes")
+            .OnCurve => s.push("the seeds give an address that could have a private key")
+            .NoBump => s.push("no bump gives an address for these seeds")
+        }
+    }
+}
+
+impl std.Show for BuildError {
+    fn show(x: BuildError, mut s: str) {
+        match x {
+            .NoInstructions => s.push("there are no instructions")
+            .TooManyAccounts => s.push("too many accounts or signers for one transaction")
+            .TooManyInstructions => s.push("more than 64 instructions")
+            .MissingLimit => s.push("a version 1 transaction needs a limit for compute units and one for loaded accounts")
+            .BadHeapSize => s.push("the heap size is not allowed")
+            .TooLarge { bytes } => s.push("the transaction would be $bytes bytes, which is too large")
+            .TableTooLong => s.push("an address is past the 256th of its lookup table")
+        }
+    }
+}

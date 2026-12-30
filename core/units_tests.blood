@@ -1,0 +1,44 @@
+namespace solana
+
+test "units: amounts read and write the same" {
+    for (units, decimals, text) in [
+        (1_500_000u64, 6u8, "1.5"), (0, 9, "0"), (1, 9, "0.000000001"), (10, 0, "10"), (100, 2, "1")
+        (std.u64.MAX, 0, "18446744073709551615"), (std.u64.MAX, 9, "18446744073.709551615"), (std.u64.MAX, 20, "0.18446744073709551615")
+    ] {
+        assert units_text(units, decimals) == text && parse_units(text, decimals) == .Some(units)
+    }
+    // the most decimals that a mint can state
+    assert parse_units(units_text(7, 255), 255) == .Some(7) && parse_units("0", 255) == .Some(0) && parse_units("1", 255).is_none()
+}
+
+test "units: what is not plainly an amount is refused, and nothing is rounded" {
+    for text in ["", ".", "1.", ".5", "1..5", "1.2.3", "-1", "+1", " 1", "1 ", "1e6", "1,000", "1_000", "0x10", "１", "NaN", "18446744073709551616", "99999999999999999999999"] {
+        assert parse_units(text, 6).is_none()
+    }
+    assert parse_units("1.2345678", 6).is_none() && parse_units("1.0000000", 6).is_none() && parse_units("1.0", 0).is_none()
+    assert parse_units("1.50", 6) == .Some(1_500_000) && parse_units("007", 2) == .Some(700)
+    // one more than fits, by the last digit and by the decimals
+    assert parse_units("18446744073.709551616", 9).is_none() && parse_units("18446744074", 9).is_none()
+}
+
+test "units: any amount comes back" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let n = rng.below(std.u64.MAX) >> rng.below(64)
+        let d = rng.below(256).to_u8()
+        assert parse_units(units_text(n, d), d) == .Some(n)
+    }
+}
+
+test "units: with every decimal, amounts line up and are the same amounts" (seed: u64) {
+    assert units_text_full(1_500_000, 6) == "1.500000" && units_text_full(5, 6) == "0.000005" && units_text_full(7, 0) == "7"
+    assert units_text_full(std.u64.MAX, 9) == "18446744073.709551615" && units_text_full(1, 255).len() == 257
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let n = rng.below(std.u64.MAX) >> rng.below(64)
+        let d = rng.below(256).to_u8()
+        let text = units_text_full(n, d)
+        assert parse_units(text, d) == .Some(n) && text.starts_with(units_text(n, d))
+        assert d == 0 || text.find(".")? == text.len() - d.to_u64() - 1
+    }
+}
