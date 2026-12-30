@@ -42,10 +42,10 @@ impl std.Show for YellowstoneError {
 }
 
 /// What a stream needs. `solana.rpc.Host` has all of it.
-pub bundle Callers = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+pub bundle Callers = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 
 /// What a connection needs once it is there.
-priv bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 
 priv enum Heard {
     Message { bytes: Vec<u8> }

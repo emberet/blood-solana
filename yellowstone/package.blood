@@ -3,6 +3,7 @@
 Package {
     name: "solana.yellowstone"
     version: "0.5.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "solana", caps: [] }
         Dep { name: "solana.rpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

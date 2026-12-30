@@ -261,7 +261,7 @@ priv struct Reported {
 }
 
 /// What a stream needs once it is open.
-pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
 
 /// Connects to a server. An `https://` address is opened as `wss://`, which is where Solana's public
 /// servers and most providers have their streams. The endpoint's commitment is used for accounts

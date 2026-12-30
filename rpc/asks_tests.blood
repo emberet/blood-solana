@@ -1,0 +1,12 @@
+namespace solana.rpc
+
+/// As a program would write it, without naming Blood's `http` package.
+priv fn epoch_twice(e: Endpoint) -> u64 needs { solana.rpc.Asks } fails { Error } { e.epoch()? + e.epoch()? }
+
+test "asks: a function that asks a server needs only this library's name for it" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"epoch\":21}}")
+        http.ClientStubCtrl.on(.Post, .Any, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"epoch\":21}}")
+        assert epoch_twice(Endpoint { url: "http://asks.test" })? == 42
+    }
+}

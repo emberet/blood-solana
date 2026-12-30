@@ -1,10 +1,10 @@
 Workspace {
     members: ["core", "rpc", "yellowstone", "examples", "report", "bench/blood"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     // What Blood's own http package needs to open TLS connections. `tls` gets its own from yellowstone's
     // package, which uses it directly.
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

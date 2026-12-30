@@ -18,4 +18,7 @@ pub layer PreferIpv4: http.HostLookup needs { http.HostLookup } {
 }
 
 /// Everything a program needs to call `solana.rpc`: provide it in `main`.
-pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, PreferIpv4, http.Client.Live }
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, PreferIpv4, tls.Unaudited, http.Client.Live }
+
+/// What a function needs to ask a server: write `needs { solana.rpc.Asks }` on it. `Host` provides it.
+pub bundle Asks = { http.Client }
