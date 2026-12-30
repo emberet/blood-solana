@@ -26,8 +26,11 @@ priv fn watch(mut s: solana.rpc.Stream, trades: u64, seconds: u64) -> u64 needs 
     let _ = s.subscribe_logs(solana.ids.PUMP_FUN)?
     let until = http.read_deadline(std.sys.Clock.now(), seconds.saturating_mul(1_000))
     let seen: u64 = 0
+    // Solana's public server sends some slots more than once
+    let known: Set<solana.Signature> = .new()
     while seen < trades && s.next(until)? is .Some(event) {
         let .Logs(logs) = event.what else { continue }
+        if !known.insert(logs.signature) { continue }
         for t in logs.pump_trades() {
             if seen == trades { break }
             std.sys.Stdio.write_out(trade_line(event.slot, t))?

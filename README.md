@@ -170,6 +170,7 @@ blood run examples.transfers.main -- WALLET
 - **`.None` is not the same as an empty list.** It means that the transfers cannot be told, for example in old transactions whose logs were cut.
 - **`amount` left and `arrived` came.** They differ if the token keeps a fee from transfers. Either is `.None` if the balances cannot tell it.
 - **It is not all that moved.** A program can take SOL from its own accounts without a transfer, as pump.fun does when it pays a seller. Network fees, rewards and confidential transfers are not in it. What a wallet gained or lost in total is in `Receipt.activity`.
+- **An account can be given to another owner**, with all that is in it. That is no transfer and is not listed. `to` is the owner at the time of the transfer.
 - **`trade` tells which trade a transfer was part of.** `.None` does not prove that it was in none, because it can be a trade that this library does not read.
 - **A payment is only final once the chain says so**, which `Endpoint` asks for by default. Compare the mint, not the name.
 
@@ -358,7 +359,7 @@ A v1 message may have 64 accounts. [SIMD-0596](https://github.com/solana-foundat
 
 [`examples/watch.blood`](examples/watch.blood) is a whole program. `Stream.open` connects, `subscribe_account`, `subscribe_logs`, `subscribe_signature` and `subscribe_slots` choose what to follow, and `next` gives one event at a time.
 
-- **Events can be missed.** Solana sends each one once. A `Stream` never reconnects on its own, so read the state again after opening another, or use a `HealingStream`.
+- **Events can be missed, and can come twice.** Solana's public server left out all of 4 in 187 slots and sent about 80 of them two or three times, in a test on 30 December 2026. It also ended busy streams after about a minute. Go by the signature before you add anything up. A `Stream` never reconnects on its own, so read the state again after opening another, or use a `HealingStream`.
 - **Set a limit on memory.** A hostile server can make a stream use about eight times `max_message_bytes`, and on macOS the process can grow further. The default, 16 MiB, fits the largest account. Use 1 MiB if you don't follow accounts over 750 KB.
 
 `HealingStream` follows the same things and mends itself. After a drop it connects again, waiting longer each time, and fetches what it missed:
@@ -475,8 +476,9 @@ blood run report.main -- WALLET FOLDER
 - **Signing and sending** are left out on purpose.
 - **Address derivation is slow**: see [Speed](#speed).
 - **Trades on other venues** are not read, except inside a Jupiter route. An empty list can mean a kind of trade that this library does not know.
+- **Some trades on known venues are left out, and nothing says so:** through Raydium CLMM's router before about the middle of 2023, when it listed its accounts in another way; some where a token that keeps a fee came in several parts to an account that was closed again; and Jupiter round trips that name an account that got nothing.
 - **A history is only as whole as the server's.** Many servers keep no old transactions.
-- **Servers that offer only TLS 1.2 are refused.** Blood's TLS speaks 1.3 and nothing older. The error is `no safe connection to the server`.
+- **Servers that offer only TLS 1.2 are refused.** Blood's TLS speaks 1.3 and nothing older. The error says that the server does not have TLS 1.3.
 - **Solana's own server software, Agave, is about to change.** Version 5.0 [removes six methods that search accounts](https://github.com/anza-xyz/agave/blob/master/CHANGELOG.md). One of them is `getTokenAccountsByOwner`, which `holdings`, `shown_holdings`, wallet histories and the report need. On 30 December 2026 it had no fixed date, and the Solana Foundation expected it in January 2027.
 - **Most other methods that read may move too.** By [the Solana Foundation's plan](https://solana.com/upgrades/rpc-v2-0-and-agave-rpc-removal), servers of another kind answer them, behind the same address of your provider. Those refuse `.Processed` unless the provider turns it on, so keep `.Finalized` or use `.Confirmed`. What Solana's free server will answer then was not announced. For `getTokenAccountsByOwner` it already used such a server that day.
 - **What tokens looked like in the past** is not known: a mint keeps only its last two factors for shown amounts.

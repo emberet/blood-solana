@@ -14,23 +14,26 @@ This version tells where money went, and closes more ways to lose a part of a hi
 - [Quick history](README.md#quick-history) works with servers that give 100 transactions at a time and refuse to be asked for more. A server that refuses it for a wallet's token accounts is read the other way.
 - Errors of `solana` have a text: `"$e"` says what is wrong.
 - `solana.rpc.Asks` is a short name for what a function needs to ask a server.
-- Servers may send replies compressed.
-<!-- LEAD: put a size here only with what was measured: which server, which reply, and the date. The helper `rpc` measures it. If there is no number, delete this comment. -->
+- Servers may send replies compressed. Solana's public server did, on 30 December 2026: a block of 4.1 MB came as 1.3 MB.
 - `tools/transfer_check.py` compares transfers with the balances that the chain recorded.
 
 **Fixed**
 
 - **A history could lack transactions without a warning** on a server that lists fewer than 1,000 at a time. A list ends only when nothing more comes now.
-- **`Endpoint.transaction`, `receipt` and `accounts` took an answer to another question.** They check now that it is the transaction that was asked for, and that there is an answer for each address.
+- **`Endpoint.transaction` and `accounts` took an answer to another question.** They check now that it is the transaction that was asked for, and that there is an answer for each address.
+- **Jupiter routes that pay out plain SOL straight to a wallet were missing** from the trades, without a warning.
 - `Simulation.suggested_limit` was 300 if the server did not say how much was used. A transaction with that limit fails and costs its fee. It is `.None` now.
-- A made-up transaction from a hostile server could keep a program busy for a minute, or stop it. Yellowstone refuses parts that are too long for a transaction, and long instruction data is read faster.
+- A made-up transaction from a hostile server could keep a program busy for a minute, or stop it. Yellowstone refuses parts that are too long for a transaction and transactions without a signature, and long instruction data is read faster.
+- Errors say in words when a server lacks TLS 1.3 or has a certificate that nobody trusted has signed.
+- `examples/watch` printed a trade again when the server sent it again.
 
 **What may surprise you**
 
 - **Blood 0.0.26 does not build it.** Each `Grant` in your `package.blood` needs a `source`: put `source: .Blood,` in front of `via`, also in the one for Yellowstone. Blood 0.0.26 refuses that line, so change both together. The [README](README.md#install) has the lines to copy.
-- **TLS is a service of its own in Blood 0.0.27.** `solana.rpc.Host` provides it, and `Sockets`, `Healers` and `Callers` ask for it, so nothing changes if you use those. If you list the parts yourself, or call `GrpcStream.close` in a function that does, add `tls.Tls` to what it needs, `tls.Unaudited` to what you provide, and `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to your package.
+- **TLS is a service of its own in Blood 0.0.27.** `solana.rpc.Host` provides it, and `Sockets`, `Healers` and `Callers` ask for it, so nothing changes if you use those. If you list the parts yourself, or call `GrpcStream.close` in a function that does, add `tls.Tls` to what it needs, `tls.Unaudited` to what you provide, and `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to your package. Then take out the grant for `["http", "tls"]`, because Blood refuses to have both.
+- **Provide `Host` once, around everything.** A stream that is opened inside one `provide` and read inside another worked with 0.5.1. Now it compiles and fails when it runs, because Blood ties a safe connection to its `provide`.
 - **Some calls fail where they gave a wrong answer before**, with `Error.BadReply`: see the second fix above.
-- `Receipt.trades` gives more trades, those of CLMM's router. Read an old wallet again from the start to have them in its history.
+- `Receipt.trades` gives more trades: those of CLMM's router, and Jupiter's that pay out plain SOL. **Read an old wallet again from the start** to have them in its history, and also if your server lists fewer than 1,000 transactions at a time: `refresh` only looks for newer ones.
 - Reading a history takes one more request for each token account that has news, and one for the wallet itself, so it takes longer.
 - A history on which `read_failed_fees` was called does not open in 0.5.1. All others do, and those of 0.4.0 and later open here.
 - No public type, function or field of 0.5.1 was removed or changed, apart from what the bundles above ask for.
