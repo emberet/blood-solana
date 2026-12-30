@@ -3,6 +3,6 @@
 /// private keys, and no signing or sending.
 Package {
     name: "solana"
-    version: "0.5.1"
+    version: "0.6.0"
     caps: []
 }

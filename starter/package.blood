@@ -5,8 +5,8 @@ Package {
     entry: "starter.main"
     toolchain: "0.0.27"
     deps: [
-        Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "core" }, caps: [] }
-        Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "core" }, caps: [] }
+        Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     // What Blood's own http package needs to open TLS connections.

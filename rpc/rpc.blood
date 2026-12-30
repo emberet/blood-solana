@@ -468,7 +468,7 @@ priv fn read_blockhash(body: [u8]) -> Blockhash fails { Error, std.json.Bad } {
     Blockhash { hash, last_valid_block_height: v.field("lastValidBlockHeight")?.as_u64()? }
 }
 
-/// The current epoch, about two days long. `solana.TransferFeeConfig` needs it.
+/// The current epoch. One is 432,000 slots, which is about a day since slots take about 0.2 seconds. `solana.TransferFeeConfig` needs it.
 pub fn Endpoint.epoch(e: Endpoint) -> u64 needs { http.Client } fails { Error } {
     let body = e.send("getEpochInfo", "[{\"commitment\":\"${e.commitment.name()}\"}]")?
     read_epoch(body) catch {

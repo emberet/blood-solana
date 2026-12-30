@@ -30,15 +30,15 @@ blood run -- WALLET
 **To add it to a project you have** that needs no network access, only `solana`:
 
 ```sh
-blood pkg add github:emberet/blood-solana@v0.5.1 --path core --name solana
+blood pkg add github:emberet/blood-solana@v0.6.0 --path core --name solana
 ```
 
 The `--name` is needed, because Blood does not take a name from the address. For the network, `blood pkg add` wants the access of Blood's own `http` package written down first. So put these lines inside `Package { }` in `package.blood` by hand, in place of a `deps` that is there already, and then run `blood pkg lock`:
 
 ```blood
 deps: [
-    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "core" }, caps: [] }
-    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "core" }, caps: [] }
+    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
@@ -428,7 +428,7 @@ fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) 
 - To add it to a project, put these two beside the [other lines](#install), one in `deps` and one in `grants`:
 
 ```blood
-Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.5.1", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Grant { source: .Blood, via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 

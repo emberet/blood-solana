@@ -1,7 +1,7 @@
 /// Writes a wallet's trades and profit as CSV files. It runs on your computer and only reads.
 Package {
     name: "report"
-    version: "0.5.1"
+    version: "0.6.0"
     entry: "report.main"
     deps: [
         Dep { name: "solana", caps: [] }

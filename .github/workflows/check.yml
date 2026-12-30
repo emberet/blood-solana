@@ -26,8 +26,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Blood's own action, as it was in v0.0.26. It installs what workspace.blood names.
-      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      # Blood's own action, as it was in v0.0.27. It installs what workspace.blood names.
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
       - run: blood check
       - run: blood test
 
@@ -48,7 +48,7 @@ jobs:
           tag=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
       # with a version given, it is used whatever workspace.blood names
-      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
         with:
           version: ${{ steps.blood.outputs.version }}
       # Blood's own packages of that version. This changes package.lock only here.
