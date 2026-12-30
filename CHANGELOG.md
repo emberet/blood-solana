@@ -1,5 +1,13 @@
 # Changes
 
+## 0.6.1
+
+This version is built and tested with **Blood 0.0.28**. Nothing in the library's code changed, so it reads and answers as 0.6.0 does.
+
+- Nothing to change in your code. To use Blood 0.0.28, raise `toolchain` in your `package.blood` and run `blood pkg update`.
+- Blood 0.0.27 still builds it, and 0.6.0 works with Blood 0.0.28 too.
+- The starter names Blood 0.0.28.
+
 ## 0.6.0
 
 This version tells where money went, and closes more ways to lose a part of a history without a warning. **It needs Blood 0.0.27.**

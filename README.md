@@ -14,7 +14,7 @@ A library for [Blood](https://blood-lang.org) programs that read Solana and prep
 
 ## Install
 
-It needs **Blood 0.0.27**, and does not build with 0.0.26. Newer ones may need changes here first: Blood breaks things between versions.
+It needs **Blood 0.0.28** or 0.0.27, and does not build with 0.0.26. Newer ones may need changes here first: Blood breaks things between versions.
 
 **The quick way is the starter**, a small project with everything in place. It prints what a wallet holds and its last trades:
 
@@ -30,15 +30,15 @@ blood run -- WALLET
 **To add it to a project you have** that needs no network access, only `solana`:
 
 ```sh
-blood pkg add github:emberet/blood-solana@v0.6.0 --path core --name solana
+blood pkg add github:emberet/blood-solana@v0.6.1 --path core --name solana
 ```
 
 The `--name` is needed, because Blood does not take a name from the address. For the network, `blood pkg add` wants the access of Blood's own `http` package written down first. So put these lines inside `Package { }` in `package.blood` by hand, in place of a `deps` that is there already, and then run `blood pkg lock`:
 
 ```blood
 deps: [
-    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "core" }, caps: [] }
-    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "solana", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.1", path: "core" }, caps: [] }
+    Dep { name: "solana.rpc", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.1", path: "rpc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
@@ -431,7 +431,7 @@ fn follow_trades(server: solana.yellowstone.GrpcServer, program: solana.Pubkey) 
 - To add it to a project, put these two beside the [other lines](#install), one in `deps` and one in `grants`:
 
 ```blood
-Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.0", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "solana.yellowstone", source: .Git { url: "https://github.com/emberet/blood-solana.git", tag: "v0.6.1", path: "yellowstone" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Grant { source: .Blood, via: ["solana.yellowstone", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
@@ -453,7 +453,7 @@ fn arrives(server: solana.rpc.Endpoint, mint: solana.Pubkey, amount: u64) -> Opt
 
 Calls need `http.Client`, which is also what `solana.rpc.Asks` stands for. Provide `solana.rpc.Host` in `main`, and `http.Client.Stub` in tests: [`rpc/rpc_tests.blood`](rpc/rpc_tests.blood) shows how.
 
-`solana.rpc.Host` prefers IPv4, and streams need it. Blood 0.0.27 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
+`solana.rpc.Host` prefers IPv4, and streams need it. Blood 0.0.28 refuses to connect on networks that reach IPv4 servers through `64:ff9b::` addresses, because it takes them for private ones.
 
 **Answers are final by default.** `Endpoint` asks for `.Finalized`, which cannot be undone. On mainnet that came 0.04 seconds after `.Confirmed` (the middle of 211 slots on 29 December 2026). For `.Confirmed`, write `Endpoint { commitment: .Confirmed, ..Endpoint.new(url) }`.
 
@@ -508,7 +508,7 @@ Middle times in nanoseconds on an Apple M4, one thread, on real mainnet data. Ev
 | **Is an address on the curve?** | 49,933 | 490 (solana-address) | **102 times slower** |
 | **Find a token account's address** | 100,300 | 1,159 (solana-address) | **87 times slower** |
 
-These were measured for 0.5.0 with Blood 0.0.26. 0.6.0 with Blood 0.0.27 was compared with 0.5.1 in turns on 30 December 2026: every operation in the table was within 3% or faster. **Reading saved transactions with all their results took 39 to 55% less time**, because long base58 is read faster, and reading the trades from them took up to 4% more. **Reading base58 depends on the program around it:** the same instructions took between 7 and 35 nanoseconds for an address in different builds. With Blood 0.0.23 it was between 8 and 15. An address to an owned string is about 20% slower than with 0.0.23, because of a change in Blood. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in, for 0.2.0. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
+These were measured for 0.5.0 with Blood 0.0.26. 0.6.0 with Blood 0.0.27 was compared with 0.5.1 in turns on 30 December 2026: every operation in the table was within 3% or faster. Blood 0.0.28 makes the same machine code of the benchmark as 0.0.27. **Reading saved transactions with all their results took 39 to 55% less time**, because long base58 is read faster, and reading the trades from them took up to 4% more. **Reading base58 depends on the program around it:** the same instructions took between 7 and 35 nanoseconds for an address in different builds. With Blood 0.0.23 it was between 8 and 15. An address to an owned string is about 20% slower than with 0.0.23, because of a change in Blood. If you derive many addresses, use Rust for that part. JavaScript's `@solana/kit`, `@solana/web3.js` and `bs58` were slower in every operation they were measured in, for 0.2.0. Go libraries were not measured. [`bench/`](bench/) has the programs and the rules.
 
 ## How it was checked
 

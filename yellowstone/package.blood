@@ -2,7 +2,7 @@
 /// It only reads.
 Package {
     name: "solana.yellowstone"
-    version: "0.6.0"
+    version: "0.6.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "solana", caps: [] }
