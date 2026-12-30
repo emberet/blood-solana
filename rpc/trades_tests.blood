@@ -71,6 +71,34 @@ test "trades: every saved mainnet trade reads exactly as expected" {
     }
 }
 
+/// The lines of a saved file's trades.
+priv fn lines_of(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let out: Vec<str> = []
+    for r in receipts(name)? {
+        for t in r.trades() { out.push(trade_line(t)) }
+    }
+    out
+}
+
+/// Real swaps through CLMM's own router, each through two pools with three tick arrays. `tools/trade_check.py`
+/// proved them against the balances the chain recorded. Two go by way of USDC and two by way of SOL.
+test "trades: four real routes through CLMM's own router" {
+    provide { std.sys.Host } {
+        let trader = "7GzVvfFsCQ2o19muq6XteETX2hDKmJ8JH8m9WbUstosk"
+        let usdt = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        let sol = solana.ids.WRAPPED_SOL
+        let front = "\tRaydium CLMM\t-\t$trader\t$usdt\t"
+        let want: Vec<str> = [
+            "4iwF3FBMPjFuDx5YCVvDHJ6hPNnGbAxW5hp3scVzuvhRUo5YkPZWfkmHCyT7aPzFPahq34cBXodruto26Dov3wT\t475076020${front}54725\t27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4\t15100\tpool:$usdt:6,pool:$usdc:6"
+            "4JdeoXZFY6pUFHXWvdcmLjSPnZzZ4ehNb7JHRUCaR1BRpgopGb6bTmFG6Y8Btv51fr4xwyqxtKWSt9F1uJEyR9dV\t472914654${front}67660\tnosXBVoaCTtYdLvKY6Csb4AC8JCdQKKAaWYtx2ZMoo7\t206522\tpool:$usdt:7,pool:$usdc:271"
+            "3p4GrZmfwZfmkBCNtCUGjaUKAmoEAXaakErQXLiP23UfFonPSVHT6cp1nZzgxtxQfApbewpsaDGL3cSoAQB5mnPR\t475075676${front}52735\tJ1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn\t569566\tpool:$usdt:6,pool:$sol:75"
+            "2k5eTXgc9FBVXtZiD3gKBLNNfPj4Spp59voGYiQvmHYhKiPPUpaLNyJk33cCeM1M3zZzehJEp1SMWEPy3J7FpWpK\t475075582${front}50745\tmSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So\t507020\tpool:$usdt:6,pool:$sol:72"
+        ]
+        assert lines_of("clmm_route")? == want
+    }
+}
+
 test "trades: what AMM v4 logs agrees with what its transfers moved" {
     provide { std.sys.Host } {
         let compared: u64 = 0
