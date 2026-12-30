@@ -14,7 +14,8 @@ This version tells where money went, and closes more ways to lose a part of a hi
 - [Quick history](README.md#quick-history) works with servers that give 100 transactions at a time and refuse to be asked for more. A server that refuses it for a wallet's token accounts is read the other way.
 - Errors of `solana` have a text: `"$e"` says what is wrong.
 - `solana.rpc.Asks` is a short name for what a function needs to ask a server.
-- Servers may send replies compressed, which makes blocks and transactions about a quarter of the size.
+- Servers may send replies compressed.
+<!-- LEAD: put a size here only with what was measured: which server, which reply, and the date. The helper `rpc` measures it. If there is no number, delete this comment. -->
 - `tools/transfer_check.py` compares transfers with the balances that the chain recorded.
 
 **Fixed**
@@ -30,7 +31,7 @@ This version tells where money went, and closes more ways to lose a part of a hi
 - **TLS is a service of its own in Blood 0.0.27.** `solana.rpc.Host` provides it, and `Sockets`, `Healers` and `Callers` ask for it, so nothing changes if you use those. If you list the parts yourself, or call `GrpcStream.close` in a function that does, add `tls.Tls` to what it needs, `tls.Unaudited` to what you provide, and `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to your package.
 - **Some calls fail where they gave a wrong answer before**, with `Error.BadReply`: see the second fix above.
 - `Receipt.trades` gives more trades, those of CLMM's router. Read an old wallet again from the start to have them in its history.
-- Reading a history takes one more request for each token account that has news.
+- Reading a history takes one more request for each token account that has news, and one for the wallet itself, so it takes longer.
 - A history on which `read_failed_fees` was called does not open in 0.5.1. All others do, and those of 0.4.0 and later open here.
 - No public type, function or field of 0.5.1 was removed or changed, apart from what the bundles above ask for.
 

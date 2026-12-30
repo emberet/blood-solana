@@ -209,7 +209,7 @@ fn show_wallet(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.
 
 It covers both token programs. SOL itself is `Endpoint.balance`. A wallet with more than about 20,000 token accounts is too much for one reply, and gives an error.
 
-**Not every server can do this.** It needs `getTokenAccountsByOwner`, which Solana's own server software [drops in version 5.0](https://github.com/anza-xyz/agave/blob/master/CHANGELOG.md). On a server without it, the error names the method, and `Error.is_missing_method` is true. Then use a provider that still has it, or ask for tokens you know, which works everywhere:
+**Not every server can do this.** It needs `getTokenAccountsByOwner`, which Solana's own server software [drops in version 5.0](#limits). On a server without it, the error names the method, and `Error.is_missing_method` is true. Then use a provider that still has it, or ask for tokens you know, which works everywhere:
 
 ```blood
 fn show_known(server: solana.rpc.Endpoint, wallet: solana.Pubkey) needs { http.Client, std.sys.Stdio } fails { solana.rpc.Error, std.sys.IoError } {
@@ -257,19 +257,19 @@ blood run examples.history.main -- WALLET trades.csv progress.txt
 
 #### Quick history
 
-With `HistoryOptions { quick: true }`, or `--quick` for the example and the report, it first gets many whole transactions at a time with `getTransactionsForAddress`. Then it lists everything as it does without this and reads what is missing, so the result is the same. This is what the providers document, read on 30 December 2026:
+With `HistoryOptions { quick: true }`, or `--quick` for the example and the report, it first gets many whole transactions at a time with `getTransactionsForAddress`. Then it lists everything as it does without this and reads what is missing, so the result is the same. This is what the providers' own pages say, read on 30 December 2026:
 
-| Server | Whole transactions at a time | Tried with this library |
-|---|---|---|
-| Helius | 1,000, for [10 credits for each 100](https://www.helius.dev/docs/rpc/gettransactionsforaddress) | Yes, with 0.5.0 |
-| QuickNode | 1,000 | No |
-| Triton | 100 | No |
-| Alchemy | 100. It does not say whether it finds the wallet's token accounts | No |
-| [Shyft](https://docs.shyft.to/solana/get-transactions-for-address) | 100, and only about the last two epochs | No |
-| Solana's own server | It does not have it, and gives an error | |
+| Server | Whole transactions at a time | Finds those of token accounts | Tried with this library |
+|---|---|---|---|
+| [Helius](https://www.helius.dev/docs/rpc/gettransactionsforaddress) | 1,000, for 10 credits for each 100 | Yes, from December 2022 on | Yes, with 0.5.0 |
+| [QuickNode](https://www.quicknode.com/docs/solana/getTransactionsForAddress) | 1,000 | Yes | No |
+| [Triton](https://docs.triton.one/chains/solana/gettransactionsforaddress) | 100. It gives 100 if asked for more | Yes | No |
+| [Alchemy](https://www.alchemy.com/docs/chains/solana/solana-api-endpoints/get-transactions-for-address) | 100 | It does not say | No |
+| [Shyft](https://docs.shyft.to/solana/get-transactions-for-address) | 100. It refuses to be asked for more. It has only the last two epochs, which is about two days | Yes | No |
+| Solana's own server | It does not have the method, and gives an error | | |
 
 - **You do not have to say which it is.** It starts with 100 at a time, asks for more only while the server gives more, and goes back to 100 if that is refused. What a server leaves out is read one by one.
-- A wallet with many token accounts gains less, because each still takes a request: one with 394 transactions and about 300 accounts took two minutes.
+- A wallet with many token accounts gains less, because each still takes a request, and one more if it has anything new. One with 394 transactions and about 300 accounts took two minutes with 0.5.0, which did not make that second request yet. It takes longer now, and was not measured again.
 
 #### What failed transactions cost
 
@@ -476,6 +476,9 @@ blood run report.main -- WALLET FOLDER
 - **Address derivation is slow**: see [Speed](#speed).
 - **Trades on other venues** are not read, except inside a Jupiter route. An empty list can mean a kind of trade that this library does not know.
 - **A history is only as whole as the server's.** Many servers keep no old transactions.
+- **Servers that offer only TLS 1.2 are refused.** Blood's TLS speaks 1.3 and nothing older. The error is `no safe connection to the server`.
+- **Solana's own server software, Agave, is about to change.** Version 5.0 [removes six methods that search accounts](https://github.com/anza-xyz/agave/blob/master/CHANGELOG.md). One of them is `getTokenAccountsByOwner`, which `holdings`, `shown_holdings`, wallet histories and the report need. On 30 December 2026 it had no fixed date, and the Solana Foundation expected it in January 2027.
+- **Most other methods that read may move too.** By [the Solana Foundation's plan](https://solana.com/upgrades/rpc-v2-0-and-agave-rpc-removal), servers of another kind answer them, behind the same address of your provider. Those refuse `.Processed` unless the provider turns it on, so keep `.Finalized` or use `.Confirmed`. Whether Solana's free server will still answer them was not decided.
 - **What tokens looked like in the past** is not known: a mint keeps only its last two factors for shown amounts.
 - **Fees of failed transactions** are in no profit or report. [`failed_fees`](#what-failed-transactions-cost) has them.
 - **Token-2022's confidential transfers and interest** are not read.
