@@ -50,7 +50,7 @@ priv fn told(mut g: GrpcStream, messages: [Vec<u8>]) -> str needs { Wires } fail
 priv fn quiet_stream(slots: bool) -> GrpcStream { unconnected(GrpcServer { url: "https://solana.test", token: "SECRET" }, Filters { slots }, GrpcOptions {}) }
 
 test "yellowstone: what comes again after a drop is told once" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         assert told(mut g, [change_message(7, 100), slot_message(100), change_message(8, 101), slot_message(101)])? == "v7 s100 v8 s101"
@@ -62,7 +62,7 @@ test "yellowstone: what comes again after a drop is told once" {
 }
 
 test "yellowstone: another server's number for the same change does not tell it twice" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(false)
         defer g.close()
         assert told(mut g, [change_by(.Some(1), 7, 100), change_by(.Some(2), 8, 100)])? == "v7 v8"
@@ -73,7 +73,7 @@ test "yellowstone: another server's number for the same change does not tell it 
 }
 
 test "yellowstone: a server that starts later than it was asked to leaves a gap" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         assert told(mut g, [slot_message(100), slot_message(101)])? == "s100 s101"
@@ -97,7 +97,7 @@ test "yellowstone: a server that starts later than it was asked to leaves a gap"
 }
 
 test "yellowstone: a server that starts from now leaves a gap, even in the slot it was at" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         assert told(mut g, [change_message(1, 100)])? == "v1"
@@ -113,7 +113,7 @@ test "yellowstone: a server that starts from now leaves a gap, even in the slot 
 }
 
 test "yellowstone: a server that starts from further back than it was asked to tells nothing again" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         for n in 500u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
@@ -125,7 +125,7 @@ test "yellowstone: a server that starts from further back than it was asked to t
 }
 
 test "yellowstone: a slot that cannot be is refused, and does not make everything after it old" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         assert told(mut g, [slot_message(1_000)])? == "s1000"
@@ -135,7 +135,7 @@ test "yellowstone: a slot that cannot be is refused, and does not make everythin
 }
 
 test "yellowstone: a first slot that is wrong does not stop everything after it" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         for wrong in [std.u64.MAX, 9_000_000_000_000_000_000, 5] {
             let g = quiet_stream(true)
             defer g.close()
@@ -163,7 +163,7 @@ test "yellowstone: a first slot that is wrong does not stop everything after it"
 }
 
 test "yellowstone: one wrong slot, near or far, does not silence the stream after a drop" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         for wrong in [1_020u64, 1_040, 1_900, 9_000_000] {
             let g = quiet_stream(true)
             defer g.close()
@@ -189,7 +189,7 @@ test "yellowstone: one wrong slot, near or far, does not silence the stream afte
 }
 
 test "yellowstone: a first slot that is a little wrong, or the only one before a drop, does not silence the stream" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         for wrong in [1_020u64, 1_900, 5_000_000] {
             let g = quiet_stream(true)
             defer g.close()
@@ -210,7 +210,7 @@ test "yellowstone: a first slot that is a little wrong, or the only one before a
 }
 
 test "yellowstone: a wrong answer about the oldest slot does not silence the stream" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         for oldest in [1_500u64, 5_000_000, std.u64.MAX] {
             let g = quiet_stream(true)
             defer g.close()
@@ -224,7 +224,7 @@ test "yellowstone: a wrong answer about the oldest slot does not silence the str
 }
 
 test "yellowstone: an oldest slot that cannot be is no answer, and one after a long break is" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
@@ -241,7 +241,7 @@ test "yellowstone: an oldest slot that cannot be is no answer, and one after a l
 }
 
 test "yellowstone: a stream that stays below where it should start is believed in the end" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
@@ -258,7 +258,7 @@ test "yellowstone: a stream that stays below where it should start is believed i
 }
 
 test "yellowstone: a wrong slot does not keep memory from being let go" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         let _ = told(mut g, [slot_message(1_000), slot_message(1_001), slot_message(9_000_000)])?
@@ -268,7 +268,7 @@ test "yellowstone: a wrong slot does not keep memory from being let go" {
 }
 
 test "yellowstone: a long break is no wrong slot" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(true)
         defer g.close()
         for n in 990u64..1_001 { let _ = told(mut g, [slot_message(n)])? }
@@ -282,7 +282,7 @@ test "yellowstone: a long break is no wrong slot" {
 }
 
 test "yellowstone: old things are forgotten, so memory does not grow" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(false)
         defer g.close()
         for n in 1u64..3_000 { let _ = told(mut g, [change_message(n, 1_000 + n), slot_message(1_000 + n)])? }
@@ -291,7 +291,7 @@ test "yellowstone: old things are forgotten, so memory does not grow" {
 }
 
 test "yellowstone: waits grow, and a server that refuses a slot is asked for less" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         provide { std.sys.Clock.Test } {
             let g = quiet_stream(false)
             defer g.close()
@@ -318,7 +318,7 @@ priv fn refused(mut g: GrpcStream, code: grpc.Code, message: str) -> str {
 }
 
 test "yellowstone: short faults of a server do not end the replay, and a slot that is gone is asked for a little later" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(false)
         defer g.close()
         // nothing to go on from yet
@@ -342,7 +342,7 @@ test "yellowstone: short faults of a server do not end the replay, and a slot th
 }
 
 test "yellowstone: the last try before giving up asks for the least" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = unconnected(GrpcServer { url: "https://solana.test" }, Filters {}, GrpcOptions { most_tries: 3 })
         defer g.close()
         let _ = told(mut g, [slot_message(1_000)])?
@@ -351,7 +351,7 @@ test "yellowstone: the last try before giving up asks for the least" {
 }
 
 test "yellowstone: a server's oldest slot is not asked for itself, and never one from before the last drop" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(false)
         defer g.close()
         let _ = told(mut g, [slot_message(500), slot_message(999), slot_message(1_000)])?
@@ -364,7 +364,7 @@ test "yellowstone: a server's oldest slot is not asked for itself, and never one
 }
 
 test "yellowstone: only a new slot counts as a sign of life" {
-    provide { std.sys.Host, tls.Unaudited } {
+    provide { std.sys.Host, tls.Disabled } {
         let g = quiet_stream(false)
         defer g.close()
         let ping = proto.Writer.new()
@@ -402,7 +402,7 @@ test "yellowstone: a server's answer about its oldest slot is read, and a damage
 }
 
 test "yellowstone: an address that cannot be used says why, and never tells the token" {
-    provide { std.sys.Host, http.DnsLookup, tls.Unaudited } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled } {
         for url in ["solana.test:443", "http://solana.test", "ftp://solana.test"] {
             let s = GrpcServer { url: url.clone(), token: "SECRET" }
             let found = try GrpcStream.open(s, Filters {}, GrpcOptions {})

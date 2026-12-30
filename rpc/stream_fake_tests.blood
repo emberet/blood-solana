@@ -301,7 +301,7 @@ priv layer FakeNet: std.sys.Net needs { Fake } {
 /// Everything `Stream` needs, with the same address lookup as `solana.rpc.Host`.
 priv bundle FakeHost = {
     FakeMemory, FakeClock, FakePoll, FakeNet,
-    std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, http.DnsLookup, PreferIpv4, tls.Unaudited
+    std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, http.DnsLookup, PreferIpv4, tls.Disabled
 }
 
 priv fn open_fake(options: StreamOptions) -> Stream needs { Sockets, std.sys.TlsRoots, http.HostLookup, std.sys.DnsTable } fails { StreamError } {
