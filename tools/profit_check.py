@@ -12,9 +12,10 @@ cost of something sold, held or gone, all that was got is somewhere, and so is e
 The money that moved beside trades has a check of its own: for SOL, USDC and USDT, what trades gave and
 took, what came and left beside them, and the network's fees must be what the wallet has now.
 With `--chain` that is asked from Solana's public server, or the one in SOLANA_RPC_URL, a request a second. A
-wallet's SOL there is its own and all that its token accounts hold, their deposits included. A history
-does not have the fees of failed transactions, so `--chain` asks for those too, one by one. It can only
-compare a wallet that did nothing since its history was saved, and says so if that is not the case.
+wallet's SOL there is its own and all that its token accounts hold, their deposits included. `--chain`
+also asks for the fees of failed transactions, one by one, because a history has them only after
+`WalletHistory.read_failed_fees`. If it does, each must be the same. It can only compare a wallet that did
+nothing since its history was saved, and says so if that is not the case.
 """
 import collections, hashlib, itertools, json, os, random, subprocess, sys, tempfile, time as clock, urllib.error, urllib.request
 
@@ -257,12 +258,14 @@ def on_chain(path, money):
         if i["mint"] in (USDC, USDT): now[i["mint"]] += units
     new = [x["signature"] for k in [wallet] + [a["pubkey"] for a in accounts] for x in ask("getSignaturesForAddress", [k, {"limit": 25, "commitment": "finalized"}]) if x["signature"] not in known]
     if new: print(f"{path}: the wallet did something since, such as {new[0]}. Run examples.history again first"); return 1
-    failed = 0
+    failed = bad = 0; saved = {l[1]: int(l[6]) for l in lines if l[0] == "transaction" and l[5] == "failed" and len(l) > 6}
     for s, kind in known.items():
         if kind == "failed":
             t = ask("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 1, "commitment": "finalized"}])
-            if t["transaction"]["message"]["accountKeys"][0] == wallet: failed += t["meta"]["fee"]
-    print(f"{path}: {len(known)} transactions. SOL now: {own} of its own, {wrapped} wrapped, {deposits} as deposits in {len(accounts)} token accounts"); bad = 0
+            fee = t["meta"]["fee"] if t["transaction"]["message"]["accountKeys"][0] == wallet else 0; failed += fee
+            if saved.get(s, fee) != fee: bad += 1; print(f"  {s}: the file says that it cost {saved[s]}, and it was {fee}")
+    print(f"{path}: {len(saved)} of {sum(k == 'failed' for k in known.values())} failed transactions have their fee in the file, {sum(saved.values())} lamports. All of them cost {failed}")
+    print(f"{path}: {len(known)} transactions. SOL now: {own} of its own, {wrapped} wrapped, {deposits} as deposits in {len(accounts)} token accounts")
     for m, name in ((SOL, "SOL"), (USDC, "USDC"), (USDT, "USDT")):
         paid, got, came, left, came_too, left_too, fees, change = money.get(m, (0,) * 8); short = failed if m == SOL else 0; fits = change - short == now[m]; bad += not fits
         print(f"  {name}: trades {got} - {paid}, beside them {came} - {left} ({came_too} - {left_too} with a trade), network fees {fees} and {short} for failed ones = {change - short}. It has {now[m]}: {'the same' if fits else f'OFF BY {now[m] - change + short}'}")
