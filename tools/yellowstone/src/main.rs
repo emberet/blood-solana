@@ -6,6 +6,7 @@ use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use yellowstone_grpc_proto::{geyser::{geyser_server::{Geyser, GeyserServer}, subscribe_update::UpdateOneof, *}, solana::storage::confirmed_block as cb};
 
+/// The slot at which the first caller comes. The server was there before, so its oldest slot is from before.
 const FIRST: u64 = 1_000;
 fn hex_of(v: &Value) -> Vec<u8> { hex::decode(v.as_str().unwrap()).unwrap() }
 fn list(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().unwrap().iter() }
@@ -71,6 +72,8 @@ fn unbase58(text: &str) -> Vec<u8> {
     out
 }
 
+impl Fake { fn oldest(&self, now: u64) -> u64 { now.saturating_sub(self.window).max(1) } }
+
 type Out = Pin<Box<dyn Stream<Item = Result<SubscribeUpdate, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -88,9 +91,10 @@ impl Geyser for Fake {
             self.failing.fetch_sub(1, SeqCst); println!("refused call {call}");
             return Err(if self.mode == "honest-late" { Status::unavailable("restarting") } else if from_drop % 2 == 1 { Status::internal("something broke") } else { Status::unknown("something broke") });
         }
-        // the way from the caller to here takes a while, and time goes on
-        if self.mode == "honest-late" { tokio::time::sleep(Duration::from_millis(50)).await; }
-        let now = self.now.load(SeqCst); let oldest = now.saturating_sub(self.window).max(FIRST); let turn = self.turns.fetch_add(1, SeqCst);
+        // the way from the caller to here takes a while, and time goes on. Not for the first call, which would
+        // then begin after slots that the check takes for told.
+        if self.mode == "honest-late" && ask.from_slot.is_some() { tokio::time::sleep(Duration::from_millis(50)).await; }
+        let now = self.now.load(SeqCst); let oldest = self.oldest(now); let turn = self.turns.fetch_add(1, SeqCst);
         // a server from before from_slot does not know it, and starts from now
         let from = if self.mode != "old" { ask.from_slot } else { None };
         if let Some(s) = from { if s < oldest { println!("refused {s}, the oldest is {oldest}"); return Ok(Response::new(Box::pin(tokio_stream::iter([Err(Status::out_of_range(format!("broadcast from {s} is not available, last available: {oldest}")))])))); } }
@@ -144,7 +148,7 @@ impl Geyser for Fake {
     }
     async fn subscribe_replay_info(&self, _: Request<SubscribeReplayInfoRequest>) -> Result<Response<SubscribeReplayInfoResponse>, Status> {
         println!("asked for the oldest slot");
-        Ok(Response::new(SubscribeReplayInfoResponse { first_available: Some(self.now.load(SeqCst).saturating_sub(self.window).max(FIRST)) }))
+        Ok(Response::new(SubscribeReplayInfoResponse { first_available: Some(self.oldest(self.now.load(SeqCst))) }))
     }
     type SubscribeDeshredStream = Pin<Box<dyn Stream<Item = Result<SubscribeUpdateDeshred, Status>> + Send>>;
     async fn subscribe_deshred(&self, _: Request<Streaming<SubscribeDeshredRequest>>) -> Result<Response<Self::SubscribeDeshredStream>, Status> { Err(Status::unimplemented("")) }
@@ -163,7 +167,7 @@ impl Geyser for Fake {
 /// `honest` goes silent at its last drop, and the other modes do not. `honest-loud` has nothing else to it.
 /// `honest-shaky` has two short faults after each drop, `honest-late` is away for longer after one
 /// and slow to answer, and `honest-pings` drops nobody but sends only pings. `old` does not know how to
-/// start from a slot.
+/// start from a slot. With port 0 it takes a free one. Either way it prints which.
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect(); let n = |i: usize| a[i].parse::<u64>().unwrap();
@@ -174,5 +178,7 @@ async fn main() {
     let step = n(6);
     // time stands still until the first caller is there
     tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_millis(step)).await; if calls.load(SeqCst) > 0 { let s = now.fetch_add(1, SeqCst); if s % 50 == 0 { println!("slot {s}, {} pings from callers", pings.load(SeqCst)); } } } });
-    tonic::transport::Server::builder().add_service(GeyserServer::new(fake)).serve(format!("127.0.0.1:{}", a[1]).parse().unwrap()).await.unwrap();
+    let incoming = tonic::transport::server::TcpIncoming::bind(format!("127.0.0.1:{}", a[1]).parse().unwrap()).unwrap().with_nodelay(Some(true));
+    println!("port {}", incoming.local_addr().unwrap().port());
+    tonic::transport::Server::builder().add_service(GeyserServer::new(fake)).serve_with_incoming(incoming).await.unwrap();
 }

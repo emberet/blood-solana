@@ -10,6 +10,7 @@ This version only moves to Blood 0.0.28, so the checks were run again to see tha
 - **Trades and transfers:** the 699 trades in the 347 saved mainnet transactions, all 13 venues included, and 1,489 balances that changed. Nothing is wrong.
 - **Profit and the wallet report:** the same as in a second program for 1,000 and 300 made-up histories.
 - **Yellowstone,** a pretend server only: `tools/yellowstone_check.py` finds nothing wrong with the 342 saved transactions that it had for 0.5.1. **With the 5 that 0.6.0 added it does,** and just the same with Blood 0.0.27 and with older code. The first drop comes earlier then, and the stream warns of 2 slots in which nothing was lost. In one case trades from before the stream had started are counted as lost. And in some runs a stream that was cut four times was still silent when its 38 seconds were over, with 49 of 285 trades and no error. That did not happen in 30 runs of that case alone, and its cause is not known.
+  **Found after the release:** all of it was the check's fault. macOS can lose a reset that comes right after data, so the stream still had an open connection with nobody at the other end. It finds that out after 30 seconds without a slot, and the run was over before it was back. The check is mended, and has a connection that dies without a word as a case of its own. All 347 transactions pass, in 20 runs of 20.
 - **TLS:** a balance, a whole block and five live trades from Solana's public server.
 - **Not checked again:** anything with Helius, names, whole wallet histories, and trades in new blocks.
 

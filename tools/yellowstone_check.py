@@ -8,7 +8,8 @@
 The server sends the saved mainnet transactions, a slot at a time, and drops the caller again and again:
 with an error, without a word, by going silent, and by sending pings but no slots. The example must print
 each trade once and in order, exactly as the library reads them from the saved replies. The same with one
-that has two short faults after each drop, and through a connection that is cut at chosen bytes. Then with
+that has two short faults after each drop, through a connection that is cut at chosen bytes, and through one
+that dies there without a word, which only `silent_ms` can find out. Then with
 servers that keep 5, 100 and 150 slots, and with one that is too old to know how to start from a slot:
 there it must tell the gap, and still take what the server has. Last, a wallet that is followed by its
 token accounts. Needs `pip install solders`. Takes about a minute and a half.
@@ -73,14 +74,16 @@ def place(data, cut):
     return origin[{"length": prefix + 2, "start": first, "middle": (first + end) // 2, "last byte": end - 1, "end": end - 1}[where]] + (where == "end")
 
 class Cutter:
-    """Stands between the caller and the server, and cuts one connection after the other at the given places."""
-    def __init__(self, server, cuts):
-        self.server, self.cuts, self.done, self.count = server, cuts, [], 0; self.listener = socket.create_server(("127.0.0.1", 0)); self.port = self.listener.getsockname()[1]
+    """Stands between the caller and the server, and cuts one connection after the other at the given places.
+    With `dead` it stays open there and nothing more comes, as when a computer on the way is gone."""
+    def __init__(self, server, cuts, dead=False):
+        self.server, self.cuts, self.dead, self.done, self.count, self.came, self.went = server, cuts, dead, [], 0, [], []; self.listener = socket.create_server(("127.0.0.1", 0)); self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.serve, daemon=True).start()
     def serve(self):
         while True:
             try: near, _ = self.listener.accept()
             except OSError: return
+            self.came.append(time.monotonic())
             # a call with a wrong token is let through first, so the cuts start at the second one
             cut = self.cuts[self.count - 1] if 1 <= self.count <= len(self.cuts) else None; self.count += 1
             far = socket.create_connection(("127.0.0.1", self.server))
@@ -98,25 +101,30 @@ class Cutter:
                 seen += data; at = place(seen, cut)
                 near.sendall(seen[sent:at]); sent = len(seen)
                 if at is None: continue
-                self.done.append(cut)
-                # every second one ends with a reset and not in the ordinary way
-                if len(self.done) % 2: near.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.done.append(cut); self.went.append(time.monotonic())
+                if self.dead: return
+                # every second one ends with a reset and not in the ordinary way. macOS can lose a reset that
+                # comes right after data, and then the caller's socket stays open with nobody at the other end.
+                if len(self.done) % 2: time.sleep(0.05); near.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 break
         except OSError: pass
         for s in near, far:
             try: s.shutdown(socket.SHUT_RDWR) if s is far or not cut or len(self.done) % 2 == 0 else None
             except OSError: pass
             s.close()
+    def report(self):
+        """The cuts, and how many seconds after each one the caller was back."""
+        return "".join(f"cut {part} {nth}\n" for part, nth in self.done) + "".join(f"away {back - cut:.1f}\n" for cut, back in zip(self.went, self.came[2:]))
 
-def run(client, transactions, seconds, window, drops, honest, slot_ms=20, more=(), cuts=()):
-    with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    log = tempfile.TemporaryFile("w+"); server = subprocess.Popen([SERVER, str(port), transactions, "a-test-token", str(window), str(drops), str(slot_ms), honest], stdout=log)
+def run(client, transactions, seconds, window, drops, honest, slot_ms=20, more=(), cuts=(), dead=False):
+    log = tempfile.TemporaryFile("w+"); server = subprocess.Popen([SERVER, "0", transactions, "a-test-token", str(window), str(drops), str(slot_ms), honest], stdout=log)
     try:
-        for _ in range(100):  # until it listens
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) == 0: break
+        for _ in range(100):  # until it listens, on a port that it found free itself
+            port = re.search(r"^port (\d+)\n", os.pread(log.fileno(), 100, 0).decode())
+            if port or server.poll() is not None: break
             time.sleep(0.1)
-        cutter = Cutter(port, cuts) if cuts else None; port = cutter.port if cutter else port
+        assert port, "the server does not start"; port = int(port[1])
+        cutter = Cutter(port, cuts, dead) if cuts else None; port = cutter.port if cutter else port
         run = lambda token, secs, *more: subprocess.run([client, str(int(secs)), f"http://127.0.0.1:{port}", *more], capture_output=True, text=True, env=os.environ | {"YELLOWSTONE_TOKEN": token})
         wrong = run("wrong", 2); assert wrong.returncode == 1 and "no such token" in wrong.stderr, wrong.stderr
         assert "wrong" not in wrong.stderr and "127.0.0.1" not in wrong.stderr
@@ -124,7 +132,7 @@ def run(client, transactions, seconds, window, drops, honest, slot_ms=20, more=(
         if cutter: cutter.listener.close()
     finally: server.terminate(); server.wait()
     log.seek(0); text = log.read()
-    return p, text + "".join(f"cut {part} {nth}\n" for part, nth in cutter.done) if cutter else text
+    return p, text + cutter.report() if cutter else text
 
 def base58(hex_text):
     n, out = int(hex_text, 16), ""
@@ -174,7 +182,9 @@ if __name__ == "__main__":
     # the server only sends, and what is between the caller and it cuts
     cuts = [[("transaction middle", 20), ("frame", 6), ("settings", 0), ("slot length", 9)], [("slot end", 30), ("headers", 0), ("transaction start", 5), ("transaction last byte", 2)],
             [("transaction end", 11), ("no message", 0), ("slot start", 1), ("slot last byte", 0)], [("ping end", 2), ("transaction length", 0), ("frame", 0), ("transaction middle", 0)]]
-    cut = [(c, start(seconds + 12, 100_000, 0, "honest", cuts=c)) for c in cuts]
+    cut = [(c, False, start(seconds + 12, 100_000, 0, "honest", cuts=c)) for c in cuts]
+    # and one that nobody closes, in the middle of a message: the caller has nothing to go by but the time
+    cut += [(c, True, start(seconds + 32, 100_000, 0, "honest", cuts=c, dead=True)) for c in ([("transaction middle", 20)],)]
     # a short time away, and then a server that is slow to answer while its oldest slot moves on
     faults = [(window, start(35, window, 1, "honest-shaky", slot_ms=50)) for window in (150, 100)]
     late = [(window, start(seconds, window, 1, "honest-late")) for window in (150, 100)]
@@ -191,18 +201,21 @@ if __name__ == "__main__":
     p, log = pings.result(); got = p.stdout.splitlines()
     fine = got == want and "missing" not in p.stderr and "in way 4" in log and p.stderr.count("back after") == 1
     print(f"a server that sends pings but no slots: {len(got)} trades, {'the same ones in the same order' if fine else 'WRONG'}"); bad += not fine
-    for places, one in cut:
-        p, log = one.result(); got = p.stdout.splitlines(); made = re.findall(r"^cut (.*) (\d+)$", log, re.M)
-        fine = got == want and "missing" not in p.stderr and made == [(part, str(nth)) for part, nth in places]
-        print(f"cut at {', '.join(f'{part} {nth}' for part, nth in made)}: {len(got)} trades, {'the same ones in the same order' if fine else 'WRONG'}"); bad += not fine
+    for places, dead, one in cut:
+        p, log = one.result(); got = p.stdout.splitlines(); made = re.findall(r"^cut (.*) (\d+)$", log, re.M); away = [float(s) for s in re.findall(r"^away (\S+)$", log, re.M)]
+        # a cut is seen at once, and a dead connection after `silent_ms`, which is 30 seconds
+        soon = len(away) == len(places) and all(29 < s < 34 if dead else s < 10 for s in away)
+        fine = got == want and "missing" not in p.stderr and made == [(part, str(nth)) for part, nth in places] and soon
+        print(f"{'dead' if dead else 'cut'} at {', '.join(f'{part} {nth}' for part, nth in made)}: back after {', '.join(map(str, away))} s, {len(got)} trades, {'the same ones in the same order' if fine else 'WRONG'}"); bad += not fine
     for name, runs, most in (("two short faults", faults, {150: 0, 100: 25}), ("away for longer than the server keeps", late, {150: 1_000, 100: 1_000})):
         for window, one in runs:
             p, log = one.result(); got = p.stdout.splitlines(); calls = [c for c in re.findall(r"^call \d+ from_slot (\S+) at (\d+)", log, re.M)][1:]; spans = [(int(a), int(b)) for a, b in re.findall(r"from slot (\d+) to slot (\d+)", p.stderr)]
             # what came after the last call, which must have asked for what the server still had
             now = int(calls[-1][1]) if calls else 0; asked = int(re.sub(r"\D", "", calls[-1][0]) or 0) if calls else 0; lost = [w for w in want[:want.index(got[-1]) + 1] if w not in got] if got else want
-            told = all(any(a <= int(w.split("\t")[1]) <= b for a, b in spans) for w in lost); missed = sum(b - a for a, b in spans)
+            untold = [w for w in lost if not any(a <= int(w.split("\t")[1]) <= b for a, b in spans)]; told = not untold; missed = sum(b - a for a, b in spans)
             fine = got and told and len(got) == len(set(got)) and all(c[0] != "None" for c in calls) and (missed == 0 or now - asked > window - 30) and missed <= most[window]
             print(f"{name}, and a server that keeps {window} slots: {len(got)} trades, back at slot {now} from slot {asked or 'none'}, {len(spans)} gaps of {missed} slots, {len(lost)} lost, {'right' if fine else 'WRONG'}"); bad += not fine
+            if untold: print("  lost and in no gap, from slots", sorted({int(w.split("\t")[1]) for w in untold}), "with gaps", spans)
     for name, one in limited:
         p, log = one.result(); got = p.stdout.splitlines(); gaps = [l for l in p.stderr.splitlines() if "missing" in l]
         spans = [(int(l.split("from slot ")[1].split(" ")[0]), int(l.split("to slot ")[1])) for l in gaps]

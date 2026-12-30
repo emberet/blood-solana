@@ -189,6 +189,10 @@ priv fn unconnected(server: GrpcServer, filters: Filters, options: GrpcOptions) 
 /// While the stream is down this waits and tries to connect, which can take `connect_timeout_ms` longer
 /// than the deadline. Call it often: nothing mends between calls, and servers drop a reader that
 /// falls behind.
+///
+/// `.None` says only that nothing came. A connection can die without a word, and that is found out after
+/// `silent_ms` without a new slot. Until then there is no event for it, and what happens meanwhile comes
+/// after `.Reconnected`. A program that ends before that has not been told.
 pub fn GrpcStream.next(mut g: GrpcStream, deadline: u64) -> Option<GrpcEvent> needs { Callers } fails { YellowstoneError } {
     let first = true
     loop {
@@ -215,7 +219,7 @@ pub fn GrpcStream.next(mut g: GrpcStream, deadline: u64) -> Option<GrpcEvent> ne
     }
 }
 
-/// Whether the stream is connected. While it is not, `next` works on that.
+/// Whether the stream is connected, as far as it knows: see `next`. While it is not, `next` works on that.
 pub fn GrpcStream.is_connected(g: GrpcStream) -> bool { !g.is_down() }
 
 pub fn GrpcStream.close(move g: GrpcStream) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
