@@ -1,0 +1,79 @@
+/// Accounts made up from the layout of Metaplex's own source. `rpc/names_tests.blood` has real ones.
+namespace solana
+
+priv fn put_text(mut out: Vec<u8>, text: str, room: u64) {
+    out.push_u32_le(room.to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+    for _ in text.len()..room { out.push(0) }
+}
+
+/// An account as Metaplex writes it: 607 bytes, and older ones have 679.
+priv fn named(mint: Pubkey, name: str, symbol: str, uri: str) -> Vec<u8> {
+    let out: Vec<u8> = [4]
+    out.push_bytes(addr(1).bytes)
+    out.push_bytes(mint.bytes)
+    put_text(mut out, name, 32)
+    put_text(mut out, symbol, 10)
+    put_text(mut out, uri, 200)
+    while out.len() < 607 { out.push(0) }
+    out
+}
+
+test "metadata: a name reads without what fills it up" {
+    let want = TokenName { mint: addr(2), name: "Ansem’s Cat ", symbol: "CAT", uri: "https://example.com/1" }
+    assert TokenName.parse_metaplex(named(addr(2), want.name, want.symbol, want.uri), addr(2)) == .Some(want)
+    let empty = TokenName.parse_metaplex(named(addr(2), "", "", ""), addr(2))
+    assert empty is .Some(n) && n.name == "" && n.symbol == "" && n.uri == ""
+}
+
+test "metadata: another token, another kind of account and damaged data are refused" {
+    let good = named(addr(2), "Name", "N", "u")
+    assert TokenName.parse_metaplex(good, addr(3)).is_none()
+    for kind in 0..20u64 {
+        let other = good.clone()
+        other[0] = kind.to_u8()
+        assert TokenName.parse_metaplex(other, addr(2)).is_some() == (kind == 4)
+    }
+    // the last byte that is read is the end of the link
+    for n in 0..good.len() { assert TokenName.parse_metaplex(good[..n], addr(2)).is_some() == (n >= 65 + 36 + 14 + 204) }
+    let long = good.clone()
+    for i in 65..69 { long[i] = 255 }
+    assert TokenName.parse_metaplex(long, addr(2)).is_none()
+    let bad_text = good.clone()
+    bad_text[69] = 255
+    assert TokenName.parse_metaplex(bad_text, addr(2)).is_none()
+}
+
+test "metadata: random damage never stops it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let data = named(addr(2), "Name", "N", "u")
+        for _ in 0..1 + rng.below(6) { data[rng.below(data.len())] = rng.below(256).to_u8() }
+        data.truncate(rng.below(700))
+        let _ = TokenName.parse_metaplex(data, addr(2))
+    }
+}
+
+/// Real pairs: USDC, two other mainnet tokens, SOL, and one from a network that runs the same program.
+test "metadata: the address is the one that real accounts have" {
+    for (mint, place) in [
+        ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "5x38Kp4hvdomTCnCrAny4UtMUt5rQBdB6px2K1Ui45Wq")
+        ("jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL", "C39qDAVQiL5scYez3Udj79GQ4vrY1aFXpLKPTaYWZE9q")
+        ("66dcpKcdX8cBeLXTqQiomjS9xsrTkKyTUzX7ADro6rvn", "9QXDinR3EaKJnoqEBvnYVdTen2GVcaxmX3AR2PUbH5qJ")
+        ("So11111111111111111111111111111111111111112", "6dM4TqWyWJsbx7obrdLcviBkTafD5E8av61zfU6jq57X")
+        ("ELNbJ1RtERV2fjtuZjbTscDekWhVzkQ1LjmiPsxp5uND", "D5UouARYzKfeZ16vicW6Gn7Rfgn6Yr5twGj3eXYjuU1p")
+    ] {
+        assert metaplex_address(Pubkey.parse(mint)?) == .Some(Pubkey.parse(place)?)
+    }
+}
+
+test "metadata: a mint's own name counts unless it names another place or another token" {
+    let own = TokenMetadata { update_authority: .None, mint: addr(2), name: "Name", symbol: "N", uri: "u", extra: [] }
+    let m = MintExtensions { transfer_fee: .None, transfer_hook: .None, permanent_delegate: .None, default_frozen: false, non_transferable: false, metadata: .Some(own), metadata_address: .None, unknown: [] }
+    assert TokenName.of_mint(m, addr(2)) is .Some(n) && n.name == "Name"
+    m.metadata_address = .Some(addr(2))
+    assert TokenName.of_mint(m, addr(2)).is_some()
+    assert TokenName.of_mint(m, addr(3)).is_none()
+    m.metadata_address = .Some(addr(3))
+    assert TokenName.of_mint(m, addr(2)).is_none()
+}

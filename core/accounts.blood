@@ -71,6 +71,7 @@ pub fn TokenAccount.parse(data: [u8]) -> Option<TokenAccount> {
     })
 }
 
+/// The size of a token program multisig, which is not a token account.
 const MULTISIG_BYTES: u64 = 355
 
 /// `.None` if the data is not a mint. The same warning about the owner applies.

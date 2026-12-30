@@ -1,0 +1,49 @@
+/// What tokens call themselves.
+namespace solana.rpc
+
+/// The names of these tokens, in the same order. `.None` for one that has no name, or none in the two places
+/// where wallets look: in the mint itself, for Token-2022, and with Metaplex. **Anyone can give a token any
+/// name**, so read the note at `solana.TokenName`.
+///
+/// It takes two requests for each 100 different tokens, and one if all of them hold their own name. A token
+/// that is given twice is asked for once.
+pub fn Endpoint.token_names(e: Endpoint, mints: [solana.Pubkey]) -> Vec<Option<solana.TokenName>> needs { http.Client } fails { Error } {
+    let names: Map<solana.Pubkey, solana.TokenName> = .new()
+    let wanted: Vec<solana.Pubkey> = []
+    let seen: Set<solana.Pubkey> = .new()
+    for m in mints { if seen.insert(m) { wanted.push(m) } }
+    let from: u64 = 0
+    while from < wanted.len() {
+        let part = wanted[from..std.num.min(from + MOST_ACCOUNTS, wanted.len())]
+        let accounts = e.accounts(part)?
+        // the rest can be with Metaplex
+        let left: Vec<solana.Pubkey> = []
+        let places: Vec<solana.Pubkey> = []
+        for i in 0..part.len() {
+            let .Some(a) = accounts.get(i) ?? .None else { continue }
+            if a.owner != solana.ids.TOKEN && a.owner != solana.ids.TOKEN_2022 { continue }
+            let .Some(more) = solana.Mint.extensions(a.data) else { continue }
+            if solana.TokenName.of_mint(more, part[i]) is .Some(own) {
+                names.insert(part[i], own)
+                continue
+            }
+            let .Some(place) = solana.metaplex_address(part[i]) else { continue }
+            // a mint that names another account than this has its name where nobody can say how to read it
+            if more.metadata_address is .Some(other) && other != place { continue }
+            left.push(part[i])
+            places.push(place)
+        }
+        if !places.is_empty() {
+            let found = e.accounts(places)?
+            for i in 0..left.len() {
+                let .Some(a) = found.get(i) ?? .None else { continue }
+                if a.owner != solana.ids.METAPLEX_METADATA { continue }
+                if solana.TokenName.parse_metaplex(a.data, left[i]) is .Some(name) { names.insert(left[i], name) }
+            }
+        }
+        from += part.len()
+    }
+    let out: Vec<Option<solana.TokenName>> = Vec.with_capacity(mints.len())
+    for m in mints { out.push(names.get_cloned(m)) }
+    out
+}

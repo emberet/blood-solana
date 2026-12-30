@@ -1,0 +1,65 @@
+/// The names of tokens, which most keep in an account of the Metaplex Token Metadata program.
+///
+/// The layout is from `programs/token-metadata/program/src/state/metadata.rs` in
+/// github.com/metaplex-foundation/mpl-token-metadata at commit 99fe7d1, and the address from its
+/// `find_metadata_account`.
+namespace solana
+
+/// What a token calls itself. **Anyone can give a token any name**, also that of a famous one, so it proves
+/// nothing: tell tokens apart by `mint`.
+///
+/// These are a stranger's words as they are on the chain, except for the zeros that fill them up. They can be
+/// empty, have spaces at the end, or have characters that a terminal or a web page takes for commands.
+@derive(Eq)
+pub struct TokenName {
+    pub mint: Pubkey
+    pub name: str
+    pub symbol: str
+    /// A link to more about it, such as its picture. It leads wherever the token's creator likes.
+    pub uri: str
+}
+
+/// The number of an account that describes a token. The program has other kinds of account.
+priv const METADATA_V1: u8 = 4
+
+/// Where Metaplex keeps the name of this token, if it has one there. `.None` never happens in practice.
+pub fn metaplex_address(mint: Pubkey) -> Option<Pubkey> {
+    let program = ids.METAPLEX_METADATA
+    match try find_program_address([std.bytes.of_str("metadata"), program.bytes.to_vec(), mint.bytes.to_vec()], program) {
+        .Ok(found) => .Some(found.address)
+        .Err(_) => .None
+    }
+}
+
+/// Reads an account of the Metaplex program. `.None` if it does not describe `mint`. Check the owner of the
+/// account first: only `ids.METAPLEX_METADATA` keeps strangers from writing one for a token of others.
+pub fn TokenName.parse_metaplex(data: [u8], mint: Pubkey) -> Option<TokenName> {
+    let r = std.bytes.Reader.new(data)
+    if r.u8()? != METADATA_V1 { return .None }
+    // who can change it
+    r.skip(32)?
+    if Pubkey.from_slice(r.take(32)?)? != mint { return .None }
+    let name = padded_text(mut r)?
+    let symbol = padded_text(mut r)?
+    let uri = padded_text(mut r)?
+    .Some(TokenName { mint, name, symbol, uri })
+}
+
+/// The name that a Token-2022 mint holds itself. `.None` if it holds none, or one that is not its own.
+pub fn TokenName.of_mint(m: MintExtensions, mint: Pubkey) -> Option<TokenName> {
+    let .Some(t) = m.metadata else { return .None }
+    // the mint can say that the name to use is elsewhere
+    if t.mint != mint || (m.metadata_address is .Some(a) && a != mint) { return .None }
+    .Some(TokenName { mint, name: t.name.clone(), symbol: t.symbol.clone(), uri: t.uri.clone() })
+}
+
+/// Text that is filled up with zeros to the most that fits.
+priv fn padded_text(mut r: std.bytes.Reader) -> Option<str> {
+    let bytes = r.take(r.u32_le()?.to_u64())?
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+    match try std.bytes.to_str(bytes[..end]) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}

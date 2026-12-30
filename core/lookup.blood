@@ -5,6 +5,7 @@ namespace solana
 /// The most addresses a table can hold.
 pub const LOOKUP_TABLE_MAX_ADDRESSES: u64 = 256
 
+/// The bytes in front of the addresses in a lookup table account.
 const TABLE_HEADER_BYTES: u64 = 56
 
 @derive(Eq)
