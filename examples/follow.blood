@@ -47,7 +47,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.IoError { path, kind } => "cannot write: ${std.sys.IoError { path, kind }}"
         solana.rpc.HealingError.Stream { error } => "$error"
         solana.rpc.HealingError.GaveUp { tries, last } => "gave up after $tries tries: $last"
-        _ => "the stream could not be opened"
+        e => "the stream could not be opened: $e"
     }
     if problem.is_empty() { return 0 }
     std.sys.Stdio.eprintln(problem)

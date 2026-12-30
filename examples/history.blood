@@ -11,7 +11,7 @@
 ///
 /// With `--quick` it gets many transactions at a time, which not every server can do.
 ///
-/// It uses Solana's public server, which answers a few requests a second, and each transaction takes
+/// It uses Solana's public server, which answers about one request a second, and each transaction takes
 /// one. To use a provider, put its address in SOLANA_RPC_URL. It is not printed or saved, because it
 /// can hold a key.
 namespace examples.history

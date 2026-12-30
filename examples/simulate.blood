@@ -19,6 +19,12 @@ priv fn report(server: solana.rpc.Endpoint, from: solana.Pubkey, to: solana.Pubk
     "It would work, with ${result.simulation.units_used} compute units.\nFor v1, with a tenth to spare: compute limit ${limits.compute_units}, data limit ${limits.loaded_accounts_bytes} bytes, priority fee $total in all\nPriority fees lately, in millionths of a lamport for each unit: ${fees.low} low, ${fees.middle} middle, ${fees.high} high, in ${fees.blocks} blocks\n"
 }
 
+/// Says what went wrong, for a program that ends there.
+priv fn problem(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() != 3 {
@@ -33,10 +39,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return 2
     }
     let text = try { provide { solana.rpc.Host } { report(solana.rpc.Endpoint.new(std.sys.Env.var("SOLANA_RPC_URL") ?? solana.rpc.MAINNET), from, to, lamports)? } } catch {
-        solana.rpc.Error.Http { error } => "${solana.rpc.Error.Http { error }}"
-        solana.rpc.Error.Refused { message, .. } => message
-        solana.rpc.Error.BadReply { detail } => detail
-        _ => "the transfer does not fit a transaction"
+        solana.rpc.Error.Http { error } => return problem("${solana.rpc.Error.Http { error }}")
+        solana.rpc.Error.Refused { code, message } => return problem("${solana.rpc.Error.Refused { code, message }}")
+        solana.rpc.Error.BadReply { detail } => return problem("${solana.rpc.Error.BadReply { detail }}")
+        e => return problem("the transfer does not fit a transaction: $e")
     }
     std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
     0
