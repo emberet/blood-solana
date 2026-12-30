@@ -170,3 +170,41 @@ test "readme: the first program is examples.first, and every install line names 
         assert readme.contains("blood-solana@v$number ")
     }
 }
+
+/// What stands between `start` and the next `stop`, or nothing.
+priv fn between(text: str, start: str, stop: str) -> str {
+    let at = text.find(start) ?? return ""
+    let rest: view str = text[at + start.len()..]
+    rest[..rest.find(stop) ?? 0]
+}
+
+test "readme: every other block of code is one that something here builds" {
+    provide { std.sys.Host } {
+        let here = if std.sys.Fs.exists("README.md")? { "" } else { "../" }
+        let readme = std.sys.Fs.read_text("${here}README.md")?
+        // 15 functions above, two that other packages test, the first program, and two for `package.blood`
+        let blocks: u64 = 0
+        for part in std.text.split_views(readme, "```blood\n") { blocks += 1 }
+        assert blocks - 1 == 20
+        let transfer = between(readme, "```blood\nfn send_sol", "```")
+        assert !transfer.is_empty() && std.sys.Fs.read_text("${here}core/readme_tests.blood")?.contains(transfer)
+        // the lines for a project are those of the starter, which tools/starter_check.sh builds
+        let starter = std.sys.Fs.read_text("${here}starter/package.blood")?
+        let lines: u64 = 0
+        for line in between(readme, "```blood\ndeps: [", "```").lines() {
+            let text = std.text.trim(line)
+            if !text.starts_with("Dep ") && !text.starts_with("Grant ") { continue }
+            assert starter.contains(text)
+            lines += 1
+        }
+        assert lines == 6
+        // every program that it says to run is there
+        let programs: u64 = 0
+        for part in std.text.split_views(readme, "blood run examples.") {
+            let end = part.find(".main") ?? continue
+            assert std.sys.Fs.exists("${here}examples/${part[..end]}.blood")?
+            programs += 1
+        }
+        assert programs >= 5
+    }
+}
