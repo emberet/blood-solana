@@ -2,7 +2,7 @@
 
 ## Not released yet
 
-- **The coin check**, a page in [`coin/`](coin/): paste a coin and see who can print more, freeze, take, tax or pause it, and who made it on pump.fun. Paste a wallet and see its SOL and its coins. The library itself has no changes.
+- **The coin check**, a page in [`coin/`](coin/): paste a coin and see who can print more, freeze, take, tax or pause it, and who made it on pump.fun. Paste a wallet and see its SOL, where that came from, and its coins. A coin's largest holders, what connects them and live changes are there too. The library itself has no changes.
 
 ## 0.6.1
 
