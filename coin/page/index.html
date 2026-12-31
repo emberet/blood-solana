@@ -5,7 +5,7 @@
 <title>Coin check</title>
 <meta name="claude:search" content="A page that checks a Solana coin or wallet. Paste a coin to see who can print more, freeze, take, tax or pause it, and who made it on pump.fun, or a wallet to see the coins it holds. Black and blood red, with a row of blood vials that fill for each yes. Also known as a token checker or contract check.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Paste a Solana coin and see who can print more, freeze, take, tax or pause it, or a wallet and see its coins. Facts from the chain, and no score.">
+<meta name="description" content="Paste a Solana coin and see who can print more, freeze, take, tax or pause it, or a wallet and see its coins and where its SOL came from. Facts from the chain, and no score.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'%3E%3Cpath fill='%23ff0f1b' d='M3 0h2v2h1v2h1v3H6v1H2V7H1V4h1V2h1z'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
@@ -14,7 +14,7 @@
 <main>
   <p class="brand"><a href="https://bloodsolana.com">blood-solana</a></p>
   <h1>Who controls this coin?</h1>
-  <p class="lead">Paste a Solana coin to see who can print more, freeze it, take it, tax it or pause it. Paste a wallet to see the coins it holds.</p>
+  <p class="lead">Paste a Solana coin to see who can print more, freeze it, take it, tax it or pause it. You also see who holds the most, what connects them, and live changes. Paste a wallet to see its coins and where its SOL came from.</p>
   <p class="preview" id="preview" hidden>Preview with saved answers. Only the three coins below work here.</p>
   <form id="form">
     <label for="paste">Coin or wallet address, or a link</label>
@@ -36,6 +36,25 @@
     <ul class="facts" id="facts"></ul>
     <div id="notes" hidden><h3>Also in its rules</h3><ul id="notelist"></ul></div>
     <p id="when"></p>
+
+    <section class="part" id="live" aria-labelledby="live-h">
+      <h2 id="live-h">Watch it live</h2>
+      <p>See each wallet and pool whose amount of this coin changes. The server sends the changes together, about once every minute or two.</p>
+      <p class="ctl"><button type="button" class="btn full" id="watch">Watch</button> <span id="lstate" role="status"></span></p>
+      <ol class="feed" id="feed" aria-label="Changes, the newest batch first"></ol>
+    </section>
+
+    <section class="part" id="holding" aria-labelledby="hold-h">
+      <h2 id="hold-h">Who holds the most</h2>
+      <p id="hsay" role="status"></p>
+      <div id="hbody" hidden>
+        <p id="hsum"></p>
+        <h3>What connects them</h3>
+        <ul class="ties" id="ties"></ul>
+        <p class="hint">Getting SOL from the same place is a link on the chain. It doesn’t show who anyone is, or that they did something wrong: exchanges and apps send first SOL to thousands of strangers. No link here doesn’t mean there is none. The server’s record of where SOL came from begins about 29 December 2026 and has gaps.</p>
+        <ol class="holders" id="holders"></ol>
+      </div>
+    </section>
   </section>
 
   <section id="wallet" tabindex="-1" aria-labelledby="wname" hidden>
@@ -46,6 +65,14 @@
       <div><dt>Coins</dt><dd id="wcount"></dd></div>
     </dl>
     <p class="hint">Anyone can send coins to a wallet and give them any name. Never follow a link in a coin’s name. Prices, staked SOL and coins lent out or put in a pool are not shown.</p>
+    <section class="part" id="from" aria-labelledby="from-h">
+      <h2 id="from-h">Where its SOL came from</h2>
+      <p id="fsay" role="status"></p>
+      <ol class="trail" id="trail"></ol>
+      <p id="sent" hidden></p>
+      <p class="hint">Each step is the earliest SOL that the server has on record as arriving there. Its record begins about 29 December 2026 and has gaps, so an earlier one can be missing. A sender can be an exchange or an app, and the chain doesn’t say who it is.</p>
+    </section>
+    <h2 class="gap">What it holds</h2>
     <p id="leftout" hidden></p>
     <ul class="coins" id="coins"></ul>
     <p id="wwhen"></p>
@@ -53,7 +80,7 @@
 
   <section class="about">
     <h2>What this can’t tell you</h2>
-    <p><strong>A coin can answer no to everything here and still go to zero.</strong> This page doesn’t look at price, who holds the coin, whether a pool can be emptied, or who is behind an address. It gives no score and no advice.</p>
+    <p><strong>A coin can answer no to everything here and still go to zero.</strong> This page doesn’t look at price, whether a pool can be emptied, or who is behind an address. It gives no score and no advice.</p>
     <p>A yes isn’t always bad: USDC can print and freeze, because its company needs to.</p>
     <p>The answer comes from one server, <span id="host"></span>, which isn’t ours. It sees your internet address and the coin or wallet you check. This page keeps nothing, and never asks you to connect a wallet.</p>
     <p>Read by <a href="https://github.com/emberet/blood-solana">blood-solana</a>, which is experimental and unaudited. Not made or endorsed by the Solana Foundation, pump.fun or the makers of any coin.</p>

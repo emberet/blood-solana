@@ -28,11 +28,13 @@ say(p.url().endsWith('#2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo'), 'the addr
 if (shots) await p.screenshot({ path: `${shots}/pyusd.png`, fullPage: true })
 await look(p, 'https://pump.fun/coin/HaqXzCfeyUma4QZdXdGoWNGvW73jY7R47nvotJ3Epump')
 say(await ANSWERS(p) === 'No No No No No No No' && (await p.textContent('#maker')).includes('3DkBsUje'), 'blood-solana from a pump.fun link, live')
+await p.waitForSelector('#hbody:not([hidden])', { timeout: 20000 }); say((await p.$$('#holders > li')).length > 10 && (await p.textContent('#holders > li')).includes('PumpSwap'), 'its holders, live: ' + await p.textContent('#hsum'))
+await p.click('#watch'); await p.waitForFunction(() => document.getElementById('lstate').textContent.match(/^(Live|Connected)/), null, { timeout: 20000 }); await p.click('#watch'); say(await p.textContent('#lstate') === 'Stopped.', 'watching starts and stops')
 await look(p, 'hello'); say(await p.isHidden('#result') && (await p.textContent('#say')).includes('no Solana address'), 'a word is refused, and the last coin is gone')
 await look(p, 'BJE5MMbqXjVwjAF7oxwPYXnTXDyspzZyt4vwenNw5ruG'); say(await p.isHidden('#result'), 'not a coin: ' + await p.textContent('#say'))
 // wallets: one that has not traded for long, and a coin's page from it and back
 const W = 'EXyRocWQQMWXrHFgeaH9pwAsUZQDvPz4m8qJFbmmJYiu'
-await look(p, W); const n = await p.$$eval('#coins > li', l => l.length)
+await look(p, W); await p.waitForFunction(() => !document.getElementById('fsay').textContent.startsWith('Looking'), null, { timeout: 20000 }); say(true, 'where its SOL came from: ' + (await p.textContent('#fsay') || await p.textContent('#trail'))); const n = await p.$$eval('#coins > li', l => l.length)
 say(await p.isVisible('#wallet') && await p.isHidden('#result') && n > 0 && (await p.textContent('#sol')).endsWith(' SOL'), `a wallet, live: ${await p.textContent('#sol')}, ${await p.textContent('#wcount')}`)
 if (shots) await p.screenshot({ path: `${shots}/wallet.png`, fullPage: true })
 await p.click('#coins button'); await p.waitForSelector('#result:not([hidden])', { timeout: 20000 })

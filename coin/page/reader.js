@@ -47,3 +47,32 @@ export async function settle(post, body, needed) {
   }
   return changed ? bytes(JSON.stringify(many ? [...answers.values()] : [...answers.values()][0])) : first
 }
+
+// questions with more parts: each is its length, a new line and the part
+const framed = (kind, address, ...parts) => join(bytes(`${kind}${address}\n`), ...parts.flatMap(p => { const b = typeof p === 'string' ? bytes(p) : p; return [bytes(`${b.length}\n`), b] }))
+export const askLargest = (read, coin) => read(framed('T', coin))
+export const askAccounts = (read, coin, found) => read(framed('U', coin, found))
+export const askOwners = (read, coin, found, accounts) => read(framed('V', coin, found, accounts))
+export const holders = (read, coin, found, accounts, owners, sources) => read(framed('G', coin, found, accounts, owners, sources))
+export const askTrail = (read, address) => read(framed('F', address))
+export const trail = (read, address, reply) => read(framed('R', address, reply))
+export const askLive = (read, coin, program) => read(framed('N', coin, program))
+export const change = (read, coin, decimals, before, message) => read(framed('M', coin, String(decimals), before, message))
+
+/** What the largest accounts hold now, to compare changes with. */
+export async function findBefore(read, coin, post) {
+  const found = await post(askLargest(read, coin).body), q = askAccounts(read, coin, found)
+  return q.problem ? { slot: '', held: [] } : read(framed('B', coin, found, await settle(post, q.body, coin)))
+}
+
+/** Everything about a coin's largest holders, in four requests at most. `post` sends one and gives the reply's bytes. */
+export async function findHolders(read, coin, post) {
+  const none = new Uint8Array(), need = q => { if (q.problem) throw q.problem; return q.body }
+  const found = await post(need(askLargest(read, coin)))
+  const accounts = await settle(post, need(askAccounts(read, coin, found)), coin)
+  const owners = await settle(post, need(askOwners(read, coin, found, accounts)))
+  const h = holders(read, coin, found, accounts, owners, none); need(h)
+  if (!h.next) return h
+  // without this one the ties are still there, and only how many others a source fed is missing
+  try { const more = holders(read, coin, found, accounts, owners, await post(h.next)); return more.problem ? h : more } catch { return h }
+}

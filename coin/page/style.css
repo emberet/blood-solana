@@ -69,3 +69,25 @@ dt { color: var(--soft) } dd { overflow-wrap: anywhere }
   .facts li > b { padding: 8px 14px 10px } .facts li > div { padding-top: 10px }
 }
 @media (prefers-reduced-motion: reduce) { .vials .yes i { animation: none } }
+
+.part { margin-top: 48px } .part > h2, .gap { margin-bottom: 12px } .gap { margin-top: 48px } .part h3 { margin: 22px 0 8px }
+.trail .addr { margin-top: 2px } .part .trail h3 { margin: 0 }
+#result .part .hint { margin: 14px 0 22px }
+.cap { display: inline-grid; place-items: center; min-width: 25px; height: 25px; border-radius: 50%; background: var(--red); color: #000; font: 400 22px/1 var(--pix); padding: 0 1px 2px 2px; flex: none }
+.ctl { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-top: 12px }
+.feed, .holders, .trail, .ties { list-style: none; padding: 0 }
+.feed { margin-top: 12px; max-height: 420px; overflow-y: auto }
+.feed li { display: flex; gap: 12px; justify-content: space-between; padding: 8px 0 8px 12px; border-left: 6px solid #5c0a10; border-bottom: 1px solid #2a0205; animation: arrive .5s steps(6) }
+.feed .more { border-left-color: var(--red) } .feed .less { border-left-color: var(--white) }
+.feed strong { font: 400 25px/1 var(--pix) } .feed span, .feed time { color: var(--soft); font-size: 12px } .feed time { white-space: nowrap; padding-top: 5px }
+.feed .addr { display: inline; font-size: 12px } .feed p { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: center }
+@keyframes arrive { from { background: var(--red) } }
+.holders, .trail { border-top: 2px solid var(--red) }
+.holders li, .trail li { display: flex; gap: 14px; align-items: flex-start; padding: 12px 0; border-bottom: 1px solid #5c0a10 }
+.holders div, .trail div { flex: 1; overflow-wrap: anywhere } .holders .tags { margin-top: 4px }
+.big strong { font: 400 27px/1 var(--pix) }
+.bar { display: block; height: 8px; margin: 6px 0 4px; background: linear-gradient(var(--red), var(--red)) 0 / max(2px, var(--w)) 100% no-repeat, #2a0205 }
+.ties li { border: 2px solid var(--red); padding: 12px 14px; margin-bottom: 8px } .ties .none { border-color: #5c0a10; color: var(--soft) }
+.ties p { line-height: 2 } #result .ties .hint { margin: 4px 0 0; line-height: 1.65 }
+.trail .hint { margin: 6px 0 0 } #fsay:empty, #hsay:empty { display: none } #fsay { margin-bottom: 14px } #sent { margin-top: 14px }
+@media (prefers-reduced-motion: reduce) { .feed li { animation: none } }
