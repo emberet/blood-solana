@@ -459,7 +459,7 @@ Calls need `http.Client`, which is also what `solana.rpc.Asks` stands for. Provi
 
 ### Coin check
 
-[`coin/`](coin/) is a page where anyone can paste a coin and see who can print more, freeze, take, tax or pause it, and who made it if it came from pump.fun, or a wallet and see the coins it holds. It also shows the largest holders and what connects them, live changes, and where a wallet's SOL came from. It is live at [coin.bloodsolana.com](https://coin.bloodsolana.com). The core reads the reply in the visitor's browser, so the page needs no server of its own. [Its README](coin/README.md) has its limits.
+[`coin/`](coin/) is a page where anyone can paste a coin and see who can print more, freeze, take, tax or pause it, and who made it if it came from pump.fun, or a wallet and see the coins it holds. It also shows the largest holders and what connects them, live changes, and where a wallet's SOL came from. The same program is on the home page of [bloodsolana.com](https://bloodsolana.com), which has a design of its own. The core reads the reply in the visitor's browser, so the page needs no server of its own. [Its README](coin/README.md) has its limits.
 
 ### Make a wallet report
 

@@ -17,7 +17,7 @@ node coin/compare_wallets.mjs WALLET...    # wallets against Solana's own server
 node coin/compare_holders.mjs COIN...      # largest holders against Solana's own server
 ```
 
-Then serve `page/` from any static host. `page/_headers` has the security headers in Cloudflare's format.
+Then serve `page/` from any static host. [bloodsolana.com](https://bloodsolana.com) uses the same `coin.wasm` with a design of its own, and `page/` is a plain page to start from. `page/_headers` has the security headers in Cloudflare's format.
 
 **The server** is in `page/settings.js`, and once more in `page/_headers`. It is Blood Client's node, which needs no key. Another one has to answer browsers from any site, which Solana's own public server does not.
 
