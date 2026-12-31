@@ -28,6 +28,11 @@ pub struct Check {
     pub problem: str
     /// Another address that was probably meant, if there is one.
     pub instead: Option<str>
+    /// `yes` if this is a wallet, `maybe` if the server has nothing here, which can be a wallet without SOL, or empty.
+    /// Then the page asks what it holds: see `ask_wallet`.
+    pub wallet: str
+    /// The wallet's SOL.
+    pub sol: str
     pub coin: str
     /// A stranger's words. The page must not take them for markup.
     pub name: str
@@ -45,12 +50,12 @@ pub struct Check {
 }
 
 priv fn nothing(coin: str, why: str, instead: Option<str>) -> Check {
-    Check { problem: why.clone(), instead: instead.clone(), coin: coin.clone(), name: "", symbol: "", supply: "", program: "", facts: [], notes: [], maker: Maker { from_pump: "unread", detail: "", who: .None }, slot: "", time: 0 }
+    Check { problem: why.clone(), instead: instead.clone(), wallet: "", sol: "", coin: coin.clone(), name: "", symbol: "", supply: "", program: "", facts: [], notes: [], maker: Maker { from_pump: "unread", detail: "", who: .None }, slot: "", time: 0 }
 }
 
 // ---- the reply ----
 
-priv struct Account { owner: solana.Pubkey, data: Vec<u8> }
+priv struct Account { owner: solana.Pubkey, data: Vec<u8>, lamports: u64 }
 priv struct Reply { slot: u64, accounts: Vec<Option<Account>> }
 /// Why a reply cannot be used, in words for the page.
 priv struct Useless { why: str }
@@ -59,25 +64,34 @@ priv fn read_reply(body: [u8]) -> Reply fails { Useless, std.json.Bad } {
     let top = std.json.Cursor.new(body)
     if top.opt_field("error")? is .Some(e) {
         let code = e.field("code")?.as_i64()?
-        if code == -32016 { fail Useless { why: "The server does not have this account, or only an old copy of it. Try again in a minute." } }
+        if code == -32016 { fail Useless { why: "The server is still working out the newest state of this address, which happens with busy coins. It gives no answer until then, so try again in a few minutes." } }
         fail Useless { why: "The server refused the question (code $code). Try again in a minute." }
     }
     let result = std.json.Cursor.new(body).field("result")?
     let slot = result.field("context")?.field("slot")?.as_u64()?
+    let accounts = account_list(std.json.Cursor.new(body).field("result")?.field("value")?)?
+    if accounts.len() != ACCOUNTS { fail Useless { why: UNREADABLE.clone() } }
+    Reply { slot, accounts }
+}
+
+priv fn account_list(from: std.json.Cursor) -> Vec<Option<Account>> fails { Useless, std.json.Bad } {
     let accounts: Vec<Option<Account>> = []
-    let list = std.json.Cursor.new(body).field("result")?.field("value")?
+    let list = from
     while list.next_elem()? is .Some(c) {
         if c.kind()? is .Null {
             accounts.push(.None)
             continue
         }
-        let .Some(owner) = key(c.field("owner")?.as_str()?) else { fail Useless { why: UNREADABLE.clone() } }
-        let text = c.field("data")?.index(0)?.as_str()?
-        let data = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Useless { why: UNREADABLE.clone() } }
-        accounts.push(.Some(Account { owner, data }))
+        accounts.push(.Some(one_account(c)?))
     }
-    if accounts.len() != ACCOUNTS { fail Useless { why: UNREADABLE.clone() } }
-    Reply { slot, accounts }
+    accounts
+}
+
+priv fn one_account(c: std.json.Cursor) -> Account fails { Useless, std.json.Bad } {
+    let .Some(owner) = key(c.field("owner")?.as_str()?) else { fail Useless { why: UNREADABLE.clone() } }
+    let text = c.field("data")?.index(0)?.as_str()?
+    let data = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Useless { why: UNREADABLE.clone() } }
+    Account { owner, data, lamports: c.field("lamports")?.as_u64()? }
 }
 
 priv const UNREADABLE: str = "The server's answer cannot be read. Try again in a minute."
@@ -236,6 +250,8 @@ priv fn no_record(mint: solana.Pubkey) -> Maker {
 
 priv fn maker_of(mint: solana.Pubkey, a: Option<Account>) -> Maker {
     let .Some(c) = a else { return no_record(mint) }
+    // the page puts the clock here when the server can't give the record now: see `settle` in page/reader.js
+    if "${c.owner}" == SYSVAR_OWNER { return Maker { from_pump: "unread", detail: "The server can't give pump.fun's record for this coin right now. Try again in a few minutes.", who: .None } }
     // anyone can send SOL to the address where the record would be, and then an empty account is there
     if c.owner != solana.ids.PUMP_FUN { return no_record(mint) }
     if c.data.len() < CURVE_CREATOR || !std.slice.eq(c.data[0..8], solana.pump.CURVE_TAG) {
@@ -257,6 +273,18 @@ priv fn maker_of(mint: solana.Pubkey, a: Option<Account>) -> Maker {
 
 // ---- all of it ----
 
+/// What a coin calls itself, and who can change that as `rename` takes it. Its own name comes first, as in wallets.
+priv fn naming(mint: solana.Pubkey, x: solana.MintExtensions, other: Option<Account>) -> (Option<solana.TokenName>, Option<Option<solana.Pubkey>>) {
+    let own = solana.TokenName.of_mint(x, mint)
+    if own.is_some() { return (own, if x.metadata is .Some(t) { .Some(t.update_authority) } else { .None }) }
+    let .Some(n) = other else { return (.None, .None) }
+    if n.owner != solana.ids.METAPLEX_METADATA { return (.None, .None) }
+    let named = solana.TokenName.parse_metaplex(n.data, mint)
+    let editor: Option<Option<solana.Pubkey>> = .None
+    if named.is_some() { editor = metaplex_editor(n.data) }
+    (named, editor)
+}
+
 /// Everything the page shows, from the server's whole reply to what `ask` asked for `coin`.
 pub fn check(coin: str, body: [u8]) -> Check {
     let .Some(mint) = key(coin) else { return nothing(coin, "That is not a coin's address.", .None) }
@@ -266,14 +294,22 @@ pub fn check(coin: str, body: [u8]) -> Check {
     }
     let .Some((epoch, now)) = read_clock(reply.accounts[AT_CLOCK]) else { return nothing(coin, UNREADABLE, .None) }
     let .Some(a) = reply.accounts[AT_MINT] else {
-        let out = nothing(coin, "The server has nothing at this address. Check the address. If the coin is new, try again in a few minutes.", .None)
+        let out = nothing(coin, "The server has no coin or wallet at this address. Check the address. If it is new, try again in a few minutes.", .None)
+        out.wallet = "maybe"
+        out.sol = "0"
         out.slot = "${reply.slot}"
         out.time = now
         return out
     }
-    if a.owner != solana.ids.TOKEN && a.owner != solana.ids.TOKEN_2022 {
-        return nothing(coin, if a.owner == solana.ids.SYSTEM { "That is a wallet, not a coin." } else { "That is not a coin. It belongs to the program ${a.owner}, so it may be a trading pool. Look for the coin's own address." }, .None)
+    if a.owner == solana.ids.SYSTEM {
+        let out = nothing(coin, "", .None)
+        out.wallet = "yes"
+        out.sol = solana.units_text(a.lamports, 9)
+        out.slot = "${reply.slot}"
+        out.time = now
+        return out
     }
+    if a.owner != solana.ids.TOKEN && a.owner != solana.ids.TOKEN_2022 { return nothing(coin, "That is not a coin or a wallet. It belongs to the program ${a.owner}, so it may be a trading pool. Look for the coin's own address.", .None) }
     let .Some(m) = solana.Mint.parse(a.data) else {
         if solana.TokenAccount.parse(a.data) is .Some(t) { return nothing(coin, "That is where one wallet keeps its coins, not the coin itself.", .Some("${t.mint}")) }
         return nothing(coin, "That is not a coin.", .None)
@@ -281,16 +317,7 @@ pub fn check(coin: str, body: [u8]) -> Check {
     if !m.initialized { return nothing(coin, "That coin was never finished, so it has no rules yet.", .None) }
     let (.Some(x), .Some(r)) = (solana.Mint.extensions(a.data), solana.Mint.rules(a.data)) else { return nothing(coin, "This coin has rules that this page cannot read, so it shows none of them.", .None) }
 
-    // the coin's own name comes first, as in wallets
-    let own = solana.TokenName.of_mint(x, mint)
-    let named = own.clone()
-    let editor: Option<Option<solana.Pubkey>> = .None
-    if own.is_some() {
-        if x.metadata is .Some(t) { editor = .Some(t.update_authority) }
-    } else if reply.accounts[AT_NAME] is .Some(n) && n.owner == solana.ids.METAPLEX_METADATA {
-        named = solana.TokenName.parse_metaplex(n.data, mint)
-        if named.is_some() { editor = metaplex_editor(n.data) }
-    }
+    let (named, editor) = naming(mint, x, reply.accounts[AT_NAME])
     let facts = facts_of(m, x, r, epoch)
     let notes = notes_of(x, r, now)
     if mint == solana.ids.WRAPPED_SOL { notes.push("This is SOL in the form of a coin. Anyone can turn SOL into it and back, and its supply is not counted here.") }
@@ -300,7 +327,7 @@ pub fn check(coin: str, body: [u8]) -> Check {
         .None => ("", "")
     }
     Check {
-        problem: "", instead: .None, coin: "$mint", name, symbol
+        problem: "", instead: .None, wallet: "", sol: "", coin: "$mint", name, symbol
         supply: solana.units_text(m.supply, m.decimals)
         program: if a.owner == solana.ids.TOKEN { "Token" } else { "Token-2022" }
         facts: move facts, notes: move notes, maker: maker_of(mint, reply.accounts[AT_CURVE])

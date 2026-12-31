@@ -7,7 +7,7 @@ body { background: #000; color: var(--white); font: 400 14px/1.65 'Martian Mono'
 main { max-width: 860px; margin: 0 auto; padding: 32px clamp(16px, 4vw, 48px) 64px; background: #000; min-height: 100vh }
 a { color: inherit; text-decoration-color: var(--red); text-underline-offset: 4px }
 :focus-visible { outline: 2px solid var(--white); outline-offset: 3px }
-#result:focus { outline: 0 }
+#result:focus, #wallet:focus { outline: 0 }
 .brand { font: 400 26px/1 var(--pix); color: var(--red) }
 .brand a { text-decoration: none; display: inline-block; padding: 9px 0 }
 h1 { font: 400 clamp(54px, 10.5vw, 104px)/.76 var(--pix); text-transform: uppercase; margin: 18px 0 24px; text-wrap: balance }
@@ -37,7 +37,7 @@ input { flex: 1; font: inherit; font-size: 16px; height: 56px; padding: 0 14px; 
 .vials .empty { opacity: .6 }
 @keyframes rise { from { background-size: 100% 0 } }
 
-#result { margin-top: 36px }
+#result, #wallet { margin-top: 36px }
 #symbol { font-size: 28px; color: var(--soft) }
 .hint { color: var(--soft); font-size: 13px; margin: 8px 0 18px }
 dl { border-top: 2px solid var(--red) }
@@ -53,9 +53,15 @@ dt { color: var(--soft) } dd { overflow-wrap: anywhere }
 .facts .yes > b { background: var(--red); color: #000 }
 .facts .unread { border-style: dashed }
 .facts .unread > b { font-size: 25px }
+.coins { list-style: none; padding: 0; border-top: 2px solid var(--red) }
+.coins li { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; padding: 14px 0; border-bottom: 1px solid #5c0a10 }
+.coins div { flex: 1; overflow-wrap: anywhere } .coins small { color: var(--soft) } .coins p { margin-top: 4px }
+.mint { font-size: 12px; color: var(--soft); word-break: break-all }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px } .tags span, .tags b { border: 1px solid var(--red); padding: 1px 7px; font-weight: 400 } .tags b { background: var(--red); color: #000 }
+#wallet .hint { margin-top: 18px } #leftout { margin-bottom: 18px }
 #notes { margin-top: 28px } #notelist { padding-left: 20px; margin-top: 8px; overflow-wrap: anywhere }
-#when { margin-top: 20px; color: var(--soft); font-size: 13px }
-#when.old { background: var(--red); color: #000; padding: 8px 12px }
+#when, #wwhen { margin-top: 20px; color: var(--soft); font-size: 13px }
+#when.old, #wwhen.old { background: var(--red); color: #000; padding: 8px 12px }
 .about { margin-top: 56px } .about p { margin-top: 14px; max-width: 66ch } .about span { overflow-wrap: anywhere }
 @media (max-width: 600px) {
   dl div { grid-template-columns: 1fr }

@@ -1,0 +1,58 @@
+// The wallet is made up, and the coins in it are real: testdata/coin/held.json has its accounts, with the answers out
+// of order as a server may send them, and held_coins.json what node.bloodclient.app sent for the coins on 2026-12-31.
+// `coin/compare_wallets.mjs` compares real wallets with Solana's own server.
+namespace coin
+
+priv const MADE_UP: str = "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"
+
+priv fn reply(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/coin/$name.json"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+}
+
+test "wallet: accounts of one coin are added up, and what others can do is told" {
+    provide { std.sys.Host } {
+        let (held, coins) = (reply("held")?, reply("held_coins")?)
+        let q = ask_coins(MADE_UP, std.bytes.of_str(held))
+        assert q.problem == "" && q.body.contains("[[\"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v\",\"")
+        let w = wallet(MADE_UP, std.bytes.of_str(held), std.bytes.of_str(coins))
+        assert w.problem == "" && w.coins.len() == 3 && w.empty == 1 && w.left_out == 0
+        assert w.coins[0].symbol == "USDC" && w.coins[0].amount == "3.5" && w.coins[0].share == "under 0.0001%" && !w.coins[0].frozen
+        assert w.coins[0].powers == ["print", "freeze"]
+        assert w.coins[1].amount == "9878207.906257" && w.coins[1].share == "0.9999%" && w.coins[1].powers == ["tax"]
+        assert w.coins[2].symbol == "PYUSD" && w.coins[2].frozen && w.coins[2].powers == ["print", "freeze", "take", "tax", "hook"]
+    }
+}
+
+test "wallet: another wallet's accounts, repeats and broken replies are refused" {
+    provide { std.sys.Host } {
+        let (held, coins) = (reply("held")?, reply("held_coins")?)
+        assert !wallet("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", std.bytes.of_str(held), std.bytes.of_str(coins)).problem.is_empty()
+        assert !wallet(MADE_UP, std.bytes.of_str(held), std.bytes.of_str(held)).problem.is_empty()
+        assert !wallet(MADE_UP, std.bytes.of_str(held), []).problem.is_empty()
+        let twice = held.replace("k7FaK87WHGVXzkaoHb7CdVPgkKDQhZ29VLDeBVbDfYn", "gBxS1f6uyyGPuW5MzGBukidSb71jdsCb5fZaoSzULE5")
+        assert twice != held && !ask_coins(MADE_UP, std.bytes.of_str(twice)).problem.is_empty()
+        for n in 0..held.len() { if n % 11 == 0 { assert !ask_coins(MADE_UP, std.bytes.of_str(held)[..n]).problem.is_empty() } }
+    }
+    assert ask_coins(MADE_UP, std.bytes.of_str(r#"[{"id":0,"error":{"code":-32005,"message":"x"}}]"#)).problem.contains("too many coins")
+    assert !ask_wallet("x").problem.is_empty()
+}
+
+test "wallet: SOL is told, and a coin's address is no wallet" {
+    let clock = r#"{"data":["BDYWHQAAAADwwDRrAAAAAGkEAAAAAAAAagQAAAAAAAB/ojVrAAAAAA==","base64"],"lamports":1,"owner":"Sysvar1111111111111111111111111111111111111"}"#
+    let sol = r#"{"data":["","base64"],"lamports":1500000000,"owner":"11111111111111111111111111111111"}"#
+    let c = check(MADE_UP, std.bytes.of_str("{\"result\":{\"context\":{\"slot\":5},\"value\":[$sol,null,null,$clock]}}"))
+    assert c.problem == "" && c.wallet == "yes" && c.sol == "1.5" && c.facts.len() == 0 && c.slot == "5"
+    let none = check(MADE_UP, std.bytes.of_str("{\"result\":{\"context\":{\"slot\":5},\"value\":[null,null,null,$clock]}}"))
+    assert none.wallet == "maybe" && !none.problem.is_empty()
+    provide { std.sys.Host } { assert saved("usdc", DOLLAR)?.wallet == "" }
+}
+
+test "coin: a pump.fun record that the server can't give now is not taken for none" {
+    provide { std.sys.Host } {
+        let text = reply("mine")?
+        let r = read_reply(std.bytes.of_str(text)) catch { _ => fail std.Malformed { at: 0 } }
+        let mint = key(MINE) ?? solana.ids.SYSTEM
+        assert maker_of(mint, r.accounts[AT_CLOCK]).from_pump == "unread" && maker_of(mint, r.accounts[AT_CURVE]).from_pump == "yes"
+    }
+}
