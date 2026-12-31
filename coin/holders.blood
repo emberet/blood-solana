@@ -1,0 +1,439 @@
+/// Who holds most of a coin, and which of them got SOL from the same place.
+///
+/// Where SOL came from is what the server has noted: for each wallet, the earliest SOL that it
+/// has on record, and the same for the sender, up to three steps back. The record is young and has gaps, so the wallet's
+/// real first SOL can be older.
+namespace coin
+
+/// The most accounts that a server names in `getTokenLargestAccounts`: https://solana.com/docs/rpc/http/gettokenlargestaccounts
+priv const MOST_HOLDERS: u64 = 20
+
+/// One step back: `to` got SOL from `from`.
+@derive(std.Json, Eq)
+pub struct Hop {
+    pub from: str
+    pub to: str
+    /// The server rounds it to about seven digits.
+    pub sol: str
+    /// Unix time in seconds.
+    pub time: i64
+    pub slot: str
+    /// Whether `from` got its own first noted SOL only after this, so it had SOL before the server began to look.
+    pub older: bool
+}
+
+@derive(std.Json)
+pub struct Trail {
+    pub problem: str
+    pub hops: Vec<Hop>
+    /// Whether the wallet sent SOL before the first that the server saw arrive, so it had some already.
+    pub older: bool
+    /// Wallets whose first noted SOL came from this one. The server gives 100 at most.
+    pub sent: Vec<Hop>
+}
+
+@derive(std.Json)
+pub struct Holder {
+    pub owner: str
+    pub amount: str
+    pub units: str
+    pub share: str
+    /// `wallet`, `program` if a program and not a person holds it, or `unread`.
+    pub kind: str
+    /// Which program, in words. Empty if this page doesn't know its name.
+    pub program: str
+    pub frozen: bool
+    /// How many accounts of the coin are added up here.
+    pub accounts: u64
+    pub hops: Vec<Hop>
+    /// False if the server gave no answer about its SOL. Then `hops` says nothing.
+    pub traced: bool
+}
+
+/// Something that holders have in common.
+@derive(std.Json)
+pub struct Tie {
+    /// `source` if SOL went from `who` to all of `holders`, directly or through others, and `sent` if `who` is a holder itself.
+    pub kind: str
+    pub who: str
+    /// Places in `Holders.list`.
+    pub holders: Vec<u64>
+    /// How many steps back `who` is, for each of `holders`.
+    pub steps: Vec<u64>
+    /// How many wallets got their first noted SOL from `who`, 100 at most, or -1 if that is not known.
+    pub feeds: i64
+}
+
+@derive(std.Json)
+pub struct Holders {
+    pub problem: str
+    pub list: Vec<Holder>
+    /// What the wallets in `list` hold together. Programs, such as trading pools, are not in it.
+    pub wallets: u64
+    pub together: str
+    pub ties: Vec<Tie>
+    pub decimals: u8
+    pub slot: str
+    /// One more request, about the sources in `ties`. Empty if there is nothing to ask.
+    pub next: str
+}
+
+// ---- the questions ----
+
+pub fn ask_largest(coin: str) -> Ask {
+    if key(coin).is_none() { return Ask { problem: "That is not a coin's address.", coin: "", body: "" } }
+    Ask { problem: "", coin: coin.clone(), body: "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"getTokenLargestAccounts\",\"params\":[\"$coin\",{\"commitment\":\"finalized\"}]}" }
+}
+
+priv fn quoted(keys: [str]) -> str {
+    let out: Vec<str> = []
+    for k in keys { out.push("\"$k\"") }
+    std.text.join(out, ",")
+}
+
+priv fn accounts_question(id: u64, keys: [str], bytes: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"getMultipleAccounts\",\"params\":[[${quoted(keys)}],{\"encoding\":\"base64\",\"commitment\":\"finalized\",\"dataSlice\":{\"offset\":0,\"length\":$bytes}}]}"
+}
+
+/// The accounts that the server names as the largest, the most first. Not more than it may name, and each once.
+priv fn largest(body: [u8]) -> Vec<str> fails { Useless, std.json.Bad } {
+    let top = std.json.Cursor.new(body)
+    if top.opt_field("error")?.is_some() { fail Useless { why: "The server would not say who holds this coin. Try again in a minute." } }
+    let out: Vec<str> = []
+    let list = std.json.Cursor.new(body).field("result")?.field("value")?
+    while list.next_elem()? is .Some(c) {
+        let address = c.field("address")?.as_str()?
+        if key(address).is_none() || out.contains(address) || out.len() == MOST_HOLDERS { fail Useless { why: UNREADABLE.clone() } }
+        out.push(address)
+    }
+    out
+}
+
+/// Asks what the largest accounts are, with the coin itself for its supply.
+pub fn ask_accounts(coin: str, found: [u8]) -> Ask {
+    let keys = largest(found) catch {
+        Useless { why } => return Ask { problem: why, coin: "", body: "" }
+        _ => return Ask { problem: UNREADABLE.clone(), coin: "", body: "" }
+    }
+    if keys.is_empty() { return Ask { problem: "Nobody holds this coin, as far as the server knows.", coin: "", body: "" } }
+    keys.push(coin.clone())
+    Ask { problem: "", coin: coin.clone(), body: accounts_question(0, keys, 165) }
+}
+
+priv struct Pile { owner: solana.Pubkey, units: u64, frozen: bool, accounts: u64 }
+priv struct Piles { all: Vec<Pile>, supply: u64, decimals: u8, slot: u64 }
+
+priv fn read_piles(coin: str, found: [u8], accounts: [u8]) -> Piles fails { Useless, std.json.Bad } {
+    let .Some(mint) = key(coin) else { fail Useless { why: UNREADABLE.clone() } }
+    let count = largest(found)?.len()
+    let top = std.json.Cursor.new(accounts)
+    if top.opt_field("error")?.is_some() { fail Useless { why: "The server is still working out who holds this coin, which happens with busy coins. Try again in a minute." } }
+    let result = std.json.Cursor.new(accounts).field("result")?
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let list = account_list(std.json.Cursor.new(accounts).field("result")?.field("value")?)?
+    if list.len() != count + 1 { fail Useless { why: UNREADABLE.clone() } }
+    let .Some(home) = list[count] else { fail Useless { why: UNREADABLE.clone() } }
+    // only the start was asked for, and what a Token-2022 coin has after its first 82 bytes doesn't matter here
+    let .Some(m) = solana.Mint.parse(home.data[..std.num.min(home.data.len(), solana.MINT_BYTES)]) else { fail Useless { why: UNREADABLE.clone() } }
+    let out = Piles { all: [], supply: m.supply, decimals: m.decimals, slot }
+    for i in 0..count {
+        // closed since the first question
+        let .Some(a) = list[i] else { continue }
+        // the page puts the clock where the server can't give an account now
+        if "${a.owner}" == SYSVAR_OWNER { continue }
+        let .Some(t) = solana.TokenAccount.parse(a.data) else { fail Useless { why: UNREADABLE.clone() } }
+        if a.owner != home.owner || t.mint != mint { fail Useless { why: UNREADABLE.clone() } }
+        if t.amount == 0 { continue }
+        let known = false
+        for p in mut out.all {
+            if p.owner == t.owner {
+                known = true
+                p.units = std.u64.checked_add(p.units, t.amount) catch { _ => fail Useless { why: UNREADABLE.clone() } }
+                p.frozen = p.frozen || (t.state is .Frozen)
+                p.accounts += 1
+            }
+        }
+        if !known { out.all.push(Pile { owner: t.owner, units: t.amount, frozen: t.state is .Frozen, accounts: 1 }) }
+    }
+    out.all.sort_by { a, b => b.units.cmp(a.units) }
+    out
+}
+
+/// Asks what each holder is, and where the first SOL came from that the server saw arrive there.
+pub fn ask_owners(coin: str, found: [u8], accounts: [u8]) -> Ask {
+    let p = read_piles(coin, found, accounts) catch {
+        Useless { why } => return Ask { problem: why, coin: "", body: "" }
+        _ => return Ask { problem: UNREADABLE.clone(), coin: "", body: "" }
+    }
+    if p.all.is_empty() { return Ask { problem: "Nobody holds this coin, as far as the server knows.", coin: "", body: "" } }
+    let keys: Vec<str> = []
+    for h in p.all { keys.push("${h.owner}") }
+    let parts: Vec<str> = [accounts_question(0, keys, 0)]
+    for k in keys { parts.push(trail_question(parts.len(), k)) }
+    Ask { problem: "", coin: coin.clone(), body: "[${std.text.join(parts, ",")}]" }
+}
+
+/// `blood_getFundingAncestry` is this server's own method: https://bloodclient.app/docs/rpc-api
+priv fn trail_question(id: u64, address: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"blood_getFundingAncestry\",\"params\":[\"$address\"]}" }
+
+pub fn ask_trail(address: str) -> Ask {
+    if key(address).is_none() { return Ask { problem: "That is not a wallet's address.", coin: "", body: "" } }
+    Ask { problem: "", coin: address.clone(), body: trail_question(0, address) }
+}
+
+// ---- where SOL came from ----
+
+priv fn sol_text(c: std.json.Cursor) -> str fails { Useless, std.json.Bad } {
+    let sol = c.as_f64()?
+    if !(sol >= 0.0 && sol < 1_000_000_000.0) { fail Useless { why: UNREADABLE.clone() } }
+    solana.units_text(std.f64.trunc(sol * 1_000_000_000.0 + 0.5).to_u64(), 9)
+}
+
+priv fn address_of(c: std.json.Cursor) -> str fails { Useless, std.json.Bad } {
+    let text = c.as_str()?
+    if key(text).is_none() { fail Useless { why: UNREADABLE.clone() } }
+    text
+}
+
+/// The `result` of `blood_getFundingAncestry` for `address`.
+priv fn read_trail(address: str, result: [u8]) -> Trail fails { Useless, std.json.Bad } {
+    let out = Trail { problem: "", hops: [], older: false, sent: [] }
+    if std.json.Cursor.new(result).field("address")?.as_str()? != address { fail Useless { why: UNREADABLE.clone() } }
+    let chain = std.json.Cursor.new(result).field("fundingChain")?
+    let at = address.clone()
+    while chain.next_elem()? is .Some(c) {
+        let to = address_of(c.index(0)?)?
+        let from = address_of(c.index(1)?)?
+        // each step starts where the last one ended
+        if to != at || out.hops.len() == 16 { fail Useless { why: UNREADABLE.clone() } }
+        let time = c.index(3)?.as_i64()?
+        let last = out.hops.len()
+        if last > 0 && time > out.hops[last - 1].time { out.hops[last - 1].older = true }
+        at = from.clone()
+        out.hops.push(Hop { from, to, sol: sol_text(c.index(2)?)?, time, slot: "${c.index(4)?.as_u64()?}", older: false })
+    }
+    let children = std.json.Cursor.new(result).field("fundedChildren")?
+    while children.next_elem()? is .Some(c) {
+        if out.sent.len() == 100 { break }
+        let time = c.index(2)?.as_i64()?
+        if !out.hops.is_empty() && time < out.hops[0].time { out.older = true }
+        out.sent.push(Hop { from: address.clone(), to: address_of(c.index(0)?)?, sol: sol_text(c.index(1)?)?, time, slot: "${c.index(3)?.as_u64()?}", older: false })
+    }
+    out
+}
+
+/// Where a wallet's SOL came from, from the reply to `ask_trail`.
+pub fn trail(address: str, body: [u8]) -> Trail {
+    let bad = Trail { problem: "The server could not say where this wallet's SOL came from. Try again in a minute.", hops: [], older: false, sent: [] }
+    result_trail(address, body) catch { _ => bad }
+}
+
+priv fn result_trail(address: str, body: [u8]) -> Trail fails { Useless, std.json.Bad } {
+    if std.json.Cursor.new(body).opt_field("error")?.is_some() { fail Useless { why: UNREADABLE.clone() } }
+    read_trail(address, std.json.Cursor.new(body).field("result")?.raw()?)?
+}
+
+/// The `result` with this number in a list of answers, or `.None` if the server refused that one.
+priv fn numbered(body: [u8], n: u64) -> Option<Vec<u8>> fails { Useless, std.json.Bad } {
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(c) {
+        if c.field("id")?.as_u64()? != n { continue }
+        if c.opt_field("error")?.is_some() { return .None }
+        return .Some(c.field("result")?.raw()?.to_vec())
+    }
+    .None
+}
+
+// ---- the answer ----
+
+/// Programs that keep other people's coins, in words. The addresses are in `core/ids.blood`, with their sources.
+priv fn keeper(program: solana.Pubkey) -> str {
+    let names = [
+        (solana.ids.PUMP_FUN, "pump.fun's bonding curve"), (solana.ids.PUMP_SWAP, "a PumpSwap pool")
+        (solana.ids.RAYDIUM_AMM, "a Raydium pool"), (solana.ids.RAYDIUM_CPMM, "a Raydium pool"), (solana.ids.RAYDIUM_CLMM, "a Raydium pool")
+        (solana.ids.RAYDIUM_LAUNCHLAB, "Raydium LaunchLab"), (solana.ids.ORCA_WHIRLPOOL, "an Orca pool")
+        (solana.ids.METEORA_DLMM, "a Meteora pool"), (solana.ids.METEORA_DAMM_V2, "a Meteora pool"), (solana.ids.METEORA_DAMM_V1, "a Meteora pool")
+        (solana.ids.METEORA_DBC, "a Meteora bonding curve")
+    ]
+    for n in names { if n.0 == program { return n.1.clone() } }
+    ""
+}
+
+/// What kind of owner this is, and its program's name.
+priv fn kind_of(owner: solana.Pubkey, a: Option<Account>) -> (str, str) {
+    if a is .Some(x) {
+        if "${x.owner}" == SYSVAR_OWNER { return ("unread", "") }
+        if x.owner != solana.ids.SYSTEM { return ("program", keeper(x.owner)) }
+    }
+    // nobody has a key for an address off the curve, so only a program can move what it holds
+    if owner.is_on_curve() { ("wallet", "") } else { ("program", "") }
+}
+
+priv fn ties_of(list: [Holder]) -> Vec<Tie> {
+    let out: Vec<Tie> = []
+    for i in 0..list.len() {
+        // a pool gets SOL from everyone who trades, which ties nobody together
+        if list[i].kind != "wallet" { continue }
+        let seen: Vec<str> = []
+        for n in 0..list[i].hops.len() {
+            let from = list[i].hops[n].from
+            if from == list[i].owner || seen.contains(from) { continue }
+            seen.push(from.clone())
+            let known = false
+            for t in mut out {
+                if t.who == from {
+                    known = true
+                    t.holders.push(i)
+                    t.steps.push(n + 1)
+                }
+            }
+            if known { continue }
+            let kind = "source"
+            for h in list { if h.owner == from { kind = if h.kind == "wallet" { "sent" } else { "pool" } } }
+            out.push(Tie { kind, who: from.clone(), holders: [i], steps: [n + 1], feeds: 0 - 1 })
+        }
+    }
+    let kept: Vec<Tie> = []
+    for t in move out {
+        if t.kind == "pool" || (t.kind == "source" && t.holders.len() < 2) { continue }
+        // what feeds a source of the same holders says nothing new
+        let same = false
+        for k in kept { if t.kind == "source" && k.kind == "source" && k.holders == t.holders { same = true } }
+        if !same { kept.push(t) }
+    }
+    kept.sort_by { a, b => b.holders.len().cmp(a.holders.len()) }
+    kept
+}
+
+/// The largest holders, from the replies to `ask_largest`, `ask_accounts` and `ask_owners`, and once more with
+/// the reply to `next`, which is empty before.
+pub fn holders(coin: str, found: [u8], accounts: [u8], owners: [u8], sources: [u8]) -> Holders {
+    read_holders(coin, found, accounts, owners, sources) catch {
+        Useless { why } => no_holders(why)
+        _ => no_holders(UNREADABLE)
+    }
+}
+
+priv fn no_holders(why: str) -> Holders { Holders { problem: why.clone(), list: [], wallets: 0, together: "", ties: [], decimals: 0, slot: "", next: "" } }
+
+priv fn read_holders(coin: str, found: [u8], accounts: [u8], owners: [u8], sources: [u8]) -> Holders fails { Useless, std.json.Bad } {
+    let p = read_piles(coin, found, accounts)?
+    let kinds: Vec<Option<Account>> = []
+    let told = false
+    if numbered(owners, 0)? is .Some(r) {
+        kinds = account_list(std.json.Cursor.new(r).field("value")?)?
+        told = true
+    }
+    if told && kinds.len() != p.all.len() { fail Useless { why: UNREADABLE.clone() } }
+    let list: Vec<Holder> = []
+    let sum: u64 = 0
+    let wallets: u64 = 0
+    for i in 0..p.all.len() {
+        let h = p.all[i]
+        let (kind, program) = if told { kind_of(h.owner, kinds[i]) } else { ("unread", "") }
+        let (share, _) = share_text(h.units, p.supply)
+        let owner = "${h.owner}"
+        let hops: Vec<Hop> = []
+        let traced = false
+        if numbered(owners, i + 1)? is .Some(r) {
+            let read: Option<Trail> = try read_trail(owner, r)
+            if read is .Some(t) {
+                hops = t.hops.clone()
+                traced = true
+            }
+        }
+        if kind == "wallet" {
+            wallets += 1
+            sum = std.u64.checked_add(sum, h.units) catch { _ => fail Useless { why: UNREADABLE.clone() } }
+        }
+        list.push(Holder { owner, amount: solana.units_text(h.units, p.decimals), units: "${h.units}", share, kind, program, frozen: h.frozen, accounts: h.accounts, hops, traced })
+    }
+    let ties = ties_of(list)
+    let next = ""
+    if sources.len() == 0 {
+        let parts: Vec<str> = []
+        for t in ties { parts.push(trail_question(parts.len(), t.who)) }
+        if !parts.is_empty() { next = "[${std.text.join(parts, ",")}]" }
+    } else {
+        for i in 0..ties.len() {
+            if numbered(sources, i)? is .Some(r) {
+                let read: Option<Trail> = try read_trail(ties[i].who, r)
+                if read is .Some(t) { ties[i].feeds = t.sent.len().to_i64() }
+            }
+        }
+    }
+    let (together, _) = share_text(sum, p.supply)
+    Holders { problem: "", list, wallets, together, ties, decimals: p.decimals, slot: "${p.slot}", next }
+}
+
+// ---- live ----
+
+@derive(std.Json)
+pub struct Held { pub account: str, pub units: str }
+
+/// What the largest accounts hold, from the replies to `ask_largest` and `ask_accounts`, to compare changes with.
+/// A change is newer only if its slot is after `slot`.
+@derive(std.Json)
+pub struct Before { pub slot: str, pub held: Vec<Held> }
+
+pub fn before(coin: str, found: [u8], accounts: [u8]) -> Before {
+    read_before(coin, found, accounts) catch { _ => Before { slot: "", held: [] } }
+}
+
+priv fn read_before(coin: str, found: [u8], accounts: [u8]) -> Before fails { Useless, std.json.Bad } {
+    let keys = largest(found)?
+    let slot = read_piles(coin, found, accounts)?.slot
+    let list = account_list(std.json.Cursor.new(accounts).field("result")?.field("value")?)?
+    let out = Before { slot: "$slot", held: [] }
+    for i in 0..keys.len() {
+        if list[i] is .Some(a) && solana.TokenAccount.parse(a.data) is .Some(t) { out.held.push(Held { account: keys[i].clone(), units: "${t.amount}" }) }
+    }
+    out
+}
+
+/// One account of a coin after a change, from the server's stream.
+@derive(std.Json)
+pub struct Change {
+    /// False if this message is not a change that can be read.
+    pub read: bool
+    pub account: str
+    pub owner: str
+    pub units: str
+    pub amount: str
+    /// `more`, `less`, `same`, or empty if it is not known what was there before.
+    pub way: str
+    /// By how much.
+    pub by: str
+    pub frozen: bool
+    pub slot: str
+}
+
+/// The stream's question for every account of a coin: https://solana.com/docs/rpc/websocket/programsubscribe
+/// The coin's address is the first field of a token account in both token programs.
+pub fn ask_live(coin: str, program: str) -> Ask {
+    if key(coin).is_none() { return Ask { problem: "That is not a coin's address.", coin: "", body: "" } }
+    let id = if program == "Token" { solana.ids.TOKEN } else { solana.ids.TOKEN_2022 }
+    Ask { problem: "", coin: coin.clone(), body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"programSubscribe\",\"params\":[\"$id\",{\"encoding\":\"base64\",\"commitment\":\"confirmed\",\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"$coin\"}}]}]}" }
+}
+
+/// Reads one message. `before` is what the account held before in the smallest unit, or empty if that is not known.
+pub fn change(coin: str, decimals: u8, before: str, message: [u8]) -> Change {
+    let none = Change { read: false, account: "", owner: "", units: "", amount: "", way: "", by: "", frozen: false, slot: "" }
+    read_change(coin, decimals, before, message) catch { _ => none }
+}
+
+priv fn read_change(coin: str, decimals: u8, before: str, message: [u8]) -> Change fails { Useless, std.json.Bad } {
+    let result = std.json.Cursor.new(message).field("params")?.field("result")?
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let value = std.json.Cursor.new(message).field("params")?.field("result")?.field("value")?
+    let account = address_of(value.field("pubkey")?)?
+    let a = one_account(std.json.Cursor.new(message).field("params")?.field("result")?.field("value")?.field("account")?)?
+    let .Some(t) = solana.TokenAccount.parse(a.data) else { fail Useless { why: UNREADABLE.clone() } }
+    if (a.owner != solana.ids.TOKEN && a.owner != solana.ids.TOKEN_2022) || "${t.mint}" != coin { fail Useless { why: UNREADABLE.clone() } }
+    let out = Change { read: true, account, owner: "${t.owner}", units: "${t.amount}", amount: solana.units_text(t.amount, decimals), way: "", by: "", frozen: t.state is .Frozen, slot: "$slot" }
+    if before.is_empty() { return out }
+    let was = std.text.parse_u64(before) catch { _ => return out }
+    out.way = if t.amount > was { "more" } else if t.amount < was { "less" } else { "same" }
+    out.by = solana.units_text(if t.amount > was { t.amount - was } else { was - t.amount }, decimals)
+    out
+}

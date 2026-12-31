@@ -38,6 +38,7 @@ pub struct Check {
     pub name: str
     pub symbol: str
     pub supply: str
+    pub decimals: u8
     pub program: str
     pub facts: Vec<Fact>
     /// What the coin has that is not one of the questions.
@@ -50,7 +51,7 @@ pub struct Check {
 }
 
 priv fn nothing(coin: str, why: str, instead: Option<str>) -> Check {
-    Check { problem: why.clone(), instead: instead.clone(), wallet: "", sol: "", coin: coin.clone(), name: "", symbol: "", supply: "", program: "", facts: [], notes: [], maker: Maker { from_pump: "unread", detail: "", who: .None }, slot: "", time: 0 }
+    Check { problem: why.clone(), instead: instead.clone(), wallet: "", sol: "", coin: coin.clone(), name: "", symbol: "", supply: "", decimals: 0, program: "", facts: [], notes: [], maker: Maker { from_pump: "unread", detail: "", who: .None }, slot: "", time: 0 }
 }
 
 // ---- the reply ----
@@ -328,7 +329,7 @@ pub fn check(coin: str, body: [u8]) -> Check {
     }
     Check {
         problem: "", instead: .None, wallet: "", sol: "", coin: "$mint", name, symbol
-        supply: solana.units_text(m.supply, m.decimals)
+        supply: solana.units_text(m.supply, m.decimals), decimals: m.decimals
         program: if a.owner == solana.ids.TOKEN { "Token" } else { "Token-2022" }
         facts: move facts, notes: move notes, maker: maker_of(mint, reply.accounts[AT_CURVE])
         slot: "${reply.slot}", time: now

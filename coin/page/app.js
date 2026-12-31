@@ -1,5 +1,6 @@
 import { SERVER, SAVED } from './settings.js'
-import { open, ask, check, askWallet, askCoins, wallet, settle } from './reader.js'
+import { open, ask, check, askWallet, askCoins, wallet, settle, findHolders, askTrail, trail } from './reader.js'
+import { watcher } from './live.js'
 
 const $ = id => document.getElementById(id), host = new URL(SERVER).host
 const make = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e }
@@ -27,7 +28,8 @@ function say(text, instead) {
   $('say').replaceChildren(text)
   if (instead) { const b = make('button', 'Check the coin it holds', 'btn'); b.type = 'button'; b.onclick = () => go(instead); $('say').append(b) }
 }
-function clear() { $('result').hidden = $('wallet').hidden = true; $('vials').hidden = false; vials() }
+const live = watcher($, make, { grouped, link, post: (coin, body) => fetchReply(coin, body) })
+function clear() { live.stop(); $('result').hidden = $('wallet').hidden = true; $('vials').hidden = false; vials() }
 
 const whenText = c => { const old = !SAVED && Date.now() / 1000 - c.time > 180; return [SAVED ? `A saved answer from ${new Date(c.time * 1000).toLocaleString()}, slot ${grouped(c.slot)}.` : `Read from ${host} at slot ${grouped(c.slot)}, which was ${ago(c.time)} ago.${old ? ' That is old: the server may be behind, or this device’s clock is wrong.' : ''}`, old ? 'old' : ''] }
 const count = (n, one, many) => `${grouped(String(n))} ${n === 1 ? one : many}`
@@ -75,6 +77,66 @@ function show(c) {
   $('result').hidden = false
 }
 
+const LETTER = i => String.fromCharCode(65 + i)
+const cap = i => make('b', LETTER(i), 'cap')
+const day = t => new Date(t * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+const steps = n => n === 1 ? 'directly' : `through ${count(n - 1, 'other wallet', 'other wallets')}`
+const listed = parts => parts.flatMap((p, i) => i === 0 ? [p] : [i === parts.length - 1 ? ' and ' : ', ', p])
+
+/** The largest holders and what they have in common. `mine` tells whether this coin is still the one on the page. */
+async function showHolders(read, c, mine) {
+  $('hbody').hidden = true; $('hsay').textContent = 'Looking up the largest holders…'
+  let h; try { h = await findHolders(read, c.coin, b => fetchReply(c.coin, b)) } catch (why) { if (mine()) $('hsay').textContent = typeof why === 'string' ? why : 'This page could not read the answer.'; return }
+  if (!mine()) return
+  live.name(h.list)
+  $('hsay').textContent = ''
+  const pools = h.list.filter(x => x.kind === 'program').length, blank = h.list.filter(x => x.kind === 'unread').length
+  $('hsum').textContent = `${h.wallets ? `The largest ${count(h.wallets, 'wallet', 'wallets')}${h.together ? ` here ${h.wallets === 1 ? 'holds' : 'hold'} ${h.together} of all coins` : ''}.` : 'None of the largest is a person’s wallet, as far as this page can tell.'}${pools ? ` ${count(pools, 'more is', 'more are')} held by programs, such as trading pools.` : ''}${blank ? ` ${count(blank, 'could', 'could')} not be read.` : ''}`
+  const untraced = h.list.filter(x => x.kind === 'wallet' && !x.hops.length).length
+  $('ties').replaceChildren(...h.ties.map(t => {
+    const li = make('li', '', t.kind), p = make('p')
+    if (t.kind === 'sent') { const from = h.list.findIndex(x => x.owner === t.who); p.append('SOL went from ', cap(from), ' to ', ...listed(t.holders.map((n, i) => { const s = make('span'); s.append(cap(n), ` ${steps(t.steps[i])}`); return s })), '.') }
+    else p.append(...listed(t.holders.map((n, i) => { const s = make('span'); s.append(cap(n), t.steps[i] > 1 ? ` (${steps(t.steps[i])})` : ''); return s })), ' got SOL from the same wallet:')
+    li.append(p); if (t.kind === 'source') li.append(link(t.who))
+    if (t.feeds >= 20) li.append(make('p', `That wallet is also the earliest sender on record for ${t.feeds >= 100 ? '100 or more' : t.feeds} wallets. Exchanges and apps look like this, so the link may mean nothing.`, 'hint'))
+    return li
+  }))
+  if (!h.ties.length) $('ties').append(make('li', `No link found among these holders.${untraced ? ` For ${untraced} of the ${count(h.wallets, 'wallet', 'wallets')}, the server has no record of SOL arriving, so it can’t tell.` : ''}`, 'none'))
+  $('holders').replaceChildren(...h.list.map((x, i) => {
+    const li = make('li'), text = make('div'), share = parseFloat(x.share) || 0, bar = make('i', '', 'bar'), top = make('p', '', 'big')
+    bar.style.setProperty('--w', `${Math.min(100, share)}%`)
+    top.append(make('strong', x.share || 'share not known'), ` ${grouped(x.amount)}`)
+    text.append(top, bar, link(x.owner))
+    const tags = make('p', '', 'tags')
+    if (x.kind === 'program') tags.append(make('b', x.program || 'a program, not a person'))
+    if (x.kind === 'unread') tags.append(make('span', 'what this is could not be read'))
+    if (c.maker.who === x.owner) tags.append(make('b', 'named by pump.fun as creator'))
+    if (x.frozen) tags.append(make('b', 'frozen'))
+    if (x.accounts > 1) tags.append(make('span', `${x.accounts} accounts added up`))
+    if (tags.childNodes.length) text.append(tags)
+    if (x.kind === 'wallet') text.append(make('p', !x.traced ? 'The server could not say where its SOL came from.' : x.hops.length ? `Earliest SOL on record: about ${grouped(x.hops[0].sol)} on ${day(x.hops[0].time)}, from ${x.hops[0].from.slice(0, 4)}…${x.hops[0].from.slice(-4)}` : 'No SOL on record as arriving since about 29 December.', 'mint'))
+    li.append(cap(i), text)
+    if (x.kind === 'wallet') { const b = make('button', 'Look', 'btn'); b.type = 'button'; b.setAttribute('aria-label', `Look at wallet ${LETTER(i)}`); b.onclick = () => { location.hash = x.owner; scrollTo(0, 0) }; li.append(b) }
+    return li
+  }))
+  $('hbody').hidden = false
+}
+
+async function showTrail(read, address, mine) {
+  $('trail').replaceChildren(); $('sent').hidden = true; $('fsay').textContent = 'Looking up where its SOL came from…'
+  let t; try { const q = askTrail(read, address); if (q.problem) throw q.problem; t = trail(read, address, await fetchReply(address, q.body)); if (t.problem) throw t.problem } catch (why) { if (mine()) $('fsay').textContent = typeof why === 'string' ? why : 'This page could not read the answer.'; return }
+  if (!mine()) return
+  $('fsay').textContent = !t.hops.length ? 'The server has no record of SOL arriving at this wallet, so it can’t tell. It may have come before 29 December.' : t.older ? 'This wallet sent SOL before the earliest arrival on record, so it had some already. Its real first SOL is older than this.' : ''
+  $('trail').replaceChildren(...t.hops.map((h, i) => {
+    const li = make('li'), text = make('div')
+    text.append(make('h3', `About ${grouped(h.sol)} SOL`), make('p', `${day(h.time)}, ${i ? 'to the wallet above, from' : 'from'}`), link(h.from))
+    if (h.older) text.append(make('p', 'This sender’s own earliest SOL on record came after this, so the next step is not where this money came from.', 'hint'))
+    const b = make('button', 'Look', 'btn'); b.type = 'button'; b.setAttribute('aria-label', `Look at sender ${i + 1}`); b.onclick = () => { location.hash = h.from; scrollTo(0, 0) }
+    li.append(make('b', String(i + 1), 'cap'), text, b); return li
+  }))
+  if (t.sent.length) { $('sent').hidden = false; $('sent').textContent = `This wallet is the earliest sender on record for ${t.sent.length >= 100 ? '100 or more' : t.sent.length} other ${t.sent.length === 1 ? 'wallet' : 'wallets'}.` }
+}
+
 async function fetchReply(coin, body) {
   const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 15000)
   try {
@@ -104,12 +166,12 @@ async function look(text) {
       const w = wallet(read, c.coin, held, coins); if (w.problem) throw w.problem
       if (c.wallet === 'yes' || w.coins.length || w.empty) {
         if (location.hash.slice(1) !== c.coin) history.replaceState(null, '', '#' + c.coin)
-        showWallet(c, w); say(''); $('wallet').focus({ preventScroll: true }); $('wallet').scrollIntoView({ block: 'nearest' }); return
+        showWallet(c, w); say(''); $('from').hidden = !!SAVED; if (!SAVED) void showTrail(read, c.coin, () => mine === turn); $('wallet').focus({ preventScroll: true }); $('wallet').scrollIntoView({ block: 'nearest' }); return
       }
     }
     if (c.problem) { say(c.problem + (c.time ? ` What it knows is ${ago(c.time)} old.` : ''), c.instead); return }
     if (location.hash.slice(1) !== q.coin) history.replaceState(null, '', '#' + q.coin)
-    show(c); say(''); $('result').focus({ preventScroll: true }); $('result').scrollIntoView({ block: 'nearest' })
+    show(c); say(''); $('live').hidden = $('holding').hidden = !!SAVED; if (!SAVED) { live.ready(read, c); void showHolders(read, c, () => mine === turn) } $('result').focus({ preventScroll: true }); $('result').scrollIntoView({ block: 'nearest' })
   } catch (why) { if (mine === turn) say(typeof why === 'string' ? why : 'This page could not read the answer.') } finally { if (mine === turn) $('form').removeAttribute('aria-busy') }
 }
 function go(text) { $('paste').value = text; look(text) }

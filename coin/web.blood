@@ -8,6 +8,12 @@ namespace coin
 /// - `W` and a wallet's address gives an `Ask` for what it holds.
 /// - `H`, the address, a new line and the reply to that gives an `Ask` for what those coins are.
 /// - `L`, the address, a new line, the length of the first of these two replies, a new line and both gives a `Wallet`.
+/// - `T`, an address and a new line gives an `Ask` for a coin's largest accounts. The others about holders take more parts,
+///   each as its length, a new line and the part: `U` with that reply gives an `Ask` for what the accounts are, `V` with both
+///   an `Ask` for who the owners are, and `G` with all three, and with the reply to `next` or an empty part, gives `Holders`. `B` with the first two gives `Before`.
+/// - `F`, an address and a new line gives an `Ask` for where a wallet's SOL came from, and `R` with the reply a `Trail`.
+/// - `N` with a coin and its program (`Token` or `Token-2022`) gives an `Ask` for the stream of its changes, and `M` with its
+///   decimals, what was there before and a message gives a `Change`.
 priv fn answer(question: [u8]) -> str {
     if question.len() == 0 { return "" }
     let rest = question[1..]
@@ -16,6 +22,22 @@ priv fn answer(question: [u8]) -> str {
     let end = line_end(rest)
     let address = text_of(rest[..end])
     let reply = rest[std.num.min(end + 1, rest.len())..]
+    let more = parts(reply)
+    match question[0] {
+        84 => return std.json.encode(ask_largest(address))
+        85 => return std.json.encode(ask_accounts(address, part(more, 0)))
+        86 => return std.json.encode(ask_owners(address, part(more, 0), part(more, 1)))
+        71 => return std.json.encode(holders(address, part(more, 0), part(more, 1), part(more, 2), part(more, 3)))
+        66 => return std.json.encode(before(address, part(more, 0), part(more, 1)))
+        70 => return std.json.encode(ask_trail(address))
+        82 => return std.json.encode(trail(address, part(more, 0)))
+        78 => return std.json.encode(ask_live(address, text_of(part(more, 0))))
+        77 => {
+            let decimals = std.text.parse_u64(text_of(part(more, 0))) catch { _ => 0 }
+            return std.json.encode(change(address, std.num.min(decimals, 255).to_u8(), text_of(part(more, 1)), part(more, 2)))
+        }
+        _ => {}
+    }
     if question[0] == 72 { return std.json.encode(ask_coins(address, reply)) }
     if question[0] == 76 {
         let line = line_end(reply)
@@ -26,6 +48,22 @@ priv fn answer(question: [u8]) -> str {
     }
     std.json.encode(check(address, reply))
 }
+
+/// Cuts bytes into the parts that they announce. What does not fit is left out.
+priv fn parts(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let line = at + line_end(bytes[at..])
+        let size = std.text.parse_u64(text_of(bytes[at..line])) catch { _ => return out }
+        if line >= bytes.len() || size > bytes.len() - line - 1 { return out }
+        out.push(bytes[line + 1..line + 1 + size].to_vec())
+        at = line + 1 + size
+    }
+    out
+}
+
+priv fn part(all: [Vec<u8>], n: u64) -> Vec<u8> { if n < all.len() { all[n].clone() } else { [] } }
 
 priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str(bytes) catch { _ => "" } }
 
