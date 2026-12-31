@@ -1,0 +1,78 @@
+/// From what someone pasted to the one question for the server.
+namespace coin
+
+/// The clock account, which has the chain's own time and epoch.
+/// `SysvarC1ock11111111111111111111111111111111`, from https://docs.anza.xyz/runtime/sysvars
+priv const CLOCK: str = "SysvarC1ock11111111111111111111111111111111"
+priv const SYSVAR_OWNER: str = "Sysvar1111111111111111111111111111111111111"
+
+/// pump.fun's program for fees. From `address` in `idl/pump_fees.json`, github.com/pump-fun/pump-public-docs
+priv const PUMP_FEES: str = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+
+@derive(std.Json)
+pub struct Ask {
+    /// Why there is nothing to ask, or empty.
+    pub problem: str
+    pub coin: str
+    /// The whole request, to send as it is.
+    pub body: str
+}
+
+/// Where the accounts are in the request and in the reply.
+priv const AT_MINT: u64 = 0
+priv const AT_NAME: u64 = 1
+priv const AT_CURVE: u64 = 2
+priv const AT_CLOCK: u64 = 3
+priv const ACCOUNTS: u64 = 4
+
+priv fn derived(word: str, mint: solana.Pubkey, program: solana.Pubkey) -> Option<solana.Pubkey> {
+    match try solana.find_program_address([std.bytes.of_str(word), mint.bytes.to_vec()], program) {
+        .Ok(found) => .Some(found.address)
+        .Err(_) => .None
+    }
+}
+
+priv fn key(text: str) -> Option<solana.Pubkey> {
+    match try solana.Pubkey.parse(text) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// The one address in a text, which can be a link. `.Err` says what is wrong.
+priv fn address_in(text: str) -> Result<solana.Pubkey, str> {
+    let found: Option<solana.Pubkey> = .None
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        while at < bytes.len() && is_letter(bytes[at]) { at += 1 }
+        // an address is 32 to 44 letters and digits
+        if at - from >= 32 && at - from <= 44 && key("${text[from..at]}") is .Some(k) {
+            if found is .Some(other) && other != k { return .Err("There is more than one address in that. Paste only the coin's.") }
+            found = .Some(k)
+        }
+        at += 1
+    }
+    match found {
+        .Some(k) => .Ok(k)
+        .None => .Err("That has no Solana address in it. A coin's address is 32 to 44 letters and digits.")
+    }
+}
+
+pub fn ask(text: str) -> Ask {
+    // nobody needs more for a link, and a page can be given anything
+    if text.len() > 2_000 { return Ask { problem: "That is too long. Paste only the coin's address.", coin: "", body: "" } }
+    match address_in(text) {
+        .Err(why) => Ask { problem: why.clone(), coin: "", body: "" }
+        .Ok(mint) => {
+            // neither of these fails in practice, and the coin's own address is no name or curve
+            let name = solana.metaplex_address(mint) ?? mint
+            let curve = derived("bonding-curve", mint, solana.ids.PUMP_FUN) ?? mint
+            let list = "\"$mint\",\"$name\",\"$curve\",\"$CLOCK\""
+            Ask { problem: "", coin: "$mint", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[$list],{\"encoding\":\"base64\",\"commitment\":\"finalized\"}]}" }
+        }
+    }
+}

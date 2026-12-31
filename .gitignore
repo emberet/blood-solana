@@ -16,3 +16,5 @@ testdata/trades/helius.json
 tools/yellowstone/target/
 # a Helius key for live checks, which stays on this computer
 .helius-key
+# built by coin/build.sh
+coin/page/coin.wasm

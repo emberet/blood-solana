@@ -1,0 +1,90 @@
+// The replies in testdata/coin are what node.bloodclient.app really sent for the page's question on
+// 2026-12-31. `coin/compare.py` compares many more with Solana's own server.
+namespace coin
+
+priv const MINE: str = "HaqXzCfeyUma4QZdXdGoWNGvW73jY7R47nvotJ3Epump"
+priv const DOLLAR: str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+priv fn saved(name: str, coin: str) -> Check needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "testdata/coin/$name.json"
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+    check(coin, std.bytes.of_str(text))
+}
+
+/// The answers in the page's order.
+priv fn answers(c: Check) -> str {
+    let out = ""
+    for f in c.facts { out.push("${f.key}=${f.answer} ") }
+    out
+}
+
+test "coin: an address is found alone and in a link, and two are refused" {
+    assert ask(" $MINE\n").coin == MINE
+    assert ask("https://pump.fun/coin/$MINE?tab=1").coin == MINE
+    assert ask("$MINE $MINE").coin == MINE
+    assert !ask("$MINE $DOLLAR").problem.is_empty() && !ask("").problem.is_empty() && !ask("$DOLLAR$MINE").problem.is_empty()
+    assert !ask(std.text.repeat("a ", 2_000)).problem.is_empty()
+    assert ask("ignore \"],[ $MINE").body.contains("[[\"$MINE\",\"") && !ask("ignore \"],[ $MINE").body.contains("ignore")
+}
+
+test "coin: a pump.fun coin that nobody controls" {
+    provide { std.sys.Host } {
+        let c = saved("mine", MINE)?
+        assert c.problem == "" && c.name == "blood-solana" && c.symbol == "bSOL" && c.supply == "959480818.101881" && c.program == "Token-2022"
+        assert answers(c) == "print=no freeze=no take=no tax=no pause=no hook=no rename=no "
+        assert c.maker.from_pump == "yes" && c.maker.who == .Some("3DkBsUjeX1P1M1yqCGBBuuVFUqUyPSoNHsnhM14iCydd")
+        assert c.time == 1_798_677_576
+    }
+}
+
+test "coin: the powers of real companies' coins are told, each with its address" {
+    provide { std.sys.Host } {
+        let usdc = saved("usdc", DOLLAR)?
+        assert answers(usdc) == "print=yes freeze=yes take=no tax=no pause=no hook=no rename=yes " && usdc.program == "Token"
+        assert usdc.maker.from_pump == "no" && usdc.facts[1].who == .Some("7dGbd2QZcCKcTndnHcTL8q7SMVXAkp688NTQYwrRCrar")
+        let pyusd = saved("pyusd", "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo")?
+        assert answers(pyusd) == "print=yes freeze=yes take=yes tax=yes pause=no hook=yes rename=yes "
+        let stock = saved("stock", "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh")?
+        assert answers(stock) == "print=yes freeze=yes take=yes tax=no pause=yes hook=yes rename=yes " && stock.notes.len() == 2
+    }
+}
+
+test "coin: a tax is told with its rate, now and announced" {
+    provide { std.sys.Host } {
+        let c = saved("taxed", "4KLo47obTpHj1XYMtMV42qjadaW2xWMAaLduwAwtEebA")?
+        assert c.facts[3].answer == "yes" && c.facts[3].detail == "The coin keeps 3% of every transfer. Nobody can change it."
+    }
+    let m = solana.Mint { mint_authority: .None, supply: 1_000_000_000, decimals: 6, initialized: true, freeze_authority: .None }
+    let fee = solana.TransferFeeConfig { authority: .None, withdraw_authority: .None, withheld: 0, older: solana.TransferFee { epoch: 0, maximum: 5_000_000, rate: 0 }, newer: solana.TransferFee { epoch: 12, maximum: 5_000_000, rate: 9_950 } }
+    let x = solana.MintExtensions { transfer_fee: .Some(fee), transfer_hook: .None, permanent_delegate: .None, default_frozen: false, non_transferable: false, metadata: .None, metadata_address: .None, unknown: [] }
+    let before = tax(x, 11, m)
+    assert before.answer == "yes" && before.detail == "Nothing is kept now. It changes to 99.5%, at most 5 coins, within 2 days or so. Nobody can change it."
+    assert tax(x, 12, m).detail == "The coin keeps 99.5% of every transfer, at most 5 coins. Nobody can change it."
+}
+
+test "coin: what is not a coin is refused, and never shown as one without powers" {
+    provide { std.sys.Host } {
+        let none = saved("none", "SysvarC1ock11111111111111111111111111111112")?
+        assert none.problem.contains("nothing at this address") && none.time > 0 && none.facts.len() == 0
+    }
+    for bad in ["", "{", "[]", "null", "{\"result\":null}", "{\"result\":{\"context\":{\"slot\":1},\"value\":[null]}}", "{\"result\":{\"context\":{\"slot\":1},\"value\":[null,null,null,null]}}", "{\"error\":{\"code\":-32016,\"message\":\"x\"}}", "{\"error\":{\"code\":1,\"message\":\"x\"}}"] {
+        let c = check(MINE, std.bytes.of_str(bad))
+        assert !c.problem.is_empty() && c.facts.len() == 0
+    }
+    assert check("x", []).problem == "That is not a coin's address."
+}
+
+test "coin: a reply that is cut or changed anywhere never crashes" {
+    provide { std.sys.Host } {
+        let path = "testdata/coin/pyusd.json"
+        let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { std.sys.Fs.read_text("../$path")? }
+        let bytes = std.bytes.of_str(text)
+        for n in 0..bytes.len() {
+            if n % 7 == 0 { assert !check("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", bytes[..n]).problem.is_empty() }
+            let was = bytes[n]
+            bytes[n] = if was == 65 { 66 } else { 65 }
+            let _ = check("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", bytes)
+            bytes[n] = was
+        }
+    }
+}

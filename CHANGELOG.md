@@ -1,5 +1,9 @@
 # Changes
 
+## Not released yet
+
+- **The coin check**, a page in [`coin/`](coin/): paste a coin and see who can print more, freeze, take, tax or pause it, and who made it on pump.fun. The library itself has no changes.
+
 ## 0.6.1
 
 This version is built and tested with **Blood 0.0.28**. Nothing in the library's code changed, so it reads and answers as 0.6.0 does.
