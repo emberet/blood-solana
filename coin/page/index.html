@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Coin check</title>
+<meta name="claude:search" content="A page that checks a Solana coin. Paste its address to see who can print more, freeze, take, tax or pause it, and who made it on pump.fun. Black and blood red, with a row of blood vials that fill for each yes. Also known as a token checker or contract check.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Paste a Solana coin and see who can print more, freeze, take, tax or pause it. Facts from the chain, and no score.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'%3E%3Cpath fill='%23ff0f1b' d='M3 0h2v2h1v2h1v3H6v1H2V7H1V4h1V2h1z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <p class="brand"><a href="https://bloodsolana.com">blood-solana</a></p>
+  <h1>Who controls this coin?</h1>
+  <p class="lead">Paste a Solana coin. See who can print more, freeze it, take it, tax it or pause it.</p>
+  <p class="preview" id="preview" hidden>Preview with saved answers. Only the three coins below work here.</p>
+  <form id="form">
+    <label for="paste">Coin address or link</label>
+    <div class="row"><input id="paste" name="paste" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2000"><button class="btn full">Check</button></div>
+  </form>
+  <p class="try">Try <button type="button" class="pill" data-coin="HaqXzCfeyUma4QZdXdGoWNGvW73jY7R47nvotJ3Epump">blood-solana</button> <button type="button" class="pill" data-coin="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v">USDC</button> <button type="button" class="pill" data-coin="2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo">PYUSD</button></p>
+  <p id="say" role="status"></p>
+  <ul class="vials" id="vials" aria-hidden="true"></ul>
+
+  <section id="result" tabindex="-1" aria-labelledby="name" hidden>
+    <h2><span id="name"></span> <small id="symbol"></small></h2>
+    <p class="hint">Anyone can give a coin any name. The address is what counts.</p>
+    <dl>
+      <div><dt>Address</dt><dd id="coin"></dd></div>
+      <div><dt>Coins that exist</dt><dd id="supply"></dd></div>
+      <div><dt>Kind</dt><dd id="program"></dd></div>
+      <div><dt>Who made it</dt><dd id="maker"></dd></div>
+    </dl>
+    <ul class="facts" id="facts"></ul>
+    <div id="notes" hidden><h3>Also in its rules</h3><ul id="notelist"></ul></div>
+    <p id="when"></p>
+  </section>
+
+  <section class="about">
+    <h2>What this can’t tell you</h2>
+    <p><strong>A coin can answer no to everything here and still go to zero.</strong> This page doesn’t look at price, who holds the coin, whether a pool can be emptied, or who is behind an address. It gives no score and no advice.</p>
+    <p>A yes isn’t always bad: USDC can print and freeze, because its company needs to.</p>
+    <p>The answer comes from one server, <span id="host"></span>, which isn’t ours. It sees your internet address and the coin you check. This page keeps nothing, and needs no wallet.</p>
+    <p>Read by <a href="https://github.com/emberet/blood-solana">blood-solana</a>, which is experimental and unaudited. Not made or endorsed by the Solana Foundation, pump.fun or the makers of any coin.</p>
+  </section>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

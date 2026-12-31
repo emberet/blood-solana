@@ -11,6 +11,7 @@ blood-solana reads Solana and prepares unsigned transactions, in [Blood](https:/
 | `yellowstone/` | `solana.yellowstone` | Yellowstone gRPC streams |
 | `examples/` | `examples` | One small program for each job |
 | `report/` | `report` | The wallet report as CSV files |
+| `coin/` | `coin` | The coin check: a page that tells what can be done to a coin. See its README |
 | `starter/` | none of this workspace | A project to copy. It names a published version, so check it with `tools/starter_check.sh` |
 | `bench/` | `bench` | The benchmark and its rivals |
 | `tools/` | Python and Rust | Second opinions: each compares the library with another source |

@@ -1,0 +1,26 @@
+/// The way in from the page, built as WebAssembly.
+namespace coin
+
+/// `A` and a pasted text gives an `Ask`. `C`, an address, a new line and a server's reply gives a `Check`.
+/// Both are JSON.
+priv fn answer(question: [u8]) -> str {
+    if question.len() == 0 { return "" }
+    let rest = question[1..]
+    if question[0] == 65 {
+        let text = std.bytes.to_str(rest) catch { _ => "" }
+        return std.json.encode(ask(text))
+    }
+    let end: u64 = 0
+    while end < rest.len() && rest[end] != 10 { end += 1 }
+    let coin = std.bytes.to_str(rest[..end]) catch { _ => "" }
+    std.json.encode(check(coin, rest[std.num.min(end + 1, rest.len())..]))
+}
+
+/// Puts the answer in `out` and gives its length. If that is more than `out` holds, nothing is written.
+@export("coin_answer")
+pub fn coin_answer(question: [u8], mut out: [u8]) -> u32 {
+    let text = answer(question)
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= out.len() { for i in 0..bytes.len() { out[i] = bytes[i] } }
+    bytes.len().to_u32()
+}

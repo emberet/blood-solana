@@ -457,6 +457,10 @@ Calls need `http.Client`, which is also what `solana.rpc.Asks` stands for. Provi
 
 **Answers are final by default.** `Endpoint` asks for `.Finalized`, which cannot be undone. On mainnet that came 0.04 seconds after `.Confirmed` (the middle of 211 slots on 29 December 2026). For `.Confirmed`, write `Endpoint { commitment: .Confirmed, ..Endpoint.new(url) }`.
 
+### Coin check
+
+[`coin/`](coin/) is a page where anyone can paste a coin and see who can print more, freeze, take, tax or pause it, and who made it if it came from pump.fun. The core reads the reply in the visitor's browser, so the page needs no server of its own. [Its README](coin/README.md) has its limits.
+
 ### Make a wallet report
 
 [`report/`](report/) is a program that writes a wallet's trades and profit as files for a spreadsheet:

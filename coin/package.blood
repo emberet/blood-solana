@@ -1,0 +1,7 @@
+/// The coin check: what can be done to a coin, and who made it if it came from pump.fun. It says which
+/// accounts to ask a server for and reads the reply. The page that asks and draws is in `page/`.
+Package {
+    name: "coin"
+    deps: [Dep { name: "solana", caps: [] }]
+    ffi: Ffi { symbols: ["coin_*"] }
+}
