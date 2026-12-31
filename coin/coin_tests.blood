@@ -65,7 +65,7 @@ test "coin: a tax is told with its rate, now and announced" {
 test "coin: what is not a coin is refused, and never shown as one without powers" {
     provide { std.sys.Host } {
         let none = saved("none", "SysvarC1ock11111111111111111111111111111112")?
-        assert none.problem.contains("nothing at this address") && none.time > 0 && none.facts.len() == 0
+        assert none.problem.contains("no coin or wallet at this address") && none.time > 0 && none.facts.len() == 0
     }
     for bad in ["", "{", "[]", "null", "{\"result\":null}", "{\"result\":{\"context\":{\"slot\":1},\"value\":[null]}}", "{\"result\":{\"context\":{\"slot\":1},\"value\":[null,null,null,null]}}", "{\"error\":{\"code\":-32016,\"message\":\"x\"}}", "{\"error\":{\"code\":1,\"message\":\"x\"}}"] {
         let c = check(MINE, std.bytes.of_str(bad))

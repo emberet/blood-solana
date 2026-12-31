@@ -17,14 +17,19 @@ FEES = Pubkey.from_string("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
 META = Pubkey.from_string("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s")
 CLOCK = "SysvarC1ock11111111111111111111111111111111"
 NOBODY = "11111111111111111111111111111111"
+STALE = set()
 
 def rpc(url, method, params):
-    for k in range(7):
+    for k in range(9):
         try:
             q = urllib.request.Request(url, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(), {"content-type": "application/json", "user-agent": "coin-compare"})
             r = json.load(urllib.request.urlopen(q, timeout=40))
             if "result" in r: return r["result"]
             why = r
+            stale = r["error"].get("data", {}).get("staleAccounts") if r["error"].get("code") == -32016 else None
+            if stale:
+                # as `settle` in page/reader.js: the clock stands in for what the server is still working out
+                STALE.update(stale); params = [[CLOCK if k in stale else k for k in params[0]], params[1]]; continue
         except Exception as e: why = e
         time.sleep(1 + 2 * k)
     raise SystemExit(f"{url}: {why}")
@@ -82,16 +87,22 @@ def main():
     bad, seen = [], collections.Counter()
     for m, g in zip(coins, got):
         for what, k in zip(("name", "curve"), where[m][1:]):
+            if k in STALE: seen[f"{what} account not given by the server now"] += 1; continue
             if node[m] and (node[k] is None) != (sol[k] is None): bad.append((m, f"{what} account: the server has {'nothing' if node[k] is None else 'one'}, Solana's {'nothing' if sol[k] is None else 'one'}"))
         asked = json.loads(g["ask"]["body"])["params"][0]
         if asked != [*where[m], CLOCK]: bad.append((m, "addresses", asked))
         c = g["check"]
         if parsed[m] is None: seen["gone at Solana"] += 1; continue
+        if m in STALE:
+            assert c["problem"] and not c["facts"]; seen["coin not given by the server now"] += 1; continue
         if node[m] is None:
             # it may only be behind: that is counted, and the page says it
             assert c["problem"] and c["time"]; seen["not at the server yet"] += 1; continue
         if c["problem"]: bad.append((m, c["problem"])); continue
-        e = expected(m, parsed[m], sol[where[m][1]], sol[where[m][2]], epoch); f = {x["key"]: x for x in c["facts"]}
+        e = expected(m, parsed[m], sol[where[m][1]], sol[where[m][2]], epoch)
+        if where[m][1] in STALE and not c["name"]: e["names"] = None
+        if where[m][2] in STALE: e["pump"], e["maker"] = "unread", None
+        f = {x["key"]: x for x in c["facts"]}
         yes = {"print": e["print"], "freeze": e["freeze"] or e["frozen"], "take": e["take"], "tax": e["tax"] or e["rate"], "pause": e["pause"] or e["paused"], "hook": e["hook"] or e["program"], "rename": e["names"] and e["names"][2]}
         for k in yes:
             want = "unread" if k == "rename" and not e["names"] else "yes" if yes[k] else "no"

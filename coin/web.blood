@@ -1,19 +1,38 @@
 /// The way in from the page, built as WebAssembly.
 namespace coin
 
-/// `A` and a pasted text gives an `Ask`. `C`, an address, a new line and a server's reply gives a `Check`.
-/// Both are JSON.
+/// The first letter says what is asked, and the answer is JSON:
+///
+/// - `A` and a pasted text gives an `Ask`.
+/// - `C`, an address, a new line and the reply to that gives a `Check`.
+/// - `W` and a wallet's address gives an `Ask` for what it holds.
+/// - `H`, the address, a new line and the reply to that gives an `Ask` for what those coins are.
+/// - `L`, the address, a new line, the length of the first of these two replies, a new line and both gives a `Wallet`.
 priv fn answer(question: [u8]) -> str {
     if question.len() == 0 { return "" }
     let rest = question[1..]
-    if question[0] == 65 {
-        let text = std.bytes.to_str(rest) catch { _ => "" }
-        return std.json.encode(ask(text))
+    if question[0] == 65 { return std.json.encode(ask(text_of(rest))) }
+    if question[0] == 87 { return std.json.encode(ask_wallet(text_of(rest))) }
+    let end = line_end(rest)
+    let address = text_of(rest[..end])
+    let reply = rest[std.num.min(end + 1, rest.len())..]
+    if question[0] == 72 { return std.json.encode(ask_coins(address, reply)) }
+    if question[0] == 76 {
+        let line = line_end(reply)
+        let size = std.text.parse_u64(text_of(reply[..line])) catch { _ => 0 }
+        let both = reply[std.num.min(line + 1, reply.len())..]
+        let split = std.num.min(size, both.len())
+        return std.json.encode(wallet(address, both[..split], both[split..]))
     }
+    std.json.encode(check(address, reply))
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str(bytes) catch { _ => "" } }
+
+priv fn line_end(bytes: [u8]) -> u64 {
     let end: u64 = 0
-    while end < rest.len() && rest[end] != 10 { end += 1 }
-    let coin = std.bytes.to_str(rest[..end]) catch { _ => "" }
-    std.json.encode(check(coin, rest[std.num.min(end + 1, rest.len())..]))
+    while end < bytes.len() && bytes[end] != 10 { end += 1 }
+    end
 }
 
 /// Puts the answer in `out` and gives its length. If that is more than `out` holds, nothing is written.

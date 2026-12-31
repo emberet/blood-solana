@@ -1,0 +1,186 @@
+/// What a wallet holds: its coins, how much of each, and what others can do to them.
+namespace coin
+
+/// The most coins that are looked up. A request can name 100 accounts, and each coin takes two.
+priv const MOST_COINS: u64 = 250
+priv const COINS_IN_REQUEST: u64 = 50
+
+@derive(std.Json)
+pub struct HeldCoin {
+    pub mint: str
+    /// A stranger's words, and empty if there are none.
+    pub name: str
+    pub symbol: str
+    pub amount: str
+    /// How much of all these coins this is, such as `1.25%`. Empty if it can't be told.
+    pub share: str
+    /// The questions of `Fact.key` that this coin answers with yes, without `rename`.
+    pub powers: Vec<str>
+    /// Whether some of it is frozen here now.
+    pub frozen: bool
+    /// Whether there is only one of it, as with a picture.
+    pub single: bool
+    /// Whether its rules could be read. If not, `powers` says nothing.
+    pub read: bool
+}
+
+@derive(std.Json)
+pub struct Wallet {
+    pub problem: str
+    pub coins: Vec<HeldCoin>
+    /// Coins that are held and not in `coins`.
+    pub left_out: u64
+    /// Accounts for coins with nothing in them.
+    pub empty: u64
+}
+
+priv struct Holding { mint: solana.Pubkey, units: u64, frozen: bool }
+priv struct Holdings { all: Vec<Holding>, empty: u64, epoch: u64 }
+
+/// Asks for a wallet's accounts of both token programs and for the clock, in one go. 165 bytes are all that is read of each.
+pub fn ask_wallet(address: str) -> Ask {
+    if key(address).is_none() { return Ask { problem: "That is not a wallet's address.", coin: "", body: "" } }
+    let parts: Vec<str> = []
+    for program in [solana.ids.TOKEN, solana.ids.TOKEN_2022] {
+        parts.push("{\"jsonrpc\":\"2.0\",\"id\":${parts.len()},\"method\":\"getTokenAccountsByOwner\",\"params\":[\"$address\",{\"programId\":\"$program\"},{\"encoding\":\"base64\",\"commitment\":\"finalized\",\"dataSlice\":{\"offset\":0,\"length\":165}}]}")
+    }
+    parts.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getMultipleAccounts\",\"params\":[[\"$CLOCK\"],{\"encoding\":\"base64\",\"commitment\":\"finalized\"}]}")
+    Ask { problem: "", coin: address.clone(), body: "[${std.text.join(parts, ",")}]" }
+}
+
+/// The `value` of each answer, in the order of the questions. A server may answer them in any order.
+priv fn values(body: [u8], count: u64) -> Vec<Vec<u8>> fails { Useless, std.json.Bad } {
+    let out: Vec<Vec<u8>> = []
+    for n in 0..count {
+        let list = std.json.Cursor.new(body)
+        while list.next_elem()? is .Some(c) {
+            if c.opt_field("error")? is .Some(e) {
+                if e.field("code")?.as_i64()? == -32005 { fail Useless { why: "This address has too many coins for the server to list." } }
+                fail Useless { why: "The server would not say what this wallet holds. Try again in a minute." }
+            }
+            if c.field("id")?.as_u64()? == n && out.len() == n { out.push(c.field("result")?.field("value")?.raw()?.to_vec()) }
+        }
+        if out.len() != n + 1 { fail Useless { why: UNREADABLE.clone() } }
+    }
+    out
+}
+
+priv fn read_holdings(address: str, body: [u8]) -> Holdings fails { Useless, std.json.Bad } {
+    let .Some(owner) = key(address) else { fail Useless { why: "That is not a wallet's address." } }
+    let out = Holdings { all: [], empty: 0, epoch: 0 }
+    let places: Map<str, u64> = .new()
+    let seen: Set<str> = .new()
+    let programs = [solana.ids.TOKEN, solana.ids.TOKEN_2022]
+    let answers = values(body, 3)?
+    let clock = account_list(std.json.Cursor.new(answers[2]))?
+    if clock.len() != 1 { fail Useless { why: UNREADABLE.clone() } }
+    let .Some((epoch, _)) = read_clock(clock[0]) else { fail Useless { why: UNREADABLE.clone() } }
+    out.epoch = epoch
+    for i in 0..2 {
+        let list = std.json.Cursor.new(answers[i])
+        while list.next_elem()? is .Some(c) {
+            let a = one_account(c.field("account")?)?
+            let .Some(t) = solana.TokenAccount.parse(a.data) else { fail Useless { why: UNREADABLE.clone() } }
+            // each account once, of the program and the wallet that were asked for
+            if a.owner != programs[i] || t.owner != owner || !seen.insert(c.field("pubkey")?.as_str()?) { fail Useless { why: UNREADABLE.clone() } }
+            if t.amount == 0 {
+                out.empty += 1
+                continue
+            }
+            let frozen = t.state is .Frozen
+            let name = "${t.mint}"
+            if places.get_cloned(name) is .Some(at) {
+                out.all[at].units = std.u64.checked_add(out.all[at].units, t.amount) catch { _ => fail Useless { why: UNREADABLE.clone() } }
+                out.all[at].frozen = out.all[at].frozen || frozen
+            } else {
+                let _ = places.insert(name, out.all.len())
+                out.all.push(Holding { mint: t.mint, units: t.amount, frozen })
+            }
+        }
+    }
+    // the two that people look for first, so that a full wallet doesn't leave them out
+    out.all.sort_by { a, b => rank(a.mint).cmp(rank(b.mint)) }
+    out
+}
+
+priv fn rank(mint: solana.Pubkey) -> u64 {
+    if mint == solana.ids.USDC { 0 } else if mint == solana.ids.USDT { 1 } else if mint == solana.ids.WRAPPED_SOL { 2 } else { 3 }
+}
+
+/// Asks what the coins are that a wallet holds. An empty `body` means that it holds none.
+pub fn ask_coins(address: str, held: [u8]) -> Ask {
+    let h = read_holdings(address, held) catch {
+        Useless { why } => return Ask { problem: why, coin: "", body: "" }
+        _ => return Ask { problem: UNREADABLE.clone(), coin: "", body: "" }
+    }
+    let count = std.num.min(h.all.len(), MOST_COINS)
+    if count == 0 { return Ask { problem: "", coin: address.clone(), body: "" } }
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    while from < count {
+        let keys: Vec<str> = []
+        for i in from..std.num.min(from + COINS_IN_REQUEST, count) {
+            let mint = h.all[i].mint
+            keys.push("\"$mint\",\"${solana.metaplex_address(mint) ?? mint}\"")
+        }
+        parts.push("{\"jsonrpc\":\"2.0\",\"id\":${parts.len()},\"method\":\"getMultipleAccounts\",\"params\":[[${std.text.join(keys, ",")}],{\"encoding\":\"base64\",\"commitment\":\"finalized\"}]}")
+        from += COINS_IN_REQUEST
+    }
+    Ask { problem: "", coin: address.clone(), body: "[${std.text.join(parts, ",")}]" }
+}
+
+/// A part of all coins, in percent with four digits.
+priv fn share_text(units: u64, supply: u64) -> (str, u64) {
+    if supply == 0 || units > supply { return ("", 0) }
+    let millionths = std.f64.trunc(units.to_f64() / supply.to_f64() * 1_000_000.0).to_u64()
+    if millionths == 0 { ("under 0.0001%", 0) } else { ("${solana.units_text(millionths, 4)}%", millionths) }
+}
+
+priv fn held_coin(h: Holding, mint: Option<Account>, named: Option<Account>, epoch: u64) -> (HeldCoin, u64) {
+    let out = HeldCoin { mint: "${h.mint}", name: "", symbol: "", amount: "", share: "", powers: [], frozen: h.frozen, single: false, read: false }
+    let .Some(a) = mint else { return (out, 0) }
+    if a.owner != solana.ids.TOKEN && a.owner != solana.ids.TOKEN_2022 { return (out, 0) }
+    let .Some(m) = solana.Mint.parse(a.data) else { return (out, 0) }
+    out.amount = solana.units_text(h.units, m.decimals)
+    let (.Some(x), .Some(r)) = (solana.Mint.extensions(a.data), solana.Mint.rules(a.data)) else { return (out, 0) }
+    out.read = true
+    out.single = m.supply == 1 && m.decimals == 0
+    let (share, size) = share_text(h.units, m.supply)
+    out.share = share
+    for f in facts_of(m, x, r, epoch) { if f.answer == "yes" { out.powers.push(f.key.clone()) } }
+    let (name, _) = naming(h.mint, x, named)
+    if name is .Some(n) {
+        out.name = n.name.clone()
+        out.symbol = n.symbol.clone()
+    }
+    (out, size)
+}
+
+/// What a wallet holds, from the replies to `ask_wallet` and `ask_coins`. The largest parts of a coin come first,
+/// after dollars and SOL, and single pieces last. There are no prices here, so it is not sorted by worth.
+pub fn wallet(address: str, held: [u8], coins: [u8]) -> Wallet {
+    read_wallet(address, held, coins) catch {
+        Useless { why } => Wallet { problem: why, coins: [], left_out: 0, empty: 0 }
+        _ => Wallet { problem: UNREADABLE.clone(), coins: [], left_out: 0, empty: 0 }
+    }
+}
+
+priv fn read_wallet(address: str, held: [u8], coins: [u8]) -> Wallet fails { Useless, std.json.Bad } {
+    let h = read_holdings(address, held)?
+    let count = std.num.min(h.all.len(), MOST_COINS)
+    let accounts: Vec<Option<Account>> = []
+    if count > 0 {
+        for v in values(coins, (count + COINS_IN_REQUEST - 1) / COINS_IN_REQUEST)? { accounts.append_move(account_list(std.json.Cursor.new(v))?) }
+    }
+    if accounts.len() != count * 2 { fail Useless { why: UNREADABLE.clone() } }
+    let found: Vec<(HeldCoin, u64, u64)> = []
+    for i in 0..count {
+        let (c, size) = held_coin(h.all[i], accounts[i * 2], accounts[i * 2 + 1], h.epoch)
+        let group = if c.single { 5 } else if !c.read { 4 } else { rank(h.all[i].mint) }
+        found.push((c, group, size))
+    }
+    found.sort_by { a, b => if a.1 == b.1 { b.2.cmp(a.2) } else { a.1.cmp(b.1) } }
+    let out: Vec<HeldCoin> = []
+    for f in move found { out.push(f.0) }
+    Wallet { problem: "", coins: out, left_out: h.all.len() - count, empty: h.empty }
+}
